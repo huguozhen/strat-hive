@@ -121,6 +121,17 @@ strathive data history schedule --daily-at 18:00 --minute-at 18:15 \
 
 排班时间均为北京时间，重叠任务等锁串行执行；超时包括等待时间。默认每次最多处理 500 个证券／数据集任务，完整回填需要多次运行，数量和耗时随来源而变；手动同步省略 `--max-batches` 可运行全部范围。排班配置会保存，再次执行 `schedule` 时复用；已有定时器需重新执行该命令才更新，组件安装不会自行启用它们。
 
-持续源端缺行默认成功重查 3 次后暂缓自动补跑，保留 `deferred` 和缺口，`complete=false`，不推定为停牌。真正失败的批次仍可重试；主动重查暂缓范围用 `data sync --retry-only --retry-status deferred`。`status` 显示批次尝试次数，`data bars` 同时显示缺口的重试状态。
+同步发现缺行时，会在独立组件内按需查询股票历史交易状态和交易所基金报表，默认每次进程最多新增 100 组证据请求。确认全天停牌或当日无竞价 K 线的日期在 `not_expected` 中单独列出原因、来源和证据引用，不算数据缺口，也不会补造 K 线。确认有交易但缺行情、证据冲突均保持待补；原因未知的缺行默认成功重查 3 次后标为 `deferred`，仍保留缺口和 `complete=false`。来源失败、空响应及缺行本身都不能证明停牌。
+
+可用以下命令重新评估旧库中的缺口（包括 deferred），只读取本地行情并补查证据，不重抓行情；数量较大时重复执行，未解决批次会移至队尾。`--refresh` 可重查已有证据，也会复核以前已豁免的范围：
+
+```sh
+strathive data history classify-gaps --max-batches 100
+strathive data history classify-gaps --security SH.511650 --start 2024-06-25 --end 2024-06-25 --refresh
+strathive data history configure --evidence-requests 50
+strathive data history configure --no-evidence
+```
+
+`--no-evidence` 停止新增证据请求，查询仍使用已保存且校验通过的证据。未知／失败的观察缓存 24 小时，`--refresh` 可跳过缓存；确认的历史证据复用。`status` 显示批次尝试次数，`data bars` 显示缺口原因、重试状态及无需覆盖的日期。实际缺价仍不会用于账本估值，查询无需新增网络请求。
 
 历史库保留最新快照的全部行情，旧快照另占磁盘。新排班的维护任务默认保留最近 7 天旧快照，过期文件再等待至少 24 小时后回收；查询中的快照暂不回收，因此空间不会立即下降。手动使用 `data history maintain --retain-days 7`；不带保留期仅清理遗留 staging，`--compact` 才合并小文件。组件卸载后仍可用 `data history clean-staging` 清理至少 24 小时未修改的暂存目录。回收旧快照会失去对应旧版本的查询能力，不按行情日期删除最新历史。[Issue #10 修复与验证](docs/F001-data-service/Issue10历史同步修复.md)

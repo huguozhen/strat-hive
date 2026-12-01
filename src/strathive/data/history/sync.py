@@ -64,6 +64,10 @@ class Journal:
         for table, column in (('batch', 'attempts'), ('coverage', 'gap_attempts')):
             if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
+        columns = {r[1] for r in self.db.execute('PRAGMA table_info(coverage)')}
+        for name in ('reason', 'evidence'):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE coverage ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         self.db.commit()
 
     def close(self):
@@ -73,7 +77,7 @@ class Journal:
         states = {'unfinished': ('pending', 'running', 'failed', 'partial'),
                   'failed': ('failed',), 'deferred': ('deferred',)}[mode]
         return [dict(zip(('id', 'dataset', 'symbol', 'start', 'end'), r)) for r in self.db.execute(
-            f"SELECT id,dataset,symbol,start,end FROM batch WHERE status IN ({','.join('?' for _ in states)}) ORDER BY rowid", states)]
+            f"SELECT id,dataset,symbol,start,end FROM batch WHERE status IN ({','.join('?' for _ in states)}) ORDER BY CASE WHEN status IN ('pending','running') THEN 0 ELSE 1 END,updated_at,rowid", states)]
 
     def add(self, dataset, symbol, first, last, now):
         task = dict(id=uuid.uuid4().hex, dataset=dataset, symbol=symbol, start=first, end=last)
@@ -89,26 +93,48 @@ class Journal:
 
     def covered(self, dataset, symbol, limit=3):
         """Dates already examined, including disclosed gaps with exhausted retries."""
-        return {r[0] for r in self.db.execute('SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND (complete=1 OR gap_attempts>=?)',
+        return {r[0] for r in self.db.execute("SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND (complete=1 OR (gap_attempts>=? AND reason NOT IN ('missing_bar','conflicting_evidence')))",
                                              (dataset, symbol, limit))}
 
     def deferred_dates(self, dataset, symbol, limit):
-        return {r[0] for r in self.db.execute('SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=0 AND gap_attempts>=?',
+        return {r[0] for r in self.db.execute("SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=0 AND gap_attempts>=? AND reason NOT IN ('missing_bar','conflicting_evidence')",
                                              (dataset, symbol, limit))}
 
-    def record(self, task, sessions, missing):
-        newly_present = set(sessions) - missing - {r[0] for r in self.db.execute(
-            'SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=1',
+    def excused_dates(self, dataset, symbol):
+        return {r[0] for r in self.db.execute("SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=1 AND reason IN ('suspended','no_print')",
+                                             (dataset, symbol))}
+
+    def record(self, task, sessions, missing, not_expected=(), *, count_attempt=True, gap_reasons=None):
+        gap_reasons = gap_reasons or {}
+        exemptions = {r['session_date']: r for r in not_expected if r['state'] in ('suspended', 'no_print') and r['not_expected']}
+        previously_excused = {r[0] for r in self.db.execute("""SELECT session_date FROM coverage
+            WHERE dataset IN ('daily_bars','minute_bars','adj_factors') AND symbol=?
+            AND session_date BETWEEN ? AND ? AND reason IN ('suspended','no_print')""",
+            (task['symbol'], task['start'], task['end']))}
+        revoked = (set(sessions) & previously_excused) - exemptions.keys()
+        if revoked:
+            # A new trade or a corrected/invalid proof revokes the whole-day
+            # exemption for daily bars, minute bars and factors together.
+            self.db.executemany("UPDATE coverage SET complete=0,gap_attempts=0,reason='',evidence='' WHERE dataset IN ('daily_bars','minute_bars','adj_factors') AND symbol=? AND session_date=? AND reason IN ('suspended','no_print')",
+                                [(task['symbol'], d) for d in revoked])
+            self.db.execute("""UPDATE batch SET status='partial' WHERE symbol=? AND status IN ('complete','deferred')
+                AND EXISTS (SELECT 1 FROM coverage c WHERE c.dataset=batch.dataset AND c.symbol=batch.symbol
+                    AND c.session_date BETWEEN batch.start AND batch.end AND c.complete=0)""", (task['symbol'],))
+        newly_present = set(sessions) - missing - exemptions.keys() - {r[0] for r in self.db.execute(
+            "SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=1 AND reason=''",
             (task['dataset'], task['symbol']))}
         if task['dataset'] in ('daily_bars', 'minute_bars'):
             # A factor date with no base bar could previously have exhausted retries.
             # Newly arriving base data makes it eligible again; routine refreshes do not.
             self.db.executemany("DELETE FROM coverage WHERE dataset='adj_factors' AND symbol=? AND session_date=? AND complete=0",
                                 [(task['symbol'], d) for d in newly_present])
-        self.db.executemany('''INSERT INTO coverage (dataset,symbol,session_date,complete,gap_attempts) VALUES (?,?,?,?,?)
+        self.db.executemany('''INSERT INTO coverage (dataset,symbol,session_date,complete,gap_attempts,reason,evidence) VALUES (?,?,?,?,?,?,?)
             ON CONFLICT(dataset,symbol,session_date) DO UPDATE SET complete=excluded.complete,
-              gap_attempts=CASE WHEN excluded.complete=1 THEN 0 ELSE coverage.gap_attempts+1 END''',
-                            [(task['dataset'], task['symbol'], d, int(d not in missing), int(d in missing)) for d in sessions])
+              gap_attempts=CASE WHEN excluded.complete=1 THEN 0 ELSE coverage.gap_attempts+excluded.gap_attempts END,
+              reason=excluded.reason,evidence=excluded.evidence''',
+                            [(task['dataset'], task['symbol'], d, int(d not in missing), int(d in missing and count_attempt),
+                              exemptions[d]['state'] if d in exemptions else gap_reasons.get(d, '') if d in missing else '',
+                              json.dumps(exemptions[d]['evidence']) if d in exemptions else '') for d in sessions])
         self.db.execute('''UPDATE batch SET status='complete' WHERE status='deferred' AND dataset=? AND symbol=?
             AND NOT EXISTS (SELECT 1 FROM coverage c WHERE c.dataset=batch.dataset AND c.symbol=batch.symbol
                 AND c.session_date BETWEEN batch.start AND batch.end AND c.complete=0)''',
@@ -186,7 +212,7 @@ def _sync(backend, config, request, now):
                         closed = journal.deferred_dates(dataset, security, limit)
                         owed = set(sessions) - journal.covered(dataset, security, limit)
                         if not resuming:
-                            owed.update(set(refresh) - closed)
+                            owed.update(set(refresh) - closed - journal.excused_dates(dataset, security))
                         if owed:
                             existing = [t for t in tasks if t['dataset'] == dataset and t['symbol'] == security]
                             if existing:
@@ -246,11 +272,13 @@ def _sync(backend, config, request, now):
                                 raise receipt
                             sessions = backend.sessions(task['start'], task['end'])
                             missing = receipt['gaps']
-                            journal.record(task, sessions, {r['session_date'] for r in missing})
+                            journal.record(task, sessions, {r['session_date'] for r in missing}, receipt.get('not_expected', []),
+                                           gap_reasons={r['session_date']: r.get('reason', '') for r in missing})
                             closed = journal.deferred_dates(task['dataset'], task['symbol'], limit)
                             state = ('deferred' if all(r['session_date'] in closed for r in missing) else 'partial') if missing else 'complete'
                             if missing:
-                                receipt = {**receipt, 'gap_reason': 'source_absence_unconfirmed',
+                                reasons = sorted({r.get('reason', 'source_absence_unconfirmed') for r in missing})
+                                receipt = {**receipt, 'gap_reason': reasons[0] if len(reasons) == 1 else 'mixed',
                                            'automatic_retry': state != 'deferred', 'gap_retry_limit': limit}
                             journal.status(task, state, receipt, now.isoformat())
                             results.append({**task, 'status': state, **receipt})
@@ -322,3 +350,61 @@ def sync(backend, config, request, now):
         result['failed_batches'] += sum(r.get('failed_batches', 0) for r in recovered)
         result['complete'] = result['complete'] and not failures and all(r['complete'] for r in recovered)
     return result
+
+
+def classify_gaps(backend, config, request, now):
+    """Reassess receipts from stored bars and source evidence, without fetching bars."""
+    maximum = request.get('max_batches', 100)
+    require(type(maximum) is int and maximum > 0, 'max_batches 须为正整数。')
+    with writer(config['root']):
+        writable(config['root'], config)
+        journal = Journal(config['root'])
+        try:
+            tasks = []
+            selected = set(request.get('symbols') or [])
+            for row in journal.db.execute('SELECT id,dataset,symbol,start,end,status FROM batch ORDER BY updated_at,rowid'):
+                task = dict(zip(('id', 'dataset', 'symbol', 'start', 'end', 'previous_status'), row))
+                task['original_start'], task['original_end'] = task['start'], task['end']
+                if selected and task['symbol'] not in selected:
+                    continue
+                if request.get('start'):
+                    task['start'] = max(task['start'], request['start'])
+                if request.get('end'):
+                    task['end'] = min(task['end'], request['end'])
+                if task['start'] > task['end']:
+                    continue
+                # Revisit previously exempted receipts on explicit refresh too.
+                relevant = journal.db.execute('''SELECT 1 FROM coverage WHERE dataset=? AND symbol=?
+                    AND session_date BETWEEN ? AND ? AND (complete=0 OR (? AND reason!='')) LIMIT 1''',
+                    (task['dataset'], task['symbol'], task['start'], task['end'], bool(request.get('refresh')))).fetchone()
+                if relevant or task['previous_status'] != 'complete':
+                    tasks.append(task)
+            results = []
+            for task in tasks[:maximum]:
+                try:
+                    receipt = backend.review(task, refresh=request.get('refresh', False))
+                    sessions = backend.sessions(task['start'], task['end'])
+                    missing = {r['session_date'] for r in receipt['gaps']}
+                    journal.record(task, sessions, missing, receipt.get('not_expected', []), count_attempt=False,
+                                   gap_reasons={r['session_date']: r.get('reason', '') for r in receipt['gaps']})
+                    closed = journal.deferred_dates(task['dataset'], task['symbol'], config.get('gap_retry_limit', 3))
+                    state = ('complete' if not missing else 'failed' if task['previous_status'] == 'failed' else
+                             'deferred' if missing <= closed else 'partial')
+                    # A narrowed reassessment cannot complete a batch with holes outside it.
+                    checked = {r[0] for r in journal.db.execute('''SELECT session_date FROM coverage
+                        WHERE dataset=? AND symbol=? AND complete=1 AND session_date BETWEEN ? AND ?''',
+                        (task['dataset'], task['symbol'], task['original_start'], task['original_end']))}
+                    remaining = set(backend.sessions(task['original_start'], task['original_end'])) - checked
+                    if state == 'complete' and remaining:
+                        state = task['previous_status'] if task['previous_status'] != 'complete' else 'partial'
+                    journal.status(task, state, receipt, now.isoformat())
+                    results.append({**task, 'status': state, **receipt})
+                except Exception as exc:
+                    results.append({**task, 'status': 'failed', 'error': str(exc)})
+            return {'complete': len(results) == len(tasks) and all(r['status'] == 'complete' for r in results), 'batches': results,
+                    'reviewed_batches': len(results), 'remaining_batches': max(0, len(tasks) - len(results)),
+                    'failed_batches': sum(r['status'] == 'failed' for r in results),
+                    'evidence_failures': [f for r in results for f in r.get('evidence_failures', [])],
+                    'bars_fetched': False, **space(config['root'], config)}
+        finally:
+            journal.close()

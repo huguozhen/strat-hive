@@ -76,7 +76,7 @@ strathive data history clean-staging
 
 `maintain --retain-days N` 过期早于 N 天的旧快照，并清理已超过等待期的文件；最新快照及其全部历史行情保留。默认文件回收等待期至少 24 小时，正在查询的快照暂不回收。不带保留期时仅清理至少 24 小时未修改的遗留 staging，`--compact` 显式合并小文件，低空间时可只回收而不合并。组件已卸载也能运行 `clean-staging`，该命令只清理暂存目录。清空分钟清单保留已采集的数据。
 
-托管环境位于 XDG 数据目录的 `strathive/components/history/environments/`，下载缓存单独保存。原来手工配置的 Python 仍可通过高级 configure 命令使用。配置存放于既有 XDG `settings.json` 的独立 `history` 项：`enabled`、`root`、`python`、`minute_symbols`、`minute_days`、`memory_limit`（默认 2GB）、`threads`（2）、`fetch_workers`（2）、`write_batch_size`（100）、`warn_gb`（20）、`pause_gb`（10）、`timeout_seconds`（86400）、`gap_retry_limit`（3）和 `schedule`。`configure --timeout-hours N --gap-retry-limit N` 调整超时和缺口重查上限，既有配置的旧值保持不变，重新 schedule 时会同步设置其超时。路径与证券标识在入口规范化，解释器保留 venv 符号链接路径。少于 10GB 剩余空间时暂停新增历史写入，状态、查询与不做合并的回收仍可使用。HTTP 来源使用系统受信任 CA 验证 TLS，可使用标准 `SSL_CERT_FILE`，没有关闭证书校验。
+托管环境位于 XDG 数据目录的 `strathive/components/history/environments/`，下载缓存单独保存。原来手工配置的 Python 仍可通过高级 configure 命令使用。配置存放于既有 XDG `settings.json` 的独立 `history` 项：`enabled`、`root`、`python`、`minute_symbols`、`minute_days`、`memory_limit`（默认 2GB）、`threads`（2）、`fetch_workers`（2）、`write_batch_size`（100）、`warn_gb`（20）、`pause_gb`（10）、`timeout_seconds`（86400）、`gap_retry_limit`（3）、`evidence_enabled`（true）、`evidence_requests`（100）和 `schedule`。`configure --timeout-hours N --gap-retry-limit N` 调整超时和缺口重查上限，既有配置的旧值保持不变，重新 schedule 时会同步设置其超时。`--evidence/--no-evidence` 控制新增取证，`--evidence-requests N` 设置每进程来源查询组数预算。路径与证券标识在入口规范化，解释器保留 venv 符号链接路径。少于 10GB 剩余空间时暂停新增历史写入，状态、查询与不做合并的回收仍可使用。HTTP 来源使用系统受信任 CA 验证 TLS，可使用标准 `SSL_CERT_FILE`，没有关闭证书校验。
 
 ## 数据与查询约定
 
@@ -88,9 +88,11 @@ strathive data history clean-staging
 - 仅保存累计后复权因子；前复权归一到同一个快照中该证券本地最新因子日。结果包含因子锚点日期、因子来源及快照。缺任何请求行的因子时，该证券的调整后行为空，`missing_factors` 列出缺口，`complete=false`，不会回退到原价或假定因子为 1。
 - 查询固定并锁定整次读取的 DuckLake 快照，原始和因子不会读到不同发布时刻。相同行情仅获取时间变化时不发布新修订，最新行保留最近一次内容变化的获取时间；成功重查记在同步 journal。旧快照按显式维护或排班保留期回收，最新快照始终保有完整历史行情。
 - 分钟桶不跨午休，缺分钟不造行，缺行或未结束的周期标记 `complete=false`。周／月／季度以自然周期边界和实际交易日判断完整性，只请求半周也会标记未完整。
-- 覆盖按请求中的证券、交易日及分钟键核对。缺行不自动解释为停牌；已经确认的上市日前日期标为无需覆盖，未知上市日、停牌或源端不支持造成的缺行仍明确显示。源端成功返回仍缺行，默认累计重查 3 次后转 deferred，排除自动重试而保持覆盖不完整；`gap_retry_state` 说明日期重查次数和是否仍自动补跑。真正源端失败不受该上限影响。基金目录只说明当前证券身份，不构建历史证券池。
+- 覆盖按请求中的证券、交易日及分钟键核对。已确认的上市日前日期、独立证据确认的全天停牌和基金无竞价 K 线日期无需覆盖；`not_expected` 列出后两者的日期、原因、来源和归档引用。未知日期仍明确显示。原因未知的缺行默认累计成功重查 3 次后转 deferred，保持覆盖不完整；确认有成交但缺行（missing_bar）、证据冲突（conflicting_evidence）仍保持可补跑。`gap_retry_state` 说明日期重查次数和是否自动补跑；源端失败不受未知缺口上限影响。基金目录只说明当前证券身份，不构建历史证券池。
 - 源端分钟窗口约 95 个交易日是能力说明；更长请求会采可达数据并报告未覆盖日期，已有本地旧数据继续参与覆盖与查询。三年／60 日均为补齐窗口，不是查询或保留上限。
 - 返回不超过 10000 根可直接打印；超过时返回 `history_export_required`，须用 `--output`。JSONL／CSV 逐证券流式导出全部行，另附 `.manifest.json` 记录行数、请求、快照和缺口。导出不覆盖已有路径，中途失败不留下部分结果文件。
+
+证据接入使用固定组件中已有适配，不增加 Core 依赖。来源无数据不代表无交易；可用 `data history classify-gaps --max-batches 100` 重评估旧缺口而不重抓行情，支持证券、日期及 `--refresh`。详见 [停牌证据接入记录](停牌证据接入记录.md)，包含实际来源样本及可得性限制。
 
 ## 调度与恢复
 

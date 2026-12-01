@@ -125,7 +125,7 @@ def period_bounds(session, period):
     return date(at.year, month, 1), date(at.year, last_month, monthrange(at.year, last_month)[1])
 
 
-def aggregate(rows, period, sessions):
+def aggregate(rows, period, sessions, *, optional_sessions=()):
     require(period in PERIODS, '不支持的 K 线周期。')
     if period in ('1m', '1d'):
         return rows
@@ -159,12 +159,13 @@ def aggregate(rows, period, sessions):
                    'base_count': len(values)}
             row.pop('factor', None)
             if period.endswith('m'):
-                expected = int(period[:-1])
-                complete = len({r['interval_end'] for r in values}) == expected
+                expected = 0 if values[0]['session_date'] in optional_sessions else int(period[:-1])
+                complete = expected == 0 or len({r['interval_end'] for r in values}) == expected
             else:
                 expected_days = {d for d in sessions if first <= d <= last}
                 expected = len(expected_days)
-                complete = bool(expected) and {r['session_date'] for r in values} == expected_days
+                present_days = {r['session_date'] for r in values}
+                complete = expected_days <= present_days <= expected_days | set(optional_sessions)
             row.update(expected_count=expected, complete=complete)
             result.append(row)
     return result

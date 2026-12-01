@@ -27,9 +27,11 @@ def install(data, output):
 
     @history.command('configure')
     def configure(python: Path | None = None, root: Path | None = None,
-                  minute_security: list[str] = typer.Option(None), minute_days: int = 60,
+                  minute_security: list[str] = typer.Option(None), minute_days: int | None = typer.Option(None, min=1),
                   timeout_hours: int | None = typer.Option(None, min=1),
-                  gap_retry_limit: int | None = typer.Option(None, min=1)):
+                  gap_retry_limit: int | None = typer.Option(None, min=1),
+                  evidence: bool | None = typer.Option(None, '--evidence/--no-evidence', help='自动为缺口补查停牌／无成交证据。'),
+                  evidence_requests: int | None = typer.Option(None, min=1, help='每次历史进程新增证据请求组数上限，默认 100。')):
         values = data_configuration(settings.settings())
         config = configuration(values)
         if python is not None:
@@ -38,11 +40,16 @@ def install(data, output):
             config['root'] = str(root.expanduser().resolve())
         if minute_security is not None:
             config['minute_symbols'] = [symbol(s) for s in minute_security]
-        config['minute_days'] = minute_days
+        if minute_days is not None:
+            config['minute_days'] = minute_days
         if timeout_hours is not None:
             config['timeout_seconds'] = timeout_hours * 3600
         if gap_retry_limit is not None:
             config['gap_retry_limit'] = gap_retry_limit
+        if evidence is not None:
+            config['evidence_enabled'] = evidence
+        if evidence_requests is not None:
+            config['evidence_requests'] = evidence_requests
         config = configuration({'history': config})
         config['enabled'] = True
         values['history'] = config
@@ -67,6 +74,17 @@ def install(data, output):
     @history.command('inspect')
     def inspect():
         output(History().call('inspect'))
+
+    @history.command('classify-gaps')
+    def classify_gaps(security: list[str] = typer.Option(None), start: str | None = None, end: str | None = None,
+                      max_batches: int = typer.Option(100, min=1), refresh: bool = False):
+        if start or end:
+            window(start or end, end or utcnow().date().isoformat(), utcnow())
+        result = History().call('classify', request={'symbols': [symbol(s) for s in security] if security else None,
+            'start': start, 'end': end, 'max_batches': max_batches, 'refresh': refresh})
+        output(result)
+        if result['failed_batches'] or any(f['code'] == 'evidence_source_failed' for f in result.get('evidence_failures', [])):
+            raise typer.Exit(1)
 
     @history.command('maintain')
     def maintain(retain_days: int | None = typer.Option(None, min=1, help='回收早于此天数的旧快照，保留最新完整历史。'),
