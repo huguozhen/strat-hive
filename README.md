@@ -106,3 +106,21 @@ strathive valuation run --run-id 1 --offline
 带持仓建账、持仓交接会按生效日期自动获取收盘价并回显；行情不可用时事实仍可入账，市值标为待估值。配置恢复后可用 `strathive valuation complete --run-id 1` 补齐空缺计量，已保存价格保持原值。期初及交接价格随账本备份，不依赖行情缓存恢复。
 
 历史数据的范围、复权、聚合和资源约定见 [F001 阶段 D](docs/F001-data-service/D阶段历史数据.md)。
+
+首次全市场回填可分开采日线与因子，并限制单次任务量；再次运行优先续接未完成范围。`1d`／`1m` 默认包含因子，使用 `--without-factors` 可拆分：
+
+```sh
+strathive data sync --period 1d --without-factors --max-batches 500
+strathive data sync --period factors --max-batches 500
+strathive data sync --retry-only --retry-status failed --max-batches 500
+strathive data sync --period 1d --end 2026-12-01 --completed-only
+strathive data history schedule --daily-at 18:00 --minute-at 18:15 \
+  --factors-at 18:30 --retry-at 20:00 --maintain-at 04:00 \
+  --timeout-hours 24 --max-batches 500 --retain-days 7
+```
+
+排班时间均为北京时间，重叠任务等锁串行执行；超时包括等待时间。默认每次最多处理 500 个证券／数据集任务，完整回填需要多次运行，数量和耗时随来源而变；手动同步省略 `--max-batches` 可运行全部范围。排班配置会保存，再次执行 `schedule` 时复用；已有定时器需重新执行该命令才更新，组件安装不会自行启用它们。
+
+持续源端缺行默认成功重查 3 次后暂缓自动补跑，保留 `deferred` 和缺口，`complete=false`，不推定为停牌。真正失败的批次仍可重试；主动重查暂缓范围用 `data sync --retry-only --retry-status deferred`。`status` 显示批次尝试次数，`data bars` 同时显示缺口的重试状态。
+
+历史库保留最新快照的全部行情，旧快照另占磁盘。新排班的维护任务默认保留最近 7 天旧快照，过期文件再等待至少 24 小时后回收；查询中的快照暂不回收，因此空间不会立即下降。手动使用 `data history maintain --retain-days 7`；不带保留期仅清理遗留 staging，`--compact` 才合并小文件。组件卸载后仍可用 `data history clean-staging` 清理至少 24 小时未修改的暂存目录。回收旧快照会失去对应旧版本的查询能力，不按行情日期删除最新历史。[Issue #10 修复与验证](docs/F001-data-service/Issue10历史同步修复.md)

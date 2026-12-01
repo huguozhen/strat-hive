@@ -1,8 +1,8 @@
 [Unit]
-Description=StratHive historical retry at 20:00 Beijing
+Description=StratHive historical retry (Beijing time)
 
 [Timer]
-OnCalendar=*-*-* 20:00:00 Asia/Shanghai
+OnCalendar=*-*-* @AT@:00 Asia/Shanghai
 Persistent=true
 Unit=strathive-history-retry.service
 

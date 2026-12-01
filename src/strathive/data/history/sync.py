@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 import fcntl
 import json
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -13,13 +14,18 @@ from strathive.core.rules import LedgerError, SHANGHAI, require
 from .bars import day, window
 
 
+def source_message(error):
+    message = re.sub(r'\s*\(check the source with cne[^)]*\)', '', str(error))
+    return message + '；检查 strathive data history doctor，然后用 strathive data sync --retry-only --retry-status failed 补跑失败范围。'
+
+
 @contextmanager
-def writer(root):
+def writer(root, *, wait=False):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     with (root / 'strathive-writer.lock').open('a') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as exc:
             raise LedgerError('history_busy', '历史库已有同步／维护任务。') from exc
         try:
@@ -54,52 +60,74 @@ class Journal:
             dataset TEXT, symbol TEXT, session_date TEXT, complete INTEGER,
             PRIMARY KEY(dataset,symbol,session_date));
         ''')
+        # Additive receipt migration: existing prices and pending work are retained.
+        for table, column in (('batch', 'attempts'), ('coverage', 'gap_attempts')):
+            if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
+                self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
+        self.db.commit()
 
     def close(self):
         self.db.close()
 
-    def pending(self):
+    def pending(self, mode='unfinished'):
+        states = {'unfinished': ('pending', 'running', 'failed', 'partial'),
+                  'failed': ('failed',), 'deferred': ('deferred',)}[mode]
         return [dict(zip(('id', 'dataset', 'symbol', 'start', 'end'), r)) for r in self.db.execute(
-            "SELECT id,dataset,symbol,start,end FROM batch WHERE status != 'complete' ORDER BY rowid")]
+            f"SELECT id,dataset,symbol,start,end FROM batch WHERE status IN ({','.join('?' for _ in states)}) ORDER BY rowid", states)]
 
     def add(self, dataset, symbol, first, last, now):
         task = dict(id=uuid.uuid4().hex, dataset=dataset, symbol=symbol, start=first, end=last)
-        self.db.execute('INSERT INTO batch VALUES (?,?,?,?,?,?,?,?)',
+        self.db.execute('INSERT INTO batch (id,dataset,symbol,start,end,status,detail,updated_at) VALUES (?,?,?,?,?,?,?,?)',
                         (*task.values(), 'pending', '{}', now))
         self.db.commit()
         return task
 
     def status(self, task, status, detail, now):
-        self.db.execute('UPDATE batch SET status=?,detail=?,updated_at=? WHERE id=?',
-                        (status, json.dumps(detail, ensure_ascii=False), now, task['id']))
+        self.db.execute("UPDATE batch SET status=?,detail=?,updated_at=?,attempts=attempts+? WHERE id=?",
+                        (status, json.dumps(detail, ensure_ascii=False), now, int(status == 'running'), task['id']))
         self.db.commit()
 
-    def covered(self, dataset, symbol):
-        return {r[0] for r in self.db.execute('SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=1',
-                                             (dataset, symbol))}
+    def covered(self, dataset, symbol, limit=3):
+        """Dates already examined, including disclosed gaps with exhausted retries."""
+        return {r[0] for r in self.db.execute('SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND (complete=1 OR gap_attempts>=?)',
+                                             (dataset, symbol, limit))}
+
+    def deferred_dates(self, dataset, symbol, limit):
+        return {r[0] for r in self.db.execute('SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=0 AND gap_attempts>=?',
+                                             (dataset, symbol, limit))}
 
     def record(self, task, sessions, missing):
-        self.db.executemany('INSERT OR REPLACE INTO coverage VALUES (?,?,?,?)',
-                            [(task['dataset'], task['symbol'], d, int(d not in missing)) for d in sessions])
+        newly_present = set(sessions) - missing - {r[0] for r in self.db.execute(
+            'SELECT session_date FROM coverage WHERE dataset=? AND symbol=? AND complete=1',
+            (task['dataset'], task['symbol']))}
+        if task['dataset'] in ('daily_bars', 'minute_bars'):
+            # A factor date with no base bar could previously have exhausted retries.
+            # Newly arriving base data makes it eligible again; routine refreshes do not.
+            self.db.executemany("DELETE FROM coverage WHERE dataset='adj_factors' AND symbol=? AND session_date=? AND complete=0",
+                                [(task['symbol'], d) for d in newly_present])
+        self.db.executemany('''INSERT INTO coverage (dataset,symbol,session_date,complete,gap_attempts) VALUES (?,?,?,?,?)
+            ON CONFLICT(dataset,symbol,session_date) DO UPDATE SET complete=excluded.complete,
+              gap_attempts=CASE WHEN excluded.complete=1 THEN 0 ELSE coverage.gap_attempts+1 END''',
+                            [(task['dataset'], task['symbol'], d, int(d not in missing), int(d in missing)) for d in sessions])
+        self.db.execute('''UPDATE batch SET status='complete' WHERE status='deferred' AND dataset=? AND symbol=?
+            AND NOT EXISTS (SELECT 1 FROM coverage c WHERE c.dataset=batch.dataset AND c.symbol=batch.symbol
+                AND c.session_date BETWEEN batch.start AND batch.end AND c.complete=0)''',
+                        (task['dataset'], task['symbol']))
         self.db.commit()
 
 
 def _sync(backend, config, request, now):
     """Vendor calls run in at most two lanes; validated writes stay serial."""
     root = config['root']
-    with writer(root):
+    with writer(root, wait=request.get('scheduled', False)):
         writable(root, config)
-        if request.get('scheduled'):
-            # Persistent timers can wake up on a holiday or before today's close.
-            today = now.astimezone(SHANGHAI).date()
-            final = today if now.astimezone(SHANGHAI).strftime('%H:%M') >= '15:05' else today - timedelta(days=1)
-            dates = backend.sessions((final - timedelta(days=30)).isoformat(), final.isoformat())
-            require(bool(dates), '日历无法确定已完成交易日。', 'history_calendar_gap')
-            request = {**request, 'end': dates[-1]}
         journal = Journal(root)
         try:
+            limit = config.get('gap_retry_limit', 3)
+            allowed = None
+            end = None
             if request.get('retry_only'):
-                tasks = journal.pending()
+                tasks = journal.pending(request.get('retry_status', 'unfinished'))
             else:
                 # Refresh only required reference datasets; never invoke bare cne init/run.
                 plan_id = request.get('_plan_id') or uuid.uuid4().hex
@@ -114,10 +142,18 @@ def _sync(backend, config, request, now):
                 backend.reference(scope)
                 end = request.get('end') or now.astimezone(SHANGHAI).date().isoformat()
                 today = now.astimezone(SHANGHAI)
-                if request.get('end') and end == today.date().isoformat() and today.strftime('%H:%M') < '15:05':
-                    raise LedgerError('history_session_unfinished', '盘后批量同步须等待北京时间 15:05；可查询已有历史。')
+                if request.get('end') and end == today.date().isoformat() and today.strftime('%H:%M') < '15:05' and not (request.get('scheduled') or request.get('completed_only')):
+                    raise LedgerError('history_session_unfinished', '盘后批量同步须等待北京时间 15:05；使用 --completed-only 仅采已完成日期，或 --end 指定之前的交易日。')
                 if end == today.date().isoformat() and today.strftime('%H:%M') < '15:05':
                     end = (day(end) - timedelta(days=1)).isoformat()
+                if request.get('scheduled') or request.get('completed_only'):
+                    dates = backend.sessions((day(end) - timedelta(days=30)).isoformat(), end)
+                    require(bool(dates), '日历无法确定已完成交易日。', 'history_calendar_gap')
+                    end = dates[-1]
+                    if request.get('start') and request['start'] > end:
+                        journal.db.execute('DELETE FROM planning WHERE id=?', (plan_id,))
+                        journal.db.commit()
+                        return {'complete': True, 'batches': [], 'effective_end': end, 'skipped': 'no_completed_sessions', **space(root, config)}
                 daily_start = request.get('start') or day(end).replace(year=day(end).year - 3,
                                             day=min(day(end).day, 28) if day(end).month == 2 else day(end).day).isoformat()
                 window(daily_start, end, now)
@@ -129,6 +165,8 @@ def _sync(backend, config, request, now):
                 factor_symbols = sorted(set(daily_symbols) | set(minute_symbols if 'minute_bars' in datasets else []))
                 allowed = {dataset: set(minute_symbols if dataset == 'minute_bars' else factor_symbols if dataset == 'adj_factors' else daily_symbols) for dataset in datasets}
                 tasks = [t for t in journal.pending() if t['dataset'] in allowed and t['symbol'] in allowed[t['dataset']]]
+                backlog = {r[0] for r in journal.db.execute("SELECT id FROM batch WHERE status IN ('pending','running')")}
+                resuming = any(t['id'] in backlog for t in tasks)
                 minute_start = daily_start
                 for dataset in datasets:
                     symbols = minute_symbols if dataset == 'minute_bars' else factor_symbols if dataset == 'adj_factors' else daily_symbols
@@ -145,8 +183,10 @@ def _sync(backend, config, request, now):
                     sessions = backend.sessions(start, end)
                     refresh = sessions[-(2 if dataset == 'minute_bars' else 5):]
                     for security in sorted(set(symbols)):
-                        owed = set(sessions) - journal.covered(dataset, security)
-                        owed.update(refresh)
+                        closed = journal.deferred_dates(dataset, security, limit)
+                        owed = set(sessions) - journal.covered(dataset, security, limit)
+                        if not resuming:
+                            owed.update(set(refresh) - closed)
                         if owed:
                             existing = [t for t in tasks if t['dataset'] == dataset and t['symbol'] == security]
                             if existing:
@@ -159,6 +199,15 @@ def _sync(backend, config, request, now):
                 journal.db.execute('DELETE FROM planning WHERE id=?', (plan_id,))
                 journal.db.commit()
             results = []
+            # Old pending work precedes newly created refresh work, so bounded runs
+            # advance through the universe instead of refreshing its first symbols forever.
+            tasks.sort(key=lambda t: t['dataset'] == 'adj_factors')
+            excluded = set(request.get('_exclude_batches', []))
+            tasks = [t for t in tasks if t['id'] not in excluded]
+            maximum = request.get('max_batches')
+            if maximum is not None:
+                require(type(maximum) is int and maximum > 0, 'max_batches 须为正整数。')
+                tasks = tasks[:maximum]
             # Each source call returns either data or an exception; one symbol must not cancel others.
             def fetch(task):
                 try:
@@ -198,18 +247,33 @@ def _sync(backend, config, request, now):
                             sessions = backend.sessions(task['start'], task['end'])
                             missing = receipt['gaps']
                             journal.record(task, sessions, {r['session_date'] for r in missing})
-                            state = 'partial' if missing else 'complete'
+                            closed = journal.deferred_dates(task['dataset'], task['symbol'], limit)
+                            state = ('deferred' if all(r['session_date'] in closed for r in missing) else 'partial') if missing else 'complete'
+                            if missing:
+                                receipt = {**receipt, 'gap_reason': 'source_absence_unconfirmed',
+                                           'automatic_retry': state != 'deferred', 'gap_retry_limit': limit}
                             journal.status(task, state, receipt, now.isoformat())
                             results.append({**task, 'status': state, **receipt})
                         except Exception as exc:
                             code = exc.code if isinstance(exc, LedgerError) else 'history_source_failed'
-                            detail = {'error': code, 'message': str(exc)}
-                            journal.status(task, 'failed', detail, now.isoformat())
-                            results.append({**task, 'status': 'failed', **detail})
+                            detail = {'error': code, 'message': source_message(exc) if code == 'history_source_failed' else str(exc)}
+                            state = 'pending' if code == 'history_base_pending' else 'failed'
+                            journal.status(task, state, detail, now.isoformat())
+                            results.append({**task, 'status': state, **detail})
                             if code == 'history_low_space':
                                 raise
-            return {'complete': all(r['status'] == 'complete' for r in results),
-                    'batches': results, 'pending_batches': len(journal.pending()), **space(root, config)}
+            in_scope = lambda t: allowed is None or (t['dataset'] in allowed and t['symbol'] in allowed[t['dataset']])
+            pending = [t for t in journal.pending() if in_scope(t)]
+            deferred = [t for t in journal.pending('deferred') if in_scope(t)]
+            return {'complete': not pending and not deferred and all(r['status'] == 'complete' for r in results),
+                    'batches': results, 'pending_batches': len(pending), 'deferred_batches': len(deferred),
+                    'failed_batches': sum(r['status'] == 'failed' for r in results),
+                    'continuation_needed': bool(pending), 'effective_end': end, **space(root, config)}
+        except LedgerError as exc:
+            if exc.code in ('invalid_input', 'history_session_unfinished') and not request.get('retry_only'):
+                journal.db.execute('DELETE FROM planning WHERE id=?', (plan_id,))
+                journal.db.commit()
+            raise
         finally:
             journal.close()
 
@@ -218,21 +282,43 @@ def sync(backend, config, request, now):
     """Also recover requests interrupted while preparing their reference data/scope."""
     planning = []
     if request.get('retry_only'):
-        with writer(config['root']):
+        with writer(config['root'], wait=request.get('scheduled', False)):
             journal = Journal(config['root'])
             try:
-                planning = list(journal.db.execute('SELECT id,request FROM planning ORDER BY rowid'))
+                if request.get('retry_status', 'unfinished') != 'deferred':
+                    planning = list(journal.db.execute('SELECT id,request FROM planning ORDER BY rowid'))
             finally:
                 journal.close()
     recovered, failures = [], []
     for plan_id, payload in planning:
         try:
-            recovered.append(_sync(backend, config, {**json.loads(payload), '_plan_id': plan_id}, now))
+            recovery = {**json.loads(payload), '_plan_id': plan_id, 'scheduled': request.get('scheduled', False)}
+            if request.get('max_batches') is not None:
+                recovery['max_batches'] = max(1, request['max_batches'] - sum(len(r['batches']) for r in recovered))
+            recovered.append(_sync(backend, config, recovery, now))
+            if request.get('max_batches') and sum(len(r['batches']) for r in recovered) >= request['max_batches']:
+                break
         except Exception as exc:
             failures.append({'plan_id': plan_id, 'message': str(exc)})
-    result = _sync(backend, config, request, now)
+    remaining = None if not request.get('max_batches') else request['max_batches'] - sum(len(r['batches']) for r in recovered)
+    if remaining is not None and remaining <= 0:
+        with writer(config['root'], wait=request.get('scheduled', False)):
+            journal = Journal(config['root'])
+            try:
+                pending, deferred = len(journal.pending()), len(journal.pending('deferred'))
+                plans_left = journal.db.execute('SELECT count(*) FROM planning').fetchone()[0]
+                result = {'complete': not pending and not deferred and not plans_left, 'batches': [],
+                          'pending_batches': pending, 'deferred_batches': deferred, 'pending_plans': plans_left,
+                          'continuation_needed': bool(pending or plans_left), 'failed_batches': 0, **space(config['root'], config)}
+            finally:
+                journal.close()
+    else:
+        excluded = [b['id'] for r in recovered for b in r['batches']]
+        result = _sync(backend, config, {**request, '_exclude_batches': excluded,
+                                       **({'max_batches': remaining} if remaining is not None else {})}, now)
     if planning:
         result['recovered_plans'] = recovered
         result['planning_failures'] = failures
+        result['failed_batches'] += sum(r.get('failed_batches', 0) for r in recovered)
         result['complete'] = result['complete'] and not failures and all(r['complete'] for r in recovered)
     return result

@@ -8,7 +8,7 @@
 - CNEquity 的 TDX 日线／1 分钟适配、Sina 后复权因子及交易所 ETF 目录，使用该版本随包的 `equitylake_core` 写入嵌入式 DuckLake。目录库为 SQLite，行情为 Parquet；不启动 HTTP 服务或数据库服务器。
 - 默认日线覆盖当前沪深股票及交易所目录中的所有 ETF，首次窗口为向前推三个自然年；不把目录不在 TDX 中的 ETF 静默排除。分钟清单默认空，默认回填 60 个实际交易日。支持显式证券与日期。
 - 周／月／季度由日线聚合，5／15／30／60 分钟由 1 分钟聚合；仅基础日线和 1 分钟线进行源端同步。
-- 单写者锁、按证券／数据集的持久批次、部分缺口、规划失败和中断恢复；20:00 重跑仅处理未完成任务。两个抓取线程，每批最多 100 个证券发布一次快照，以控制初始回填反复重写分区和保留旧修订的成本。
+- 单写者锁、按证券／数据集的持久批次、部分缺口、规划失败和中断恢复；定时任务重叠时等锁串行。两个抓取线程，每批最多 100 个证券发布一次快照。`--max-batches` 限制单次证券／数据集任务数，已有回填队列优先于新回看任务。Issue #10 后补充的收敛与回收策略见 [修复记录](Issue10历史同步修复.md)。
 - 未复权历史收盘可进入既有期初／交接取价路由；历史行不复制到报价缓存或账本。银河、历史后端缺失时均可继续使用原有账本命令。
 - 不采集财报、新闻、信号、逐笔、盘口或完整历史证券池。未实现收益率曲线、逐日账本回放、总回报或完整回测。
 
@@ -60,19 +60,23 @@ strathive data history clear-minute-list
 # 显式手动范围，独立于默认清单。
 strathive data sync --security SH.600519 --security SZ.159915 \
   --period all --start 2026-11-09 --end 2026-11-23
-strathive data sync --retry-only
+strathive data sync --retry-only --max-batches 500
+strathive data sync --retry-only --retry-status failed
+strathive data sync --period 1d --without-factors --max-batches 500
+strathive data sync --period factors --max-batches 500
 
 strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23 --period 1d
 strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23 \
   --period 60m --adjustment qfq --output /tmp/510300-60m.jsonl
 strathive data history status
 strathive data history inspect
-strathive data history maintain
+strathive data history maintain --retain-days 7
+strathive data history clean-staging
 ```
 
-`maintain` 仅显式合并小文件，不自动过期快照、删除旧修订或按日期淘汰行情。清空分钟清单也保留已采集的数据。
+`maintain --retain-days N` 过期早于 N 天的旧快照，并清理已超过等待期的文件；最新快照及其全部历史行情保留。默认文件回收等待期至少 24 小时，正在查询的快照暂不回收。不带保留期时仅清理至少 24 小时未修改的遗留 staging，`--compact` 显式合并小文件，低空间时可只回收而不合并。组件已卸载也能运行 `clean-staging`，该命令只清理暂存目录。清空分钟清单保留已采集的数据。
 
-托管环境位于 XDG 数据目录的 `strathive/components/history/environments/`，下载缓存单独保存。原来手工配置的 Python 仍可通过高级 configure 命令使用。配置存放于既有 XDG `settings.json` 的独立 `history` 项：`enabled`、`root`、`python`、`minute_symbols`、`minute_days`、`memory_limit`（默认 2GB）、`threads`（2）、`fetch_workers`（2）、`write_batch_size`（100）、`warn_gb`（20）、`pause_gb`（10）、`timeout_seconds`（21600）。路径与证券标识在入口规范化，解释器保留 venv 符号链接路径。少于 10GB 剩余空间时暂停新增历史写入，状态和查询仍可使用。HTTP 来源使用系统受信任 CA 验证 TLS，可使用标准 `SSL_CERT_FILE`，没有关闭证书校验。
+托管环境位于 XDG 数据目录的 `strathive/components/history/environments/`，下载缓存单独保存。原来手工配置的 Python 仍可通过高级 configure 命令使用。配置存放于既有 XDG `settings.json` 的独立 `history` 项：`enabled`、`root`、`python`、`minute_symbols`、`minute_days`、`memory_limit`（默认 2GB）、`threads`（2）、`fetch_workers`（2）、`write_batch_size`（100）、`warn_gb`（20）、`pause_gb`（10）、`timeout_seconds`（86400）、`gap_retry_limit`（3）和 `schedule`。`configure --timeout-hours N --gap-retry-limit N` 调整超时和缺口重查上限，既有配置的旧值保持不变，重新 schedule 时会同步设置其超时。路径与证券标识在入口规范化，解释器保留 venv 符号链接路径。少于 10GB 剩余空间时暂停新增历史写入，状态、查询与不做合并的回收仍可使用。HTTP 来源使用系统受信任 CA 验证 TLS，可使用标准 `SSL_CERT_FILE`，没有关闭证书校验。
 
 ## 数据与查询约定
 
@@ -82,9 +86,9 @@ strathive data history maintain
 - CNEquity 已将 TDX 日线“手”转换为股，本层不会重复乘 100。分钟量沿用源端股数；ETF 量语义为份（`volume_unit=units`），股票为股（`shares`）。`amount` 是源端人民币成交额，不用收盘价乘成交量替代。ETF 价格是市场成交价，不引入净值或 IOPV。
 - 原始价格始终未复权。研究查询支持 `none`／`qfq`／`hfq`；复权先作用到每根基础 K 线，再进行聚合。量和成交额不复权。
 - 仅保存累计后复权因子；前复权归一到同一个快照中该证券本地最新因子日。结果包含因子锚点日期、因子来源及快照。缺任何请求行的因子时，该证券的调整后行为空，`missing_factors` 列出缺口，`complete=false`，不会回退到原价或假定因子为 1。
-- 查询固定整次读取的 DuckLake 快照，原始和因子不会读到不同发布时刻。旧快照／数据文件默认累计保留。
+- 查询固定并锁定整次读取的 DuckLake 快照，原始和因子不会读到不同发布时刻。相同行情仅获取时间变化时不发布新修订，最新行保留最近一次内容变化的获取时间；成功重查记在同步 journal。旧快照按显式维护或排班保留期回收，最新快照始终保有完整历史行情。
 - 分钟桶不跨午休，缺分钟不造行，缺行或未结束的周期标记 `complete=false`。周／月／季度以自然周期边界和实际交易日判断完整性，只请求半周也会标记未完整。
-- 覆盖按请求中的证券、交易日及分钟键核对。缺行不自动解释为停牌；已经确认的上市日前日期标为无需覆盖，未知上市日、停牌或源端不支持造成的缺行仍明确显示。基金目录只说明当前证券身份，不构建历史证券池。
+- 覆盖按请求中的证券、交易日及分钟键核对。缺行不自动解释为停牌；已经确认的上市日前日期标为无需覆盖，未知上市日、停牌或源端不支持造成的缺行仍明确显示。源端成功返回仍缺行，默认累计重查 3 次后转 deferred，排除自动重试而保持覆盖不完整；`gap_retry_state` 说明日期重查次数和是否仍自动补跑。真正源端失败不受该上限影响。基金目录只说明当前证券身份，不构建历史证券池。
 - 源端分钟窗口约 95 个交易日是能力说明；更长请求会采可达数据并报告未覆盖日期，已有本地旧数据继续参与覆盖与查询。三年／60 日均为补齐窗口，不是查询或保留上限。
 - 返回不超过 10000 根可直接打印；超过时返回 `history_export_required`，须用 `--output`。JSONL／CSV 逐证券流式导出全部行，另附 `.manifest.json` 记录行数、请求、快照和缺口。导出不覆盖已有路径，中途失败不留下部分结果文件。
 
@@ -92,13 +96,19 @@ strathive data history maintain
 
 ```bash
 # 在完成样本、配置实际范围并初始化历史库之后启用。
-strathive data history schedule
+strathive data history schedule --daily-at 18:00 --minute-at 18:15 \
+  --factors-at 18:30 --retry-at 20:00 --maintain-at 04:00 \
+  --timeout-hours 24 --max-batches 500 --retain-days 7
 systemctl --user list-timers 'strathive-history-*'
 ```
 
-三个用户 timer 分别在北京时间 18:00（日线＋因子）、18:15（分钟清单＋因子）、20:00（仅失败补跑）调用同一 `data sync` 命令。服务使用当前安装的解释器／CLI 和 XDG 路径；`Persistent=true`，补唤醒按最后一个已完成交易日补齐，因此机器错过日期后仍可恢复。这些时刻不代表源端保证出数；显式请求当天盘中批量历史会被拒绝。没有安装或启动通用调度服务。
+五个用户 timer 默认分别在北京时间 18:00（日线）、18:15（分钟清单）、18:30（因子）、20:00（未完成补跑）及 04:00（旧版本维护）运行。时间、超时和任务上限可调整且保存在配置中，再次执行 schedule 复用；已有 timer 需要重新执行该命令才更新。systemd drop-in 仍可使用，如需替换时刻，应在 `.timer.d/*.conf` 中先用空的 `OnCalendar=` 清除旧值，再写新值。
 
-`status` 在没有安装后端时仍可读取配置、空间、各状态批次数、待重试范围和未完成规划数。每批先记录 running，成功发布后核对覆盖再改为 complete／partial；异常记录 failed。若进程在参考资料准备或提交前后中断，`--retry-only` 可恢复规划或重新核对已写键，不靠命令退出码冒充覆盖完成。20:00 不会重新抓已经完成的常规回看窗口。
+服务使用当前安装的解释器／CLI 和 XDG 路径；`Persistent=true`，重叠时等待历史写锁，24 小时超时包括等待时间。默认每次至多 500 个证券／数据集任务，完整回补需要多次；可重复手动命令或调整数量。手动省略任务上限即可处理全部范围。补唤醒按最后一个已完成交易日补齐，盘中显式今日范围可加 `--completed-only` 采此前已完成日期。因子任务等待尚未采集的基础行情，不因此消耗缺口重查次数；新补齐的基础日期会重新开放对应因子缺口。这些触发时刻不是源端出数保证。没有安装或启动通用调度服务。
+
+`status` 在没有安装后端时仍可读取配置、空间、各状态批次数、尝试次数、待重试范围和未完成规划数。每批先记录 running，成功发布后核对覆盖再改为 complete／partial／deferred；源端异常记录 failed。旧 journal 自动增加计数字段，保留任务和覆盖信息，不需要重建历史库。`--retry-only` 恢复规划和未完成批次；`--retry-status failed` 仅重试失败，`--retry-status deferred` 主动重查暂缓缺口。20:00 不会重抓已完成的常规回看窗口。
+
+同步输出区分 `complete`（真实数据覆盖）、`pending_batches`、`deferred_batches`、`failed_batches` 和 `continuation_needed`。限量续跑及定时任务允许正常退出并保留缺口信息；真正失败仍返回非零退出码。`complete=false` 不会因缺口暂缓而变成 true。新排班维护默认仅保留最近 7 天旧快照，另有至少 24 小时文件删除等待期；旧修订查询会失效，最新历史不按日期淘汰。首次开启维护前应备份；现有生产库不会因升级代码自行执行回收。
 
 ## 验证与资源记录
 

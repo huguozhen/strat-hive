@@ -151,6 +151,17 @@ class Backend:
         for name in (*NUMBERS, 'pre_close', 'factor'):
             if name in frame.columns:
                 frame = frame.with_columns(self.pl.Series(name, [None if v is None else str(number(v)) for v in frame[name]], dtype=self.pl.String))
+        # Provenance timestamps change on every fetch. Keep the last observation
+        # that changed data; the sync journal records subsequent successful checks.
+        spec = self.lake.registry[dataset]
+        bounds = ({'start': frame[spec.time].min(), 'end': frame[spec.time].max()} if spec.time else {})
+        where = self.pl.col('symbol').is_in(frame['symbol'].unique().to_list()) if 'symbol' in frame.columns else None
+        existing = self.lake.load(dataset, where=where, **bounds)
+        if not existing.is_empty():
+            comparable = [name for name in frame.columns if name != 'fetched_at']
+            frame = frame.join(existing.select(comparable), on=comparable, how='anti', nulls_equal=True)
+            if frame.is_empty():
+                return self.lake.snapshot()
         writable(self.root, self.config)
         with self.lake.write() as write:
             count = write.put(dataset, frame)
@@ -172,12 +183,21 @@ class Backend:
         else:
             from cnequity.adapters.sina.adj_factors import fetch_adj_factor_series
             import httpx
+            all_dates = self.load('daily_bars', task['symbol'], task['start'], task['end'])['trade_date'].to_list()
+            all_dates += self.load('minute_bars', task['symbol'], task['start'], task['end'])['trade_date'].to_list()
+            if not all_dates:
+                import sqlite3
+                path = self.root / 'strathive-sync.sqlite3'
+                examined = False
+                if path.is_file():
+                    with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True) as db:
+                        examined = db.execute("SELECT 1 FROM coverage WHERE dataset IN ('daily_bars','minute_bars') AND symbol=? AND session_date BETWEEN ? AND ? LIMIT 1",
+                                              (task['symbol'], task['start'], task['end'])).fetchone() is not None
+                require(examined, '此范围基础 K 线尚未回填；因子任务保留待续跑，不计入源端缺口次数。', 'history_base_pending')
             with httpx.Client(verify=ssl.create_default_context(), timeout=20) as client:
                 series = fetch_adj_factor_series(security, 'hfq', config=self.native, client=client)
             # Align a cumulative vendor series only after its first observation. Missing
             # leading factors stay missing; no unit-factor fallback is permitted.
-            all_dates = self.load('daily_bars', task['symbol'])['trade_date'].to_list()
-            all_dates += self.load('minute_bars', task['symbol'])['trade_date'].to_list()
             values = sorted(series.iter_rows())
             rows, index, current = [], 0, None
             for session in sorted(set(all_dates)):
@@ -251,6 +271,12 @@ class Backend:
         return results
 
     def query(self, request):
+        # Keep the same snapshot alive across all symbols, factors and export.
+        # Snapshot expiry respects this lease, including between load calls.
+        with self.lake.catalog() as catalog, catalog.pin_snapshot() as snapshot:
+            return self._query(request, snapshot)
+
+    def _query(self, request, snapshot):
         start, end = request['start'], request['end']
         window(start, end, datetime.now(timezone.utc))
         period, adjustment = request.get('period', '1d'), request.get('adjustment', 'none')
@@ -259,7 +285,6 @@ class Backend:
         require(bool(request.get('symbols')), '历史查询须指定证券。')
         base = '1m' if period.endswith('m') else '1d'
         dataset = 'minute_bars' if base == '1m' else 'daily_bars'
-        snapshot = self.lake.snapshot()
         sessions = self.sessions(start, end)
         bounds = (period_bounds(start, period)[0].isoformat(), period_bounds(end, period)[1].isoformat()) if period in ('1w', '1mo', '1q') else (start, end)
         aggregate_sessions = self.sessions(*bounds)
@@ -283,6 +308,8 @@ class Backend:
                 bars = aggregate(rows, period, applicable)
                 summaries[security] = {'gaps': gaps, 'missing_factors': factor_missing,
                                        'factors': factor_metadata, 'listed_on': listed, 'not_expected_sessions': len(sessions) - len(expected_sessions), 'complete': not gaps and not factor_missing and all(r['complete'] for r in bars)}
+                # Exhausting retries is operational metadata, never proof of a suspension.
+                summaries[security]['gap_retry_state'] = self.gap_retry_state(dataset, security, start, end)
                 for row in bars:
                     count += 1
                     if emit:
@@ -298,6 +325,48 @@ class Backend:
                 result['manifest'] = target + '.manifest.json'
                 emit.manifest = result
         return result
+
+    def gap_retry_state(self, dataset, security, start, end):
+        import sqlite3
+        journal = self.root / 'strathive-sync.sqlite3'
+        if not journal.is_file():
+            return []
+        with sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True) as db:
+            if 'gap_attempts' not in {r[1] for r in db.execute('PRAGMA table_info(coverage)')}:
+                return []
+            return [{'session_date': d, 'attempts': attempts, 'reason': 'source_absence_unconfirmed',
+                     'automatic_retry': attempts < self.config.get('gap_retry_limit', 3)}
+                    for d, attempts in db.execute('''SELECT session_date,gap_attempts FROM coverage
+                        WHERE dataset=? AND symbol=? AND session_date BETWEEN ? AND ? AND complete=0 ORDER BY session_date''',
+                        (dataset, security, start, end))]
+
+    def maintain(self, *, retain_days=None, cleanup_grace_hours=24, compact=False, scheduled=False):
+        from .maintenance import clean_staging
+        from equitylake_core.lock import lake_files
+        require(retain_days is None or type(retain_days) is int and retain_days > 0, '保留天数须为正整数。')
+        require(type(cleanup_grace_hours) is int and cleanup_grace_hours >= 24, '清理等待期至少为 24 小时。')
+        expired, locked, deleted = 0, False, 0
+        with writer(self.root, wait=scheduled):
+            # Expiration and cleanup must work below the write pause threshold.
+            if compact:
+                writable(self.root, self.config)
+            with self.lake.catalog(read_only=False) as catalog:
+                if compact:
+                    catalog.merge_small_files()
+                if retain_days is not None:
+                    cutoff = datetime.now(timezone.utc) - timedelta(days=retain_days)
+                    versions = [r[0] for r in catalog.execute('''SELECT snapshot_id FROM ducklake_snapshots('lake')
+                        WHERE snapshot_time < ? AND snapshot_id < (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))''', [cutoff]).fetchall()]
+                    # Exclude actual file scans during removal; pinned whole-query
+                    # snapshots are independently protected from expiration.
+                    with lake_files(self.lake.root, shared=False):
+                        expired, locked = catalog.expire_snapshots(versions)
+                        deleted = catalog.cleanup_old_files(grace_hours=cleanup_grace_hours)
+            staging = clean_staging(self.root, cleanup_grace_hours)
+        return {'compacted': compact, 'retain_days': retain_days, 'cleanup_grace_hours': cleanup_grace_hours,
+                'expired_snapshots': expired, 'pinned_snapshots_skipped': locked,
+                'old_files_removed': deleted, 'old_revisions_expired': bool(expired),
+                'history_deleted': False, **staging, **space(self.root, self.config)}
 
 
 @contextmanager
@@ -392,13 +461,7 @@ def execute(request):
         from dataclasses import asdict
         return {'datasets': [asdict(s) for s in backend.lake.summary()], 'revisions': backend.lake.revisions(), **space(config['root'], config)}
     if action == 'maintain':
-        # Compaction is explicit. Snapshot expiration and old-file deletion are deliberately
-        # absent: retention requires a separately reviewed backup/retention policy.
-        with writer(config['root']):
-            writable(config['root'], config)
-            with backend.lake.catalog(read_only=False) as catalog:
-                catalog.merge_small_files()
-        return {'compacted': True, 'history_deleted': False}
+        return backend.maintain(**{k: request[k] for k in ('retain_days', 'cleanup_grace_hours', 'compact', 'scheduled') if k in request})
     raise LedgerError('invalid_input', '未知历史操作。')
 
 
