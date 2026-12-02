@@ -27,6 +27,10 @@ jobs:
           component_state=$(mktemp -d)
           XDG_DATA_HOME="$component_state/data" XDG_CONFIG_HOME="$component_state/config" \
             strathive data history install --bundle "$PWD/dist/$component_bundle"
+          component_python=$(XDG_DATA_HOME="$component_state/data" XDG_CONFIG_HOME="$component_state/config" \
+            strathive data history status | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["config"]["python"])')
+          PYTHONPATH="$PWD/src" "$component_python" scripts/history/verify.py
+          PYTHONPATH="$PWD/src" "$component_python" scripts/history/verify_evidence.py
           XDG_DATA_HOME="$component_state/data" XDG_CONFIG_HOME="$component_state/config" \
             strathive data history uninstall
           docker run --rm --network none -v "$PWD/dist:/release:ro" \

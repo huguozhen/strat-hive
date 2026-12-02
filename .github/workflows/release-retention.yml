@@ -1,0 +1,33 @@
+name: Release retention
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      expected_tag:
+        description: Latest verified published stable version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strathive-release-retention
+  cancel-in-progress: false
+
+jobs:
+  retain:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Keep the three most recent published stable releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.expected_tag }}
+        run: python3 scripts/releases/retain.py --repository "$GH_REPO" --expected-latest "$EXPECTED_TAG" --keep 3 --apply

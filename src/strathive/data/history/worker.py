@@ -207,6 +207,11 @@ class Backend:
         bounds = ({'start': frame[spec.time].min(), 'end': frame[spec.time].max()} if spec.time else {})
         where = self.pl.col('symbol').is_in(frame['symbol'].unique().to_list()) if 'symbol' in frame.columns else None
         existing = self.lake.load(dataset, where=where, **bounds)
+        # A provider's entirely empty nullable column is inferred as Null, but
+        # lake reads use the declared type (e.g. Date). Align only empty columns
+        # before comparison; populated values retain their original precision.
+        frame = frame.with_columns([self.pl.col(name).cast(existing.schema[name])
+            for name, dtype in frame.schema.items() if dtype == self.pl.Null and name in existing.schema])
         if not existing.is_empty():
             comparable = [name for name in frame.columns if name != 'fetched_at' or dataset == 'session_evidence']
             frame = frame.join(existing.select(comparable), on=comparable, how='anti', nulls_equal=True)
