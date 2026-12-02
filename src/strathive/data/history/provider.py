@@ -18,7 +18,7 @@ def defaults():
     return {'python': str(settings.data_dir() / 'history-env' / 'bin' / 'python'),
             'root': str(settings.data_dir() / 'history'), 'enabled': True, 'minute_symbols': [], 'minute_days': 60,
             'memory_limit': '2GB', 'threads': 2, 'fetch_workers': 2, 'write_batch_size': 100, 'warn_gb': 20, 'pause_gb': 10,
-            'timeout_seconds': 21600}
+            'timeout_seconds': 86400, 'gap_retry_limit': 3, 'evidence_enabled': True, 'evidence_requests': 100}
 
 
 def configuration(values=None):
@@ -28,7 +28,8 @@ def configuration(values=None):
     result['root'] = str(Path(result['root']).expanduser().resolve())
     result['python'] = str(Path(result['python']).expanduser().absolute())
     result['minute_symbols'] = sorted({symbol(s) for s in result['minute_symbols']})
-    for key in ('minute_days', 'threads', 'fetch_workers', 'write_batch_size', 'timeout_seconds'):
+    require(type(result['evidence_enabled']) is bool, 'evidence_enabled 须为布尔值。')
+    for key in ('minute_days', 'threads', 'fetch_workers', 'write_batch_size', 'timeout_seconds', 'gap_retry_limit', 'evidence_requests'):
         require(type(result[key]) is int and result[key] > 0, f'{key} 须为正整数。')
     require(result['write_batch_size'] <= 100, '历史写入批次上限为 100 个证券。')
     require(result['fetch_workers'] <= 2, '首版历史抓取并发上限为 2。')
@@ -64,8 +65,12 @@ class History:
                     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     result['pending_plans'] = db.execute('SELECT count(*) FROM planning').fetchone()[0] if 'planning' in tables else 0
                     result['batches'] = dict(db.execute('SELECT status,count(*) FROM batch GROUP BY status'))
-                    result['pending'] = [dict(zip(('dataset', 'symbol', 'start', 'end', 'status', 'detail'), r))
-                                         for r in db.execute("SELECT dataset,symbol,start,end,status,detail FROM batch WHERE status!='complete'")]
+                    columns = {r[1] for r in db.execute('PRAGMA table_info(batch)')}
+                    attempts = 'attempts' if 'attempts' in columns else '0'
+                    result['pending'] = [dict(zip(('dataset', 'symbol', 'start', 'end', 'status', 'detail', 'attempts'), r))
+                                         for r in db.execute(f"SELECT dataset,symbol,start,end,status,detail,{attempts} FROM batch WHERE status!='complete'")]
+                    if 'coverage' in tables and 'reason' in {r[1] for r in db.execute('PRAGMA table_info(coverage)')}:
+                        result['coverage_reasons'] = dict(db.execute("SELECT reason,count(*) FROM coverage WHERE reason!='' GROUP BY reason"))
             except sqlite3.Error:
                 result['journal_error'] = 'history_journal_unavailable'
         return result
@@ -86,8 +91,10 @@ class History:
             try:
                 process = subprocess.run([str(python), '-I', str(Path(__file__).with_name('entry.py')), str(request), str(response)],
                                          env=env, capture_output=True, text=True, timeout=self.config['timeout_seconds'])
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise LedgerError('history_backend_unavailable', '历史进程无法启动或超时；已提交批次可续跑。') from exc
+            except subprocess.TimeoutExpired as exc:
+                raise LedgerError('history_timeout', '历史任务超时；已提交批次保留。可用 data history configure --timeout-hours 增加上限，或 data sync --max-batches 分批续跑。') from exc
+            except OSError as exc:
+                raise LedgerError('history_backend_unavailable', '历史进程无法启动；运行 strathive data history doctor 检查环境。') from exc
             require(response.is_file(), '历史进程退出，未返回结果；运行 data history doctor 检查环境。', 'history_backend_failed')
             result = json.loads(response.read_text(encoding='utf-8'))
             if not result['ok']:

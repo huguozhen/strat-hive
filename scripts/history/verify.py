@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline real-storage check in the isolated CNEquity interpreter; synthetic fixtures only."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -41,6 +41,10 @@ def main():
         frame = pl.DataFrame(rows)
         original = backend.put('daily_bars', frame)
         assert backend.put('daily_bars', frame) == original, 'identical upsert must not duplicate or rewrite'
+        refreshed = frame.with_columns(pl.lit(now + timedelta(seconds=1)).alias('fetched_at'))
+        files_before_refresh = sorted((Path(temporary) / 'lake/data').rglob('*.parquet'))
+        assert backend.put('daily_bars', refreshed) == original, 'a new fetch time alone must not rewrite historical partitions'
+        assert sorted((Path(temporary) / 'lake/data').rglob('*.parquet')) == files_before_refresh
         tasks = [{'id': key, 'dataset': 'daily_bars', 'symbol': security, 'start': '2026-11-23', 'end': '2026-11-24'}
                  for key, security in [('fund', 'SH.510300'), ('stock', 'SZ.000001')]]
         stock_frame = frame.with_columns(pl.lit('000001.SZ').alias('symbol'), pl.lit('shares').alias('volume_unit'))
@@ -53,6 +57,19 @@ def main():
                                 'adjust_type': 'hfq', 'factor': factor, 'source': 'offline_fixture',
                                 'data_version': 'v1', 'fetched_at': now} for day, factor in ((23, '2'), (24, '4'))])
         backend.put('adj_factors', factors)
+        with patch('cnequity.adapters.sina.adj_factors.fetch_adj_factor_series', return_value=pl.DataFrame({
+                'trade_date': [date(2026, 11, 23), date(2026, 11, 24)], 'factor': [2.0, 4.0]})):
+            fetched = backend.fetch({'dataset': 'adj_factors', 'symbol': 'SH.510300',
+                                     'start': '2026-11-24', 'end': '2026-11-24'})
+        assert fetched['trade_date'].to_list() == [date(2026, 11, 24)], 'factor refresh must not rewrite the full history'
+        from strathive.core.rules import LedgerError
+        try:
+            backend.fetch({'dataset': 'adj_factors', 'symbol': 'SZ.159915',
+                           'start': '2026-11-24', 'end': '2026-11-24'})
+        except LedgerError as error:
+            assert error.code == 'history_base_pending'
+        else:
+            raise AssertionError('uncollected base bars must postpone factors without charging gap attempts')
         request = {'symbols': ['SH.510300'], 'start': '2026-11-23', 'end': '2026-11-24'}
         raw = backend.query(request)
         assert raw['row_count'] == 2 and raw['complete']
@@ -81,8 +98,28 @@ def main():
                                   'low': 3.0, 'close': 3.15, 'volume': 2, 'amount': 623.5}]),
                                   '510300.SH', date(2026, 11, 23), date(2026, 11, 23))
         assert decoded[0]['volume'] == 200 and decoded[0]['amount'] == 623.5
+        # Age the policy clock, not real files. Leased readers must survive expiry.
+        backend.config['pause_gb'] = 10**9
+        with backend.lake.catalog() as reader, reader.pin_snapshot(original):
+            with patch('strathive.data.history.worker.datetime', wraps=datetime) as clock:
+                clock.now.return_value = now + timedelta(days=8)
+                maintained = backend.maintain(retain_days=7)
+            assert maintained['expired_snapshots'] > 0 and maintained['pinned_snapshots_skipped']
+            assert maintained['old_files_removed'] == 0, 'newly scheduled deletions must respect the grace period'
+            assert backend.load('daily_bars', 'SH.510300', snapshot=original)['close'][0] == '3.15'
+        with patch('strathive.data.history.worker.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now + timedelta(days=8)
+            assert backend.maintain(retain_days=7)['expired_snapshots'] > 0
+        # Zero grace is used only in this disposable fixture to exercise actual
+        # deletion without a 24-hour test. The CLI enforces at least 24 hours.
+        with backend.lake.catalog(read_only=False) as catalog:
+            assert catalog.cleanup_old_files(grace_hours=0) > 0
+        assert backend.query(request)['rows'][0]['close'] == '3.14'
+        assert backend.query(request)['row_count'] == 2, 'snapshot expiry must keep the full latest history'
         print(json.dumps({**version, 'checks': ['current_directory_union', 'batched_publication', 'decimal_storage', 'idempotent_upsert', 'raw_query', 'strict_adjustment',
-              'adjust_before_aggregation', 'minute_gaps', 'complete_export', 'retained_revision', 'vendor_daily_units'],
+              'adjust_before_aggregation', 'minute_gaps', 'complete_export', 'retained_revision', 'vendor_daily_units',
+              'unchanged_fetch_no_snapshot', 'factor_refresh_bounds', 'factor_waits_for_base', 'leased_snapshot_retention',
+              'low_space_cleanup', 'old_file_cleanup', 'latest_history_after_cleanup'],
               'fixture': 'synthetic_offline_only', 'snapshots': backend.lake.snapshot()}, ensure_ascii=False))
 
 

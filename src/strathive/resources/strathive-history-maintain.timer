@@ -1,0 +1,10 @@
+[Unit]
+Description=StratHive historical storage maintenance (Beijing time)
+
+[Timer]
+OnCalendar=*-*-* @AT@:00 Asia/Shanghai
+Persistent=true
+Unit=strathive-history-maintain.service
+
+[Install]
+WantedBy=timers.target

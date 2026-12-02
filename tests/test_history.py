@@ -318,8 +318,8 @@ def test_schedule_uses_current_python_xdg_and_beijing_time(tmp_path, monkeypatch
     root = Path(settings.config_dir()).parent / 'systemd' / 'user'
     service = (root / 'strathive-history-minute.service').read_text()
     timer = (root / 'strathive-history-minute.timer').read_text()
-    assert '"/test/python" "-m" "strathive" data sync --period 1m --scheduled' in service
-    assert 'XDG_DATA_HOME=' in service and 'TimeoutStartSec=6h' in service
+    assert '"/test/python" "-m" "strathive" data sync --period 1m --without-factors --scheduled' in service
+    assert 'XDG_DATA_HOME=' in service and 'TimeoutStartSec=86400' in service
     assert '18:15:00 Asia/Shanghai' in timer and 'Persistent=true' in timer
     assert calls[-1][-1] == 'strathive-history-minute.timer'
 
@@ -329,3 +329,236 @@ def test_zero_volume_and_amount_do_not_invent_a_missing_bar():
     assert row['volume'] == 0 and row['amount'] == '0'
     assert coverage([], ['2026-11-23'], '1d')[0]['missing_count'] == 1
     assert coverage([row], ['2026-11-23'], '1d') == []
+
+
+def test_persistent_source_gaps_stop_automatic_retries(tmp_path):
+    backend, cfg = Backend(), config(tmp_path)
+    original = backend.publish
+    def partial(task, data):
+        return {**original(task, data), 'gaps': [{'session_date': '2026-11-23', 'missing_count': 1}]}
+    backend.publish = partial
+    request = {'symbols': ['SH.510300'], 'datasets': ['daily_bars'], 'start': '2026-11-23', 'end': '2026-11-24'}
+    assert not sync(backend, cfg, request, NOW)['complete']
+    for _ in range(2):
+        sync(backend, cfg, {'retry_only': True}, NOW)
+    count = len(backend.calls)
+    sync(backend, cfg, {'retry_only': True}, NOW)
+    assert len(backend.calls) == count, 'Persistent source gaps must not trigger infinite automatic retries'
+
+
+def test_schedule_accepts_custom_times_and_timeout(tmp_path, monkeypatch):
+    from strathive import schedule
+    monkeypatch.setattr(History, 'status', lambda self: {'initialized': True})
+    monkeypatch.setattr(History, 'call', lambda *args, **kwargs: {})
+    monkeypatch.setattr(schedule.subprocess, 'run', lambda *args, **kwargs: None)
+    result = CliRunner().invoke(app, ['data', 'history', 'schedule', '--daily-at', '17:30',
+        '--minute-at', '18:30', '--retry-at', '22:00', '--timeout-hours', '24'])
+    assert result.exit_code == 0, result.output
+    directory = Path(settings.config_dir()).parent / 'systemd' / 'user'
+    for name, at in [('daily', '17:30'), ('minute', '18:30'), ('retry', '22:00')]:
+        assert f'{at}:00 Asia/Shanghai' in (directory / f'strathive-history-{name}.timer').read_text()
+        assert 'TimeoutStartSec=86400' in (directory / f'strathive-history-{name}.service').read_text()
+    assert settings.settings()['history']['timeout_seconds'] == 86400
+    assert CliRunner().invoke(app, ['data', 'history', 'schedule']).exit_code == 0
+    assert '17:30:00' in (directory / 'strathive-history-daily.timer').read_text()
+
+
+def test_bounded_backfill_advances_past_completed_symbols(tmp_path):
+    backend, cfg = Backend(), config(tmp_path)
+    backend.universe = lambda: ['SH.510300', 'SZ.000001', 'SZ.159915']
+    request = {'datasets': ['daily_bars'], 'max_batches': 1}
+    for index in range(3):
+        result = sync(backend, cfg, request, NOW)
+        assert len(result['batches']) == 1
+        assert result['continuation_needed'] == (index < 2)
+    assert len({t['symbol'] for t in backend.calls}) == 3
+
+
+def test_failed_only_keeps_partial_work_and_failures_retryable(tmp_path):
+    backend, cfg = Backend(), config(tmp_path)
+    original = backend.publish
+    def partial(task, data):
+        return {**original(task, data), 'gaps': [{'session_date': '2026-11-23', 'missing_count': 1}]}
+    backend.publish = partial
+    scope = {'datasets': ['daily_bars'], 'start': '2026-11-23', 'end': '2026-11-24'}
+    sync(backend, cfg, {**scope, 'symbols': ['SH.510300']}, NOW)
+    backend.fail = True
+    sync(backend, cfg, {**scope, 'symbols': ['SZ.000001']}, NOW)
+    count = len(backend.calls)
+    for _ in range(4):
+        sync(backend, cfg, {'retry_only': True, 'retry_status': 'failed'}, NOW)
+    assert len(backend.calls) == count + 4
+    assert {t['symbol'] for t in backend.calls[count:]} == {'SZ.000001'}
+    backend.fail, backend.publish = False, original
+    assert not sync(backend, cfg, {'retry_only': True, 'retry_status': 'failed'}, NOW)['complete']
+    assert History(cfg).status()['batches']['partial'] == 1
+
+
+def test_deferred_gaps_remain_visible_and_can_be_reopened(tmp_path):
+    backend, cfg = Backend(), config(tmp_path)
+    original = backend.publish
+    backend.publish = lambda task, data: {**original(task, data), 'gaps': [{'session_date': '2026-11-23', 'missing_count': 1}]}
+    request = {'symbols': ['SH.510300'], 'datasets': ['daily_bars'], 'start': '2026-11-23', 'end': '2026-11-24'}
+    for _ in range(3):
+        result = sync(backend, cfg, request, NOW)
+    assert not result['complete'] and result['deferred_batches'] == 1
+    count = len(backend.calls)
+    sync(backend, cfg, request, NOW)
+    # A new refresh may check the non-missing date, never the closed old gap.
+    assert all(t['start'] > '2026-11-23' for t in backend.calls[count:])
+    backend.publish = original
+    assert sync(backend, cfg, {'retry_only': True, 'retry_status': 'deferred'}, NOW)['complete']
+    assert History(cfg).status()['batches'].get('deferred', 0) == 0
+
+
+def test_old_journal_is_upgraded_without_losing_pending_work(tmp_path):
+    import sqlite3
+    cfg = config(tmp_path)
+    root = Path(cfg['root'])
+    root.mkdir()
+    with sqlite3.connect(root / 'strathive-sync.sqlite3') as db:
+        db.executescript('''CREATE TABLE batch (id TEXT PRIMARY KEY, dataset TEXT, symbol TEXT,
+          start TEXT, end TEXT, status TEXT, detail TEXT, updated_at TEXT);
+          CREATE TABLE coverage (dataset TEXT, symbol TEXT, session_date TEXT, complete INTEGER,
+          PRIMARY KEY(dataset,symbol,session_date));''')
+        db.execute('INSERT INTO batch VALUES (?,?,?,?,?,?,?,?)',
+            ('old', 'daily_bars', 'SH.510300', '2026-11-23', '2026-11-24', 'partial', '{}', NOW.isoformat()))
+    result = sync(Backend(), cfg, {'retry_only': True}, NOW)
+    assert result['complete'] and result['batches'][0]['id'] == 'old'
+    assert History(cfg).status()['batches']['complete'] == 1
+
+
+def test_scheduled_sync_waits_for_writer_then_runs(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    backend, cfg = Backend(), config(tmp_path)
+    started = Event()
+    request = {'symbols': ['SH.510300'], 'datasets': ['daily_bars'], 'scheduled': True}
+    def run():
+        started.set()
+        return sync(backend, cfg, request, NOW)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with writer(cfg['root']):
+            result = pool.submit(run)
+            assert started.wait(1)
+            assert not result.done()
+        assert result.result(timeout=5)['complete']
+
+
+def test_completed_only_clamps_intraday_end_and_today_only_skips(tmp_path):
+    backend, cfg = Backend(), config(tmp_path)
+    intraday = datetime.fromisoformat('2026-11-24T02:00:00+00:00')
+    request = {'symbols': ['SH.510300'], 'datasets': ['daily_bars'], 'start': '2026-11-23',
+               'end': '2026-11-24', 'completed_only': True}
+    result = sync(backend, cfg, request, intraday)
+    assert result['effective_end'] == '2026-11-23'
+    assert backend.calls[-1]['end'] == '2026-11-23'
+    assert sync(backend, cfg, {**request, 'start': '2026-11-24'}, intraday)['skipped'] == 'no_completed_sessions'
+
+
+def test_source_error_offers_installed_strathive_commands(tmp_path):
+    backend, cfg = Backend(), config(tmp_path)
+    def failed(task):
+        raise RuntimeError('TDX fetch failed: timed out (check the source with cne sources probe --only tdx_protocol)')
+    backend.fetch = failed
+    result = sync(backend, cfg, {'symbols': ['SH.510300'], 'datasets': ['daily_bars']}, NOW)
+    message = result['batches'][0]['message']
+    assert 'cne sources' not in message
+    assert 'timed out' in message and 'strathive data history doctor' in message
+    assert '--retry-status failed' in message
+
+
+def test_clean_staging_works_after_uninstall_and_keeps_recent_or_external_files(tmp_path):
+    import os
+    import time
+    cfg = config(tmp_path)
+    settings.save({'history': {**cfg, 'enabled': False}})
+    staging = Path(cfg['root']) / 'lake' / 'staging'
+    old, recent = staging / 'old', staging / 'recent'
+    for directory in (old, recent):
+        directory.mkdir(parents=True)
+        (directory / 'part.parquet').write_bytes(b'abandoned')
+    past = time.time() - 25 * 3600
+    for path in (old / 'part.parquet', old):
+        os.utime(path, (past, past))
+    external = tmp_path / 'external'
+    external.mkdir()
+    (staging / 'link').symlink_to(external, target_is_directory=True)
+    result = CliRunner().invoke(app, ['data', 'history', 'clean-staging'])
+    assert result.exit_code == 0, result.output
+    assert not old.exists() and recent.exists() and external.exists()
+    assert json.loads(result.output)['data']['staging_directories_removed'] == 1
+
+
+def test_cli_separates_factors_and_reports_failed_scheduled_runs(monkeypatch):
+    calls = []
+    def call(self, action, **kwargs):
+        calls.append(kwargs['request'])
+        return {'complete': kwargs['request']['max_batches'] is None, 'continuation_needed': True, 'failed_batches': 0}
+    monkeypatch.setattr(History, 'call', call)
+    runner = CliRunner()
+    result = runner.invoke(app, ['data', 'sync', '--period', '1d', '--without-factors', '--max-batches', '12'])
+    assert result.exit_code == 0, result.output
+    assert calls[-1]['datasets'] == ['daily_bars'] and calls[-1]['max_batches'] == 12
+    result = runner.invoke(app, ['data', 'sync', '--period', '1d'])
+    assert result.exit_code == 0
+    assert calls[-1]['datasets'] == ['daily_bars', 'adj_factors']
+    monkeypatch.setattr(History, 'call', lambda *a, **kw: {'complete': False, 'failed_batches': 1})
+    assert runner.invoke(app, ['data', 'sync', '--scheduled']).exit_code == 1
+
+
+def test_invalid_schedule_does_not_change_configuration(monkeypatch):
+    monkeypatch.setattr(History, 'status', lambda self: {'initialized': True})
+    before = settings.settings()
+    result = CliRunner().invoke(app, ['data', 'history', 'schedule', '--daily-at', '25:00'])
+    assert isinstance(result.exception, LedgerError)
+    assert settings.settings() == before
+
+
+def test_all_history_units_are_stopped_on_component_uninstall(monkeypatch):
+    from strathive import schedule
+    directory = Path(settings.config_dir()).parent / 'systemd' / 'user'
+    directory.mkdir(parents=True)
+    for task in schedule.HISTORY_TASKS:
+        for extension in ('service', 'timer'):
+            (directory / f'strathive-history-{task}.{extension}').touch()
+    calls = []
+    monkeypatch.setattr(schedule.subprocess, 'run', lambda args, **kw: calls.append(args))
+    schedule.disable_history()
+    assert 'strathive-history-factors.timer' in calls[0]
+    assert 'strathive-history-maintain.service' in calls[1]
+    assert not list(directory.iterdir())
+
+
+def test_plan_recovery_respects_total_batch_limit(tmp_path):
+    backend, cfg = Backend(), config(tmp_path)
+    backend.universe = lambda: ['SH.510300', 'SZ.000001', 'SZ.159915']
+    backend.reference = lambda explicit=None: (_ for _ in ()).throw(RuntimeError('offline'))
+    with pytest.raises(RuntimeError):
+        sync(backend, cfg, {'datasets': ['daily_bars']}, NOW)
+    backend.reference = lambda explicit=None: None
+    result = sync(backend, cfg, {'retry_only': True, 'max_batches': 1}, NOW)
+    assert len(backend.calls) == 1
+    assert result['pending_batches'] == 2 and result['continuation_needed']
+    sync(backend, cfg, {'retry_only': True, 'max_batches': 1}, NOW)
+    assert len({t['symbol'] for t in backend.calls}) == 2
+
+
+def test_new_base_data_reopens_deferred_factor_dates(tmp_path):
+    from strathive.data.history.sync import Journal
+    cfg = config(tmp_path)
+    Path(cfg['root']).mkdir()
+    journal = Journal(cfg['root'])
+    try:
+        factor = journal.add('adj_factors', 'SH.510300', '2026-11-23', '2026-11-24', NOW.isoformat())
+        for _ in range(3):
+            journal.record(factor, ['2026-11-23', '2026-11-24'], {'2026-11-23'})
+        journal.status(factor, 'deferred', {}, NOW.isoformat())
+        base = journal.add('daily_bars', 'SH.510300', '2026-11-23', '2026-11-24', NOW.isoformat())
+        journal.record(base, ['2026-11-23', '2026-11-24'], set())
+        assert '2026-11-23' not in journal.covered('adj_factors', 'SH.510300')
+        journal.record(factor, ['2026-11-23', '2026-11-24'], {'2026-11-23'})
+        journal.record(base, ['2026-11-23', '2026-11-24'], set())
+        assert journal.db.execute("SELECT gap_attempts FROM coverage WHERE dataset='adj_factors' AND session_date='2026-11-23'").fetchone()[0] == 1
+    finally:
+        journal.close()

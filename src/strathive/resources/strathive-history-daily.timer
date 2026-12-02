@@ -1,8 +1,8 @@
 [Unit]
-Description=StratHive historical daily update at 18:00 Beijing
+Description=StratHive historical daily update (Beijing time)
 
 [Timer]
-OnCalendar=*-*-* 18:00:00 Asia/Shanghai
+OnCalendar=*-*-* @AT@:00 Asia/Shanghai
 Persistent=true
 Unit=strathive-history-daily.service
 

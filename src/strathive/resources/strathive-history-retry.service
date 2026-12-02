@@ -3,5 +3,5 @@ Description=StratHive retry unfinished historical batches
 
 [Service]
 Type=oneshot
-ExecStart=@COMMAND@ data sync --retry-only
-TimeoutStartSec=6h
+ExecStart=@COMMAND@ data sync --retry-only --scheduled --max-batches @MAX_BATCHES@
+TimeoutStartSec=@TIMEOUT@
