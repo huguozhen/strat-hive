@@ -22,13 +22,39 @@ def main():
         # that union and the raw directory frame's missing provenance offline.
         from unittest.mock import patch
         observed = date(2026, 11, 24)
-        stock = pl.DataFrame([{'symbol': '000001.SZ', 'name': 'fixture stock', 'exchange': 'SZ', 'asset_type': 'stock'}])
+        stock = pl.DataFrame([{'symbol': '000001.SZ', 'name': 'fixture stock', 'exchange': 'SZ', 'asset_type': 'stock',
+                              'list_date': date(2020, 1, 1), 'delist_date': None}])
         profiles = pl.DataFrame([{'symbol': code, 'as_of_date': observed, 'name': 'fixture fund', 'exchange': market,
                                  'list_date': date(2020, 1, 1), 'source': 'offline_fixture'}
                                 for code, market in [('510300.SH', 'SH'), ('159915.SZ', 'SZ')]])
         with patch('cnequity.adapters.tdx_protocol.client.fetch_instruments', return_value=stock), patch(
                 'cnequity.adapters.exchange.etf_profiles.fetch_exchange_etf_profiles', return_value=(profiles, [])):
             backend.reference()
+            original_reference = backend.lake.snapshot()
+            assert stock.schema['delist_date'] == pl.Null
+            assert backend.lake.load('instruments').schema['delist_date'] == pl.Date
+            backend.reference()
+            assert backend.lake.snapshot() == original_reference, 'all-null source date columns must compare idempotently against typed stored columns'
+        # Compare every nullable date, preserve real corrections and reject bad values.
+        for column in ('list_date', 'delist_date'):
+            missing = stock.with_columns(pl.lit(None).alias(column))
+            backend.put('instruments', missing)
+            snapshot = backend.lake.snapshot()
+            assert backend.put('instruments', missing) == snapshot
+            dated = missing.with_columns(pl.lit(date(2020, 1, 1)).alias(column))
+            backend.put('instruments', dated)
+            assert backend.load('instruments', 'SZ.000001')[column][0] == date(2020, 1, 1)
+            backend.put('instruments', missing)
+            assert backend.load('instruments', 'SZ.000001')[column][0] is None
+        snapshot = backend.lake.snapshot()
+        try:
+            backend.put('instruments', stock.with_columns(pl.lit('not-a-date').alias('delist_date')))
+        except (pl.exceptions.SchemaError, pl.exceptions.InvalidOperationError):
+            pass
+        else:
+            raise AssertionError('populated invalid dates must not be silently replaced with null')
+        assert backend.lake.snapshot() == snapshot
+        backend.put('instruments', stock)
         assert set(backend.universe()) == {'SZ.000001', 'SH.510300', 'SZ.159915'}
         assert backend.lake.load('etf_profiles')['fetched_at'].null_count() == 0
         backend.reference(['SH.510300', 'SZ.000001'])
@@ -39,6 +65,17 @@ def main():
                  'volume': 100, 'amount': '313.123456789', 'source': 'offline_fixture',
                  'data_version': 'v2', 'fetched_at': now, 'volume_unit': 'units'} for day in (23, 24)]
         frame = pl.DataFrame(rows)
+        # Exercise a bounded full-universe sync, including the reference refresh
+        # that retry-only and explicit-security samples used to bypass.
+        from strathive.data.history.sync import sync
+        with patch('cnequity.adapters.tdx_protocol.client.fetch_instruments', return_value=stock), patch(
+                'cnequity.adapters.exchange.etf_profiles.fetch_exchange_etf_profiles', return_value=(profiles, [])), patch(
+                'cnequity.adapters.tdx_protocol.client.fetch_daily_bars', side_effect=lambda symbols, *a, **kw:
+                    frame.with_columns(pl.lit(symbols[0]).alias('symbol'))):
+            synced = sync(backend, config, {'datasets': ['daily_bars'], 'start': '2026-11-23',
+                'end': '2026-11-24', 'max_batches': 1}, datetime.fromisoformat('2026-11-24T12:00:00+00:00'))
+        assert synced['failed_batches'] == 0 and len(synced['batches']) == 1
+        assert synced['batches'][0]['status'] == 'complete' and synced['pending_batches'] == 2
         original = backend.put('daily_bars', frame)
         assert backend.put('daily_bars', frame) == original, 'identical upsert must not duplicate or rewrite'
         refreshed = frame.with_columns(pl.lit(now + timedelta(seconds=1)).alias('fetched_at'))
@@ -119,7 +156,9 @@ def main():
         print(json.dumps({**version, 'checks': ['current_directory_union', 'batched_publication', 'decimal_storage', 'idempotent_upsert', 'raw_query', 'strict_adjustment',
               'adjust_before_aggregation', 'minute_gaps', 'complete_export', 'retained_revision', 'vendor_daily_units',
               'unchanged_fetch_no_snapshot', 'factor_refresh_bounds', 'factor_waits_for_base', 'leased_snapshot_retention',
-              'low_space_cleanup', 'old_file_cleanup', 'latest_history_after_cleanup'],
+              'low_space_cleanup', 'old_file_cleanup', 'latest_history_after_cleanup',
+              'typed_null_reference_refresh', 'nullable_date_corrections', 'invalid_populated_date_rejected',
+              'bounded_sync_after_reference_refresh'],
               'fixture': 'synthetic_offline_only', 'snapshots': backend.lake.snapshot()}, ensure_ascii=False))
 
 
