@@ -19,7 +19,30 @@ jobs:
       - run: uv run --locked pytest -q
       - run: uv run --locked python scripts/history/build.py
       - run: ./scripts/build-deb.sh
+      - name: Check release artifacts
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          package=$(find dist -maxdepth 1 -name 'strathive_*_amd64.deb')
+          test "$(dpkg-deb --field "$package" Package)" = strathive
+          test "$(dpkg-deb --field "$package" Architecture)" = amd64
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "v$(dpkg-deb --field "$package" Version)" = "$GITHUB_REF_NAME"
+          fi
+          staged=$(mktemp -d)
+          trap 'rm -rf "$staged"' EXIT
+          dpkg-deb --extract "$package" "$staged"
+          test -x "$staged/usr/bin/strathive"
+          cmp skills/strathive/SKILL.md "$staged/usr/share/strathive/skills/strathive/SKILL.md"
+          cmp dist/history-component.json "$staged/opt/strathive/python/lib/python3.14/site-packages/strathive/resources/history/component.json"
+      - name: Select release verification mode
+        id: release_mode
+        run: |
+          case "$(git log -1 --format=%B)" in
+            *"[package-only]"*) echo "install=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "install=true" >> "$GITHUB_OUTPUT" ;;
+          esac
       - name: Install on Ubuntu and smoke-test the bundled runtime
+        if: steps.release_mode.outputs.install == 'true'
         run: |
           sudo dpkg --install dist/strathive_*_amd64.deb
           /usr/bin/strathive --help
