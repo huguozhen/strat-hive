@@ -31,6 +31,9 @@ def install(data, output):
                   timeout_hours: int | None = typer.Option(None, min=1),
                   gap_retry_limit: int | None = typer.Option(None, min=1),
                   evidence: bool | None = typer.Option(None, '--evidence/--no-evidence', help='自动为缺口补查停牌／无成交证据。'),
+                  fetch_workers: int | None = typer.Option(None, min=1, max=2),
+                  threads: int | None = typer.Option(None, min=1),
+                  write_batch_size: int | None = typer.Option(None, min=1, max=100),
                   evidence_requests: int | None = typer.Option(None, min=1, help='每次历史进程新增证据请求组数上限，默认 100。')):
         values = data_configuration(settings.settings())
         config = configuration(values)
@@ -50,6 +53,9 @@ def install(data, output):
             config['evidence_enabled'] = evidence
         if evidence_requests is not None:
             config['evidence_requests'] = evidence_requests
+        for key, value in (('fetch_workers', fetch_workers), ('threads', threads), ('write_batch_size', write_batch_size)):
+            if value is not None:
+                config[key] = value
         config = configuration({'history': config})
         config['enabled'] = True
         values['history'] = config
@@ -64,8 +70,14 @@ def install(data, output):
         output(History().status())
 
     @history.command('doctor')
-    def doctor():
-        output(History().call('doctor'))
+    def doctor(probe: bool = typer.Option(False, help='使用当前组件配置探测历史数据源。')):
+        service = History()
+        result = service.call('doctor')
+        if probe:
+            result['probe'] = service.call('run_daily', request={'job': 'diagnose'})
+        output(result)
+        if probe and not result['probe']['complete']:
+            raise typer.Exit(1)
 
     @history.command('init')
     def initialize():
@@ -103,17 +115,21 @@ def install(data, output):
             output({**clean_staging(root, grace_hours), 'history_deleted': False})
 
     @history.command('schedule')
-    def schedule(daily_at: str | None = typer.Option(None, help='日线北京时间 HH:MM，首次默认 18:00。'),
+    def schedule(snapshot_at: str | None = typer.Option(None, help='收盘快照北京时间 HH:MM，首次默认 15:35。'),
+                 daily_at: str | None = typer.Option(None, help='日线北京时间 HH:MM，首次默认 17:40。'),
+                 review_at: str | None = typer.Option(None, help='五日对账北京时间 HH:MM，首次默认 17:50。'),
                  minute_at: str | None = typer.Option(None, help='分钟北京时间 HH:MM，首次默认 18:15。'),
-                 factors_at: str | None = typer.Option(None, help='因子北京时间 HH:MM，首次默认 18:30。'),
+                 factors_at: str | None = typer.Option(None, help='因子北京时间 HH:MM，首次默认 18:10。'),
                  retry_at: str | None = typer.Option(None, help='补跑北京时间 HH:MM，首次默认 20:00。'),
+                 preopen_at: str | None = typer.Option(None, help='开盘前核验北京时间 HH:MM，首次默认 08:45。'),
                  maintain_at: str | None = typer.Option(None, help='维护北京时间 HH:MM，首次默认 04:00。'),
                  timeout_hours: int | None = typer.Option(None, min=1, help='任务超时，含等锁；首次默认 24 小时。'),
-                 max_batches: int | None = typer.Option(None, min=1, help='每次同步最多处理的证券／数据集任务数，默认 500，剩余范围下次续跑。'),
+                 max_batches: int | None = typer.Option(None, min=1, help='每次同步最多处理的任务数，默认 500。日期截面、取证及补偿另有任务预算。'),
                  retain_days: int | None = typer.Option(None, min=1, help='维护任务保留最近 N 天旧快照，默认 7 天；最新历史数据始终保留。')):
-        from strathive.schedule import enable, history_options
-        options = history_options(daily_at=daily_at, minute_at=minute_at, factors_at=factors_at,
-                                  retry_at=retry_at, maintain_at=maintain_at, timeout_hours=timeout_hours,
+        from strathive.schedule import HISTORY_TASKS, enable, history_options
+        options = history_options(snapshot_at=snapshot_at, daily_at=daily_at, review_at=review_at,
+                                  minute_at=minute_at, factors_at=factors_at, retry_at=retry_at,
+                                  preopen_at=preopen_at, maintain_at=maintain_at, timeout_hours=timeout_hours,
                                   max_batches=max_batches, retain_days=retain_days)
         service = History()
         require(service.status()['initialized'], '请先初始化并完成样本验证。', 'history_not_initialized')
@@ -121,9 +137,42 @@ def install(data, output):
         values = settings.settings()
         values['history'] = {**service.config, 'timeout_seconds': options['timeout_hours'] * 3600, 'schedule': options}
         settings.save(values)
-        tasks = {name: enable(f'strathive-history-{name}', options=options) for name in ('daily', 'minute', 'factors', 'retry', 'maintain')}
+        tasks = {name: enable(f'strathive-history-{name}', options=options) for name in HISTORY_TASKS}
         output({'timers': tasks, 'timezone': 'Asia/Shanghai', 'schedule': options, 'overlap': 'wait_for_writer'})
         if not all(tasks.values()):
+            raise typer.Exit(1)
+
+    @history.command('run')
+    def run_task(job: str = typer.Argument(help='snapshot|daily|review|minute|factors|retry|preopen|maintain'),
+                 session: str | None = typer.Option(None, help='交易日 YYYY-MM-DD，默认由交易日历确定。'),
+                 max_batches: int | None = typer.Option(None, min=1),
+                 include_deferred: bool = typer.Option(False, help='手动复核已暂缓的日线缺口。'),
+                 scheduled: bool = False):
+        from strathive.schedule import HISTORY_TASKS
+        require(job in HISTORY_TASKS, '未知历史任务。')
+        require(not session or job != 'maintain', '维护任务无需指定交易日。')
+        require(not include_deferred or job == 'retry' and not scheduled, '仅手动 retry 支持 --include-deferred。')
+        if session:
+            window(session, session, utcnow())
+        result = History().call('run_daily', request={'job': job, 'session': session,
+                                'maximum': max_batches, 'scheduled': scheduled, 'deferred': include_deferred})
+        output(result)
+        if result.get('failed_batches') or (job in ('preopen', 'review') and not result.get('complete')) \
+                or (not scheduled and job != 'snapshot' and result.get('complete') is False and not result.get('continuation_needed')):
+            raise typer.Exit(1)
+
+    @history.command('backfill')
+    def backfill(start: str | None = None, end: str | None = None,
+                 plan: str | None = typer.Option(None, help='续跑输出中的固定计划 ID。'),
+                 apply: bool = typer.Option(False, help='执行回刷。默认先预览。'),
+                 full_review: bool = typer.Option(False, help='对三年存量逐日期重新对照。'),
+                 max_batches: int = typer.Option(20, min=2, help='每次最多处理的日期品种批次或因子证券数。')):
+        if start and end:
+            window(start, end, utcnow())
+        result = History().call('backfill', request={'plan': plan, 'start': start, 'end': end,
+                                'apply': apply, 'full_review': full_review, 'maximum': max_batches})
+        output(result)
+        if result.get('failed_batches'):
             raise typer.Exit(1)
 
     @history.command('clear-minute-list')
@@ -160,6 +209,18 @@ def install(data, output):
         if not with_factors:
             require(period != 'factors', 'factors 不能配合 --without-factors。')
             datasets = [d for d in datasets if d != 'adj_factors']
+        if not security and not start and not end:
+            job = ('retry' if retry_only and retry_status == 'unfinished' else
+                   {'1d': 'daily-all' if with_factors else 'daily-review', 'all': 'all' if with_factors else 'all-raw',
+                    'factors': 'factors', '1m': None if with_factors else 'minute'}.get(period)
+                   if not retry_only else None)
+            if job:
+                result = History().call('run_daily', request={'job': job, 'maximum': max_batches,
+                                        'scheduled': scheduled})
+                output(result)
+                if result.get('failed_batches'):
+                    raise typer.Exit(1)
+                return
         result = History().call('sync', request={'symbols': [symbol(s) for s in security] if security else None,
                                                'datasets': datasets, 'start': start, 'end': end, 'retry_only': retry_only,
                                                'scheduled': scheduled, 'completed_only': completed_only,

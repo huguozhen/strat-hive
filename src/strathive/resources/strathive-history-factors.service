@@ -1,7 +1,7 @@
 [Unit]
-Description=StratHive historical adjustment factors
+Description=StratHive history factors
 
 [Service]
 Type=oneshot
-ExecStart=@COMMAND@ data sync --period factors --scheduled --max-batches @MAX_BATCHES@
+ExecStart=@COMMAND@ data history run factors --scheduled --max-batches @MAX_BATCHES@
 TimeoutStartSec=@TIMEOUT@

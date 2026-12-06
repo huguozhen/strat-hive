@@ -1,0 +1,10 @@
+[Unit]
+Description=StratHive history review (Beijing time)
+
+[Timer]
+OnCalendar=*-*-* @AT@:00 Asia/Shanghai
+Persistent=true
+Unit=strathive-history-review.service
+
+[Install]
+WantedBy=timers.target

@@ -1,7 +1,7 @@
 [Unit]
-Description=StratHive expired history revisions and staging cleanup
+Description=StratHive history maintain
 
 [Service]
 Type=oneshot
-ExecStart=@COMMAND@ data history maintain --retain-days @RETAIN_DAYS@ --scheduled
+ExecStart=@COMMAND@ data history run maintain --scheduled --max-batches @MAX_BATCHES@
 TimeoutStartSec=@TIMEOUT@

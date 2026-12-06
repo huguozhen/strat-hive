@@ -1,0 +1,7 @@
+[Unit]
+Description=StratHive history review
+
+[Service]
+Type=oneshot
+ExecStart=@COMMAND@ data history run review --scheduled --max-batches @MAX_BATCHES@
+TimeoutStartSec=@TIMEOUT@

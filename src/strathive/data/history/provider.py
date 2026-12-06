@@ -55,7 +55,10 @@ class History:
                   'managed': (receipt(self.config['python']) or {}).get('managed_by') == 'strathive',
                   'download_available': bool(release.get('artifact')), 'configured': 'history' in settings.settings(), 'installed': self.config.get('enabled', True) and Path(self.config['python']).is_file(),
                   'initialized': (root / 'lake' / 'catalog.sqlite').is_file(), 'config': self.config,
-                  'version': '0.25.0', 'commit': COMMIT, **space(root, self.config)}
+                  'version': '0.25.0', 'commit': COMMIT,
+                  'collection_sources': {'daily_bars': 'baostock_daily', 'daily_gap_fill': 'tdx_protocol',
+                                         'snapshots': 'sina_snapshot', 'adj_factors': 'sina',
+                                         'minute_bars': 'tdx_protocol'}, **space(root, self.config)}
         # Status stays available with a missing interpreter or a damaged lake.
         path = root / 'strathive-sync.sqlite3'
         if path.is_file():
@@ -68,7 +71,10 @@ class History:
                     columns = {r[1] for r in db.execute('PRAGMA table_info(batch)')}
                     attempts = 'attempts' if 'attempts' in columns else '0'
                     result['pending'] = [dict(zip(('dataset', 'symbol', 'start', 'end', 'status', 'detail', 'attempts'), r))
-                                         for r in db.execute(f"SELECT dataset,symbol,start,end,status,detail,{attempts} FROM batch WHERE status!='complete'")]
+                                         for r in db.execute(f"SELECT dataset,symbol,start,end,status,detail,{attempts} FROM batch WHERE status NOT IN ('complete','replanned')")]
+                    if 'daily_check' in tables:
+                        from .daily import capacity_state
+                        result['daily_sync'] = capacity_state(db)
                     if 'coverage' in tables and 'reason' in {r[1] for r in db.execute('PRAGMA table_info(coverage)')}:
                         result['coverage_reasons'] = dict(db.execute("SELECT reason,count(*) FROM coverage WHERE reason!='' GROUP BY reason"))
             except sqlite3.Error:

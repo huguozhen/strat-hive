@@ -26,9 +26,9 @@ def main():
             return [d for d in DATES if start <= d <= end]
         def reference(self, explicit=None):
             pass
-        def fetch(self, task):
+        def fetch(self, task, *, base_dates=None):
             if task['dataset'] == 'adj_factors':
-                return super().fetch(task)
+                return super().fetch(task, base_dates=base_dates)
             if task['dataset'] == 'minute_bars':
                 return pl.DataFrame()
             return pl.DataFrame([{'symbol': task['symbol'][3:] + '.' + task['symbol'][:2],
@@ -58,15 +58,15 @@ def main():
         payload = json.dumps({'sqlId': funds.SSE_SQL_ID, 'result': [row]}).encode()
         return SimpleNamespace(content=payload, raise_for_status=lambda: None)
 
-    def stock(symbols, start, end, **kwargs):
-        requests.append(('baostock_status', symbols))
-        return pl.DataFrame([{'symbol': s, 'trade_date': date.fromisoformat(d), 'is_trading': d != DATES[1],
-            'status': 'suspended' if d == DATES[1] else 'normal', 'risk_warning': False}
-            for s in symbols for d in DATES if start <= date.fromisoformat(d) <= end]), []
+    def stock(kind, start, *, security, end):
+        assert kind == 'status'
+        requests.append(('baostock_status', security))
+        return [{'date': d, 'tradestatus': '0' if d == DATES[1] else '1'}
+                for d in DATES if start <= d <= end]
 
     with tempfile.TemporaryDirectory(prefix='strathive-evidence-verify-') as root, patch(
             'cnequity.adapters.exchange.daily_quotes._client', return_value=SimpleNamespace(get=get)), patch(
-            'cnequity.adapters.baostock.st_history.fetch_st_history', side_effect=stock):
+            'strathive.data.history.daily_sources.baostock', side_effect=stock):
         cfg = {'root': root, 'fetch_workers': 2, 'threads': 2, 'memory_limit': '2GB',
                'warn_gb': 0, 'pause_gb': 0, 'evidence_requests': 10}
         backend = Fixture(cfg, create=True)
@@ -82,8 +82,8 @@ def main():
         assert result['complete'] and not result['bars_fetched'], result
         assert {r['not_expected'][0]['state'] for r in result['batches']} == {'suspended', 'no_print'}
         assert len(requests) == 3
-        with backend.lake.catalog() as reader, reader.pin_snapshot(old_snapshot):
-            old = backend._query({'symbols': scopes, 'start': DATES[0], 'end': DATES[-1]}, old_snapshot)
+        with backend.reader(old_snapshot) as reader:
+            old = backend._query({'symbols': scopes, 'start': DATES[0], 'end': DATES[-1]}, reader)
             assert not old['complete'], 'old snapshots must not borrow newer evidence'
         raw_request = {'symbols': scopes, 'start': DATES[0], 'end': DATES[-1]}
         raw = backend.query(raw_request)
@@ -132,11 +132,19 @@ def main():
         proof.write_bytes(b'corrupt fixture')
         broken = backend.query({'symbols': ['SH.511650'], 'start': DATES[1], 'end': DATES[1]})
         assert not broken['complete'] and not broken['coverage']['SH.511650']['not_expected']
+        # Repair the proof in a publication batch. Both receipts must see the
+        # newer evidence snapshot even though the bar snapshot did not change.
+        before_repair = backend.lake.snapshot()
+        tasks = [{'id': security, 'symbol': security, 'dataset': 'daily_bars',
+                  'start': DATES[1], 'end': DATES[1]} for security in ('SH.511650', 'SZ.159915')]
+        repaired = backend.publish_many([(task, pl.DataFrame()) for task in tasks])
+        assert all(receipt['not_expected'][0]['state'] == 'no_print' and receipt['revision'] > before_repair
+                   for receipt in repaired.values()), repaired
         print(json.dumps({**version, 'fixture': 'synthetic_offline_only', 'checks': [
             'historical_receipt_reassessment', 'stock_halt', 'fund_no_auction_print', 'source_parser_identity',
             'snapshot_consistency', 'no_fake_bars', 'weekly_aggregation', 'partial_week', 'strict_adjustment',
             'minute_exemption', 'evidence_cache', 'journal_reconciliation', 'actual_trade_veto', 'proof_integrity',
-            'szse_report_parser', 'rounded_volume_positive_amount'],
+            'szse_report_parser', 'rounded_volume_positive_amount', 'batch_receipts_repin_after_evidence'],
             'source_calls': len(requests)}, ensure_ascii=False))
 
 

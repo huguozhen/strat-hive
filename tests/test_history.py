@@ -256,6 +256,58 @@ def test_reference_failure_is_reported_and_retry_replans(tmp_path):
     assert len(backend.rows) == 2 and History(cfg).status()['pending_plans'] == 0
 
 
+def test_interrupted_plan_transaction_recovers_without_partial_tasks(tmp_path, monkeypatch):
+    from strathive.data.history.sync import Journal
+
+    backend, cfg = Backend(), config(tmp_path)
+    request = {'symbols': ['SH.510300', 'SZ.000001'], 'datasets': ['daily_bars'],
+               'start': '2026-11-23', 'end': '2026-11-24'}
+    add = Journal.add
+
+    def interrupt_after_insert(self, *args, **kwargs):
+        add(self, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Journal, 'add', interrupt_after_insert)
+        with pytest.raises(KeyboardInterrupt):
+            sync(backend, cfg, request, NOW)
+    status = History(cfg).status()
+    assert status['pending_plans'] == 1 and status['batches'] == {}
+    assert not backend.calls
+    result = sync(backend, cfg, {'retry_only': True}, NOW)
+    assert result['complete'] and len(backend.calls) == 2
+    assert History(cfg).status()['pending_plans'] == 0
+
+
+def test_interrupted_receipts_replay_from_running_batch(tmp_path, monkeypatch):
+    from strathive.data.history.sync import Journal
+
+    backend, cfg = Backend(), config(tmp_path)
+    request = {'symbols': ['SH.510300', 'SZ.000001'], 'datasets': ['daily_bars'],
+               'start': '2026-11-23', 'end': '2026-11-24'}
+    status = Journal.status
+
+    def interrupt_second_receipt(self, task, state, *args, **kwargs):
+        if task['symbol'] == 'SZ.000001' and state == 'complete':
+            raise KeyboardInterrupt
+        return status(self, task, state, *args, **kwargs)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Journal, 'status', interrupt_second_receipt)
+        with pytest.raises(KeyboardInterrupt):
+            sync(backend, cfg, request, NOW)
+    assert len(backend.rows) == 4
+    assert History(cfg).status()['batches'] == {'running': 2}
+    journal = Journal(cfg['root'])
+    try:
+        assert journal.db.execute('SELECT count(*) FROM coverage').fetchone()[0] == 0
+    finally:
+        journal.close()
+    assert sync(backend, cfg, {'retry_only': True}, NOW)['complete']
+    assert len(backend.rows) == 4
+
+
 def test_partial_coverage_is_not_success_and_older_gaps_survive(tmp_path):
     backend, cfg = Backend(), config(tmp_path)
     original = backend.publish
@@ -318,7 +370,7 @@ def test_schedule_uses_current_python_xdg_and_beijing_time(tmp_path, monkeypatch
     root = Path(settings.config_dir()).parent / 'systemd' / 'user'
     service = (root / 'strathive-history-minute.service').read_text()
     timer = (root / 'strathive-history-minute.timer').read_text()
-    assert '"/test/python" "-m" "strathive" data sync --period 1m --without-factors --scheduled' in service
+    assert '"/test/python" "-m" "strathive" data history run minute --scheduled' in service
     assert 'XDG_DATA_HOME=' in service and 'TimeoutStartSec=86400' in service
     assert '18:15:00 Asia/Shanghai' in timer and 'Persistent=true' in timer
     assert calls[-1][-1] == 'strathive-history-minute.timer'
@@ -494,15 +546,15 @@ def test_cli_separates_factors_and_reports_failed_scheduled_runs(monkeypatch):
     calls = []
     def call(self, action, **kwargs):
         calls.append(kwargs['request'])
-        return {'complete': kwargs['request']['max_batches'] is None, 'continuation_needed': True, 'failed_batches': 0}
+        return {'complete': kwargs['request']['maximum'] is None, 'continuation_needed': True, 'failed_batches': 0}
     monkeypatch.setattr(History, 'call', call)
     runner = CliRunner()
     result = runner.invoke(app, ['data', 'sync', '--period', '1d', '--without-factors', '--max-batches', '12'])
     assert result.exit_code == 0, result.output
-    assert calls[-1]['datasets'] == ['daily_bars'] and calls[-1]['max_batches'] == 12
+    assert calls[-1]['job'] == 'daily-review' and calls[-1]['maximum'] == 12
     result = runner.invoke(app, ['data', 'sync', '--period', '1d'])
     assert result.exit_code == 0
-    assert calls[-1]['datasets'] == ['daily_bars', 'adj_factors']
+    assert calls[-1]['job'] == 'daily-all'
     monkeypatch.setattr(History, 'call', lambda *a, **kw: {'complete': False, 'failed_batches': 1})
     assert runner.invoke(app, ['data', 'sync', '--scheduled']).exit_code == 1
 
