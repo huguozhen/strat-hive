@@ -2,8 +2,10 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
+import threading
 
 from strathive import settings
 from strathive.core.rules import LedgerError, require
@@ -12,6 +14,43 @@ from .sync import space
 from strathive.data.models import utcnow
 
 from . import COMMIT
+
+
+def run_isolated(command, *, env, timeout):
+    """Run the worker in its own process group and take the whole group down with us.
+
+    A parent killed by `timeout(1)`, a service stop or Ctrl-C must not leave a
+    busy worker holding the history lock. Worker progress goes to our stderr.
+    """
+    process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, start_new_session=True)
+
+    def stop():
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.wait()
+
+    def terminate(number, frame):
+        stop()
+        signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            previous[number] = signal.signal(number, terminate)
+    try:
+        process.wait(timeout=timeout)
+    except BaseException:
+        stop()
+        raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    # Reap stragglers the worker may have left in the group.
+    stop()
+    return process
 
 
 def defaults():
@@ -95,8 +134,8 @@ class History:
             env = {**os.environ,
                    'POLARS_MAX_THREADS': str(self.config['threads']), 'OMP_NUM_THREADS': str(self.config['threads'])}
             try:
-                process = subprocess.run([str(python), '-I', str(Path(__file__).with_name('entry.py')), str(request), str(response)],
-                                         env=env, capture_output=True, text=True, timeout=self.config['timeout_seconds'])
+                process = run_isolated([str(python), '-I', str(Path(__file__).with_name('entry.py')), str(request), str(response)],
+                                       env=env, timeout=self.config['timeout_seconds'])
             except subprocess.TimeoutExpired as exc:
                 raise LedgerError('history_timeout', '历史任务超时；已提交批次保留。可用 data history configure --timeout-hours 增加上限，或 data sync --max-batches 分批续跑。') from exc
             except OSError as exc:
