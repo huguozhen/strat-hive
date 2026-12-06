@@ -1,0 +1,10 @@
+[Unit]
+Description=StratHive history preopen (Beijing time)
+
+[Timer]
+OnCalendar=*-*-* @AT@:00 Asia/Shanghai
+Persistent=true
+Unit=strathive-history-preopen.service
+
+[Install]
+WantedBy=timers.target

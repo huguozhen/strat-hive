@@ -1,7 +1,7 @@
 [Unit]
-Description=StratHive daily historical prices
+Description=StratHive history daily
 
 [Service]
 Type=oneshot
-ExecStart=@COMMAND@ data sync --period 1d --without-factors --scheduled --max-batches @MAX_BATCHES@
+ExecStart=@COMMAND@ data history run daily --scheduled --max-batches @MAX_BATCHES@
 TimeoutStartSec=@TIMEOUT@

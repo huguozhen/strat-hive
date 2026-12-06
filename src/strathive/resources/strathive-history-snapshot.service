@@ -1,0 +1,7 @@
+[Unit]
+Description=StratHive history snapshot
+
+[Service]
+Type=oneshot
+ExecStart=@COMMAND@ data history run snapshot --scheduled --max-batches @MAX_BATCHES@
+TimeoutStartSec=@TIMEOUT@

@@ -1,7 +1,7 @@
 [Unit]
-Description=StratHive watchlist minute prices
+Description=StratHive history minute
 
 [Service]
 Type=oneshot
-ExecStart=@COMMAND@ data sync --period 1m --without-factors --scheduled --max-batches @MAX_BATCHES@
+ExecStart=@COMMAND@ data history run minute --scheduled --max-batches @MAX_BATCHES@
 TimeoutStartSec=@TIMEOUT@

@@ -112,19 +112,33 @@ strathive valuation run --run-id 1 --offline
 
 历史数据的范围、复权、聚合和资源约定见 [F001 阶段 D](docs/F001-data-service/D阶段历史数据.md)。
 
-首次全市场回填可分开采日线与因子，并限制单次任务量；再次运行优先续接未完成范围。`1d`／`1m` 默认包含因子，使用 `--without-factors` 可拆分：
+首次全市场准备三年历史。已有库先预览和核对存量，执行回刷时补缺并保留已核实行情。按输出的同一计划 ID 续跑，日线之后补该范围的因子。
 
 ```sh
-strathive data sync --period 1d --without-factors --max-batches 500
-strathive data sync --period factors --max-batches 500
-strathive data sync --retry-only --retry-status failed --max-batches 500
-strathive data sync --period 1d --end 2026-12-01 --completed-only
-strathive data history schedule --daily-at 18:00 --minute-at 18:15 \
-  --factors-at 18:30 --retry-at 20:00 --maintain-at 04:00 \
-  --timeout-hours 24 --max-batches 500 --retain-days 7
+strathive data history backfill
+strathive data history backfill --plan PLAN_ID --apply --max-batches 20
+strathive data history run daily
+strathive data history run review
+strathive data history run retry
+strathive data history run preopen
+strathive data history doctor --probe
 ```
 
-排班时间均为北京时间，重叠任务等锁串行执行；超时包括等待时间。默认每次最多处理 500 个证券／数据集任务，完整回填需要多次运行，数量和耗时随来源而变；手动同步省略 `--max-batches` 可运行全部范围。排班配置会保存，再次执行 `schedule` 时复用；已有定时器需重新执行该命令才更新，组件安装不会自行启用它们。
+历史库按交易日批量入库。每天先发布当天，再对账近五个交易日，只写新增和确认订正。当天行情可从报价链路读取，收盘快照标记交易日期和实际行情时间。开盘前检查上一交易日，数据未齐时查看 `verified_through`、分组和未完成原因。
+
+排班使用北京时间。首次默认时刻见下方示例，每项都可调整。每个定时器与同名 `data history run` 手动命令共用逻辑。已有配置的时刻会保留，已有定时器通过重新执行 `schedule` 更新。
+
+```sh
+strathive data history schedule --snapshot-at 15:35 --daily-at 17:40 \
+  --review-at 17:50 --factors-at 18:10 --minute-at 18:15 \
+  --retry-at 20:00 --preopen-at 08:45 --maintain-at 04:00
+strathive data history run snapshot
+strathive data history run minute
+strathive data history run factors
+strathive data history run maintain
+```
+
+`data sync --period 1d` 运行增量和复查，可用 `--without-factors` 拆分。显式 `--security` 或起止日期仍可使用原来的定向同步，盘中指定今日时加 `--completed-only`。使用 `data history status` 查看历史取数源、最新日线、因子与剩余缺口。
 
 同步发现缺行时，会在独立组件内按需查询股票历史交易状态和交易所基金报表，默认每次进程最多新增 100 组证据请求。确认全天停牌或当日无竞价 K 线的日期在 `not_expected` 中单独列出原因、来源和证据引用，不算数据缺口，也不会补造 K 线。确认有交易但缺行情、证据冲突均保持待补；原因未知的缺行默认成功重查 3 次后标为 `deferred`，仍保留缺口和 `complete=false`。来源失败、空响应及缺行本身都不能证明停牌。
 

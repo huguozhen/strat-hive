@@ -49,8 +49,11 @@ uv run --locked python scripts/history/sample.py \
 日常查询与同步不需要 Docker、Deno 或 Node.js：
 
 ```bash
-# 三年日线及因子：省略证券表示当前全市场；首次执行前先用样本校准资源。
-strathive data sync --period 1d
+# 全市场三年回刷。预览生成固定计划，apply 可多次续跑。
+strathive data history backfill
+strathive data history backfill --plan PLAN_ID --apply --max-batches 20
+strathive data history run daily
+strathive data history run review
 
 # 分钟清单只能显式设置；不设置就不采全市场分钟。
 strathive data history configure --minute-security SH.510300 --minute-security SZ.159915 --minute-days 60
@@ -97,20 +100,20 @@ strathive data history clean-staging
 ## 调度与恢复
 
 ```bash
-# 在完成样本、配置实际范围并初始化历史库之后启用。
-strathive data history schedule --daily-at 18:00 --minute-at 18:15 \
-  --factors-at 18:30 --retry-at 20:00 --maintain-at 04:00 \
-  --timeout-hours 24 --max-batches 500 --retain-days 7
+# 各项可单独调整。重新 schedule 应用到已安装的定时器。
+strathive data history schedule --snapshot-at 15:35 --daily-at 17:40 \
+  --review-at 17:50 --factors-at 18:10 --minute-at 18:15 \
+  --retry-at 20:00 --preopen-at 08:45 --maintain-at 04:00
 systemctl --user list-timers 'strathive-history-*'
 ```
 
-五个用户 timer 默认分别在北京时间 18:00（日线）、18:15（分钟清单）、18:30（因子）、20:00（未完成补跑）及 04:00（旧版本维护）运行。时间、超时和任务上限可调整且保存在配置中，再次执行 schedule 复用；已有 timer 需要重新执行该命令才更新。systemd drop-in 仍可使用，如需替换时刻，应在 `.timer.d/*.conf` 中先用空的 `OnCalendar=` 清除旧值，再写新值。
+默认时刻均为北京时间。使用 `data history run JOB` 手动触发同名任务，需要指定日期时加 `--session YYYY-MM-DD`。已有排班时间按用户配置保留。BaoStock 官方日 K 入库时间为 17:30，复权因子为 18:00。各时间是计划启动时刻。 [BaoStock 平台说明](https://www.baostock.com/mainContent?file=home.md#每日最新数据更新时间)
 
-服务使用当前安装的解释器／CLI 和 XDG 路径；`Persistent=true`，重叠时等待历史写锁，24 小时超时包括等待时间。默认每次至多 500 个证券／数据集任务，完整回补需要多次；可重复手动命令或调整数量。手动省略任务上限即可处理全部范围。补唤醒按最后一个已完成交易日补齐，盘中显式今日范围可加 `--completed-only` 采此前已完成日期。因子任务等待尚未采集的基础行情，不因此消耗缺口重查次数；新补齐的基础日期会重新开放对应因子缺口。这些触发时刻不是源端出数保证。没有安装或启动通用调度服务。
+日线按股票与 ETF 两类从 BaoStock 批取当天并验证字段。复查任务比较最新五个交易日，复用当天采集的收据，复核此前四日。疑似同源修订待再次确认，跨源差异保留原值与缺口状态。收盘快照是报价链路的独立文件。历史库在次日开盘前核验上一交易日，并保留实际证实的截止日。因子按事件与可用锚点推进，缺少可验证因子时原始日线仍可查询。
 
-`status` 在没有安装后端时仍可读取配置、空间、各状态批次数、尝试次数、待重试范围和未完成规划数。每批先记录 running，成功发布后核对覆盖再改为 complete／partial／deferred；源端异常记录 failed。旧 journal 自动增加计数字段，保留任务和覆盖信息，不需要重建历史库。`--retry-only` 恢复规划和未完成批次；`--retry-status failed` 仅重试失败，`--retry-status deferred` 主动重查暂缓缺口。20:00 不会重抓已完成的常规回看窗口。
+20:00 补偿领取到期的失败日期、仍待核实的证券日和漏跑交易日，之后分片续跑已开始的回刷计划。手动重查暂缓项用 `data history run retry --include-deferred`。重试同一批可继续使用暂存响应，已提交行不重复落盘。BaoStock 访问按安装目录共用单连接，超时和短暂停机记录可续跑状态。定向任务可继续通过原有 `data sync` 与专项 `--retry-status` 处理。
 
-同步输出区分 `complete`（真实数据覆盖）、`pending_batches`、`deferred_batches`、`failed_batches` 和 `continuation_needed`。限量续跑及定时任务允许正常退出并保留缺口信息；真正失败仍返回非零退出码。`complete=false` 不会因缺口暂缓而变成 true。新排班维护默认仅保留最近 7 天旧快照，另有至少 24 小时文件删除等待期；旧修订查询会失效，最新历史不按日期淘汰。首次开启维护前应备份；现有生产库不会因升级代码自行执行回收。
+`status` 的 `daily_sync` 显示来源、核验截止日、日期分组、因子、回刷及缺口。 `doctor --probe` 可用本机真实配置探测股票、ETF 与因子事件源。配置校验可用 `configure --fetch-workers`、`--threads` 和 `--write-batch-size`，其中 BaoStock 按日取数保持单连接。旧历史库和 Core 命令继续使用原数据格式。
 
 ## 验证与资源记录
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=StratHive history snapshot (Beijing time)
+
+[Timer]
+OnCalendar=*-*-* @AT@:00 Asia/Shanghai
+Persistent=true
+Unit=strathive-history-snapshot.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=StratHive history preopen
+
+[Service]
+Type=oneshot
+ExecStart=@COMMAND@ data history run preopen --scheduled --max-batches @MAX_BATCHES@
+TimeoutStartSec=@TIMEOUT@

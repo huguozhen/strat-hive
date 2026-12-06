@@ -1,5 +1,7 @@
 """Capability routing, bounded price cache and explicit degradation."""
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
+import json
+from pathlib import Path
 
 from strathive import settings
 from strathive.adapters.catalog import Catalog
@@ -108,6 +110,34 @@ class Data:
         return {"prices": {s: p.to_dict() for s, p in prices.items()}, "errors": errors,
                 "missing": sorted(set(symbols) - prices.keys())}
 
+    def _close_snapshot(self, symbols, now):
+        config = self.config.get('history')
+        local = now.astimezone(SHANGHAI)
+        if not config or not config.get('enabled', True) or local.time() < time(15, 30):
+            return {}
+        root = Path(config.get('root') or settings.data_dir() / 'history').expanduser()
+        try:
+            data = json.loads((root / 'latest-close-snapshot.json').read_text(encoding='utf-8'))
+            session = local.date().isoformat()
+            if data['session_date'] != session:
+                return {}
+        except (OSError, KeyError, ValueError, TypeError):
+            return {}
+        prices = {}
+        for row in data.get('rows', ()):
+            try:
+                if row['symbol'] not in symbols or row['session_date'] != session or row['quote_stage'] != 'closed':
+                    continue
+                at = datetime.fromisoformat(row['as_of']).astimezone(SHANGHAI)
+                if at.date() != local.date() or at.time() < time(15) or at > local:
+                    continue
+                price = Price(row['symbol'], row['close'], 'close', 'sina_snapshot',
+                              row['as_of'], session, row['retrieved_at'])
+                prices[price.symbol] = price
+            except (KeyError, TypeError, ValueError):
+                continue
+        return prices
+
     def quotes(self, symbols, refresh=False, offline=False):
         require(not (refresh and offline), "--refresh 与 --offline 不能同时使用。")
         symbols = sorted(set(symbols))
@@ -119,9 +149,16 @@ class Data:
                 p = max(candidates, key=lambda p: p.as_of or p.session_date)
                 if not refresh and (now - datetime.fromisoformat(p.retrieved_at)).total_seconds() <= 60:
                     prices[symbol] = p
+        # A saved closing observation is immediately usable after the close.
+        snapshots = self._close_snapshot(set(symbols), now)
         if not offline:
-            fetched, errors = self._fetch("quote", set(symbols) - prices.keys())
+            pending = set(symbols) - prices.keys()
+            fetched, errors = self._fetch("quote", pending if refresh else pending - snapshots.keys())
             prices.update(fetched)
+        for security, snapshot in snapshots.items():
+            previous = prices.get(security)
+            if previous is None or not previous.as_of or datetime.fromisoformat(previous.as_of) <= datetime.fromisoformat(snapshot.as_of):
+                prices[security] = snapshot
         close_fallback = {}
         missing = {s for s in symbols if s not in prices and not self.cache.find(s, "last")}
         # Explicitly fetch the most recent completed close only if no snapshot is available.
@@ -152,4 +189,6 @@ class Data:
             freshness = "unknown" if age is None else "current" if p.kind == "last" and 0 <= age <= 300 else "stale"
             result[symbol] = {**p.to_dict(), "freshness": freshness,
                               "degraded": freshness != "current", "errors": errors}
+            if p.provider == 'sina_snapshot':
+                result[symbol]['quote_stage'] = 'closed'
         return {"prices": result, "missing": sorted(set(symbols) - result.keys()), "errors": errors}

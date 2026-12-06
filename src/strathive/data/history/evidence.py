@@ -147,24 +147,20 @@ class Collector:
 
     def fetch(self, source, security, start, end):
         if source == 'baostock_status':
-            from cnequity.adapters.baostock.st_history import fetch_st_history
-            frame, failed = fetch_st_history([vendor_symbol(security)], day(start), day(end), config=self.backend.native)
-            if failed:
-                raise ValueError('历史交易状态来源未完成请求。')
-            rows = frame.to_dicts()
+            from .daily_sources import baostock
+            code, market = vendor_symbol(security).split('.')
+            rows = baostock('status', start, security=f'{market.lower()}.{code}', end=end)
             states = {}
             for row in rows:
-                if symbol(row['symbol']) != security or not start <= str(row['trade_date']) <= end:
-                    raise ValueError('历史交易状态返回请求外身份或日期。')
-                state = row['status']
-                if type(row['is_trading']) is not bool or (state, row['is_trading']) not in {('suspended', False), ('normal', True)}:
-                    raise ValueError('历史交易状态字段矛盾。')
-                key = (row['symbol'], str(row['trade_date']))
-                value = 'suspended' if state == 'suspended' else 'traded'
+                date, state = row['date'], row['tradestatus']
+                if not start <= date <= end or state not in ('0', '1'):
+                    raise ValueError('历史交易状态返回了错误日期或字段。')
+                key = (vendor_symbol(security), date)
+                value = 'suspended' if state == '0' else 'traded'
                 if key in states and states[key] != value:
                     raise ValueError('历史交易状态含冲突记录。')
                 states[key] = value
-            return json.dumps(rows, default=str, sort_keys=True).encode(), states
+            return json.dumps(rows, sort_keys=True).encode(), states
         from cnequity.adapters.exchange import fund_quotes as funds
         from cnequity.adapters.exchange.daily_quotes import _client
         from cnequity.adapters.exchange.etf_profiles import _workbook_records
