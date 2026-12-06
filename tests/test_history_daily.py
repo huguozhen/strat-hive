@@ -251,3 +251,20 @@ def test_repeated_successful_cohort_absence_defers_without_hiding_gap(upstream, 
         assert summary['state'] == 'partial' and summary['gaps'] == 1
     with data.journal() as db:
         assert db.execute('SELECT symbol,attempts,due_at FROM daily_gap').fetchall() == [('SZ.000000',3,'')]
+
+
+def test_repair_checks_independent_evidence_before_tdx(upstream, monkeypatch):
+    backend, _ = upstream
+    session = DATES[-1]
+    day_sync = daily.Daily(backend, NOW)
+    with day_sync.journal() as db:
+        db.execute("""INSERT INTO daily_gap(session_date,kind,symbol,reason,due_at)
+                      VALUES (?,'etf',?,'source_absence_unconfirmed',?)""", (session, ETF, day_sync.stamp()))
+    monkeypatch.setattr(backend, 'prefetch_daily_evidence',
+                        lambda security, date: backend.halts.update({(security, date): 'no_print'}))
+    def unexpected(*args):
+        pytest.fail('Confirmed no-print sessions must not request a TDX bar')
+    monkeypatch.setattr(backend, 'repair_daily', unexpected)
+    day_sync.repair(session, maximum=12)
+    with day_sync.journal() as db:
+        assert db.execute('SELECT count(*) FROM daily_gap').fetchone() == (0,)

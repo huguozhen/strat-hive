@@ -285,7 +285,7 @@ class Daily:
                 elif old and scan_only:
                     positive.add(security)
                 else:
-                    gaps[security] = ('missing_bar' if security in invalid or old else 'source_absence_unconfirmed', '')
+                    gaps[security] = ('missing_bar' if old else 'source_absence_unconfirmed', '')
             if changes:
                 writable(self.root, self.config)
                 self.backend.put('daily_bars', self.backend.pl.DataFrame(changes),
@@ -339,7 +339,7 @@ class Daily:
                     WHERE c.dataset=batch.dataset AND c.symbol=batch.symbol AND c.session_date=? AND c.complete=1)''',
                 (session, session, session))
             detail = {'expected': len(names), 'covered': len(covered), 'written': len(changes),
-                      'gaps': len(gaps), 'outside_directory': len((bars.keys() | suspended | invalid) - names),
+                      'gaps': len(gaps), 'invalid_rows': len(invalid & names), 'outside_directory': len((bars.keys() | suspended | invalid) - names),
                       'reference_warning': self.reference_warning, 'snapshot': revision}
             db.execute('''UPDATE daily_check SET state=?,due_at=?,snapshot=?,detail=?
                        WHERE (observed_on,session_date,kind)=(?,?,?)''',
@@ -427,17 +427,22 @@ class Daily:
             for batch in batched(members, 12):
                 if monotonic() >= deadline:
                     return
+                names = {member[1] for member in batch}
+                old, excused = self.backend.daily_coverage(names, session)
+                for _, security, reason, _, _ in batch:
+                    if monotonic() >= deadline:
+                        break
+                    if security not in old and security not in excused and reason != 'source_conflict':
+                        self.backend.prefetch_daily_evidence(security, session)
+                _, excused = self.backend.daily_coverage(names, session)
+                remaining = sorted(names - excused.keys())
                 try:
-                    bars = self.backend.repair_daily([member[1] for member in batch], session)
-                    source_error = None
+                    bars = self.backend.repair_daily(remaining, session) if remaining and monotonic()<deadline else {}
+                    source_error = bool(remaining and monotonic()>=deadline and not bars)
                 except Exception as exc:
                     bars, source_error = {}, source_message(exc)
-                if not source_error:
-                    for _, security, reason, _, _ in batch:
-                        if security not in bars and reason != 'source_conflict':
-                            self.backend.prefetch_daily_evidence(security, session)
                 with self.journal() as db:
-                    old, excused = self.backend.daily_coverage({member[1] for member in batch}, session)
+                    old, excused = self.backend.daily_coverage(names, session)
                     changed = []
                     covered = []
                     for kind, security, reason, attempts, digest in batch:

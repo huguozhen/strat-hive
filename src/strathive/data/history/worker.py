@@ -683,7 +683,7 @@ class Backend:
                 bars = aggregate(rows, period, applicable, optional_sessions=excused)
                 period_covered = (period not in ('1w', '1mo', '1q') or set(applicable) <= {r['session_date'] for r in rows})
                 summaries[security] = {'gaps': gaps, 'missing_factors': factor_missing,
-                                       'factors': factor_metadata, 'listed_on': listed,
+                                       'factors': factor_metadata, 'listed_on': first or None,
                                        'not_expected_sessions': len(sessions) - len(expected_sessions),
                                        'not_expected': [r for d, r in info.items() if start <= d <= end and r['not_expected']],
                                        'complete': not gaps and not factor_missing and period_covered and all(r['complete'] for r in bars)}
