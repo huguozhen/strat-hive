@@ -15,7 +15,7 @@ from .bars import (NUMBERS, adjusted, aggregate, coverage, day, normalize, numbe
                    period_bounds, symbol, vendor_symbol, window)
 from . import COMMIT
 from .bundle import RECEIPT
-from .sync import classify_gaps, space, sync, writable, writer
+from .sync import space, sync, writable, writer
 
 
 def verify_version():
@@ -839,6 +839,12 @@ def execute(request):
     backend = Backend(config)
     if action == 'validate':
         return {'initialized': True, 'snapshot': backend.lake.snapshot()}
+    if action in ('report', 'gaps'):
+        from .daily import Daily
+        daily = Daily(backend, datetime.now(timezone.utc))
+        if action == 'report':
+            return daily.report(**request['request'])
+        return daily.gaps(**request['request'])
     if action in ('run_daily', 'backfill'):
         from .daily import Daily, run
         now = datetime.now(timezone.utc)
@@ -847,8 +853,6 @@ def execute(request):
         return run(backend, now, **request['request'])
     if action == 'sync':
         return sync(backend, config, request['request'], datetime.now(timezone.utc))
-    if action == 'classify':
-        return classify_gaps(backend, config, request['request'], datetime.now(timezone.utc))
     if action == 'bars':
         return backend.query(request)
     if action == 'calendar':

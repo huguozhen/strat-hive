@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
 import uuid
 
 from strathive.core.rules import LedgerError, SHANGHAI, require
@@ -32,6 +33,9 @@ def writer(root, *, wait=False, name='strathive-writer'):
             yield
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+LEGACY_RETIRED = 2
 
 
 def space(root, config):
@@ -72,6 +76,28 @@ class Journal:
 
     def close(self):
         self.db.close()
+
+    def retire_legacy(self):
+        """Once per journal: drop the per-security daily/factor queue and its open receipts.
+
+        Date-wide collection owns daily_bars and the factor path owns adj_factors.
+        Complete receipts (including proven exemptions) stay; the lake is untouched.
+        Call only while holding the writer lock.
+        """
+        if self.db.execute('PRAGMA user_version').fetchone()[0] >= LEGACY_RETIRED:
+            return {'batches': 0, 'receipts': 0}
+        with self.db:
+            batches = self.db.execute("DELETE FROM batch WHERE dataset IN ('daily_bars','adj_factors')").rowcount
+            receipts = self.db.execute("DELETE FROM coverage WHERE complete=0 AND dataset IN ('daily_bars','adj_factors')").rowcount
+            self.db.execute(f'PRAGMA user_version={LEGACY_RETIRED}')
+        if batches or receipts:
+            print(f'已清理旧版逐证券队列：{batches} 个任务、{receipts} 条未完成回执。', file=sys.stderr, flush=True)
+        return {'batches': batches, 'receipts': receipts}
+
+    def reap(self):
+        """Batches left running by a dead process. Valid only under the writer lock."""
+        with self.db:
+            return self.db.execute("UPDATE batch SET status='pending' WHERE status='running'").rowcount
 
     def pending(self, mode='unfinished'):
         states = {'unfinished': ('pending', 'running', 'failed', 'partial'),
@@ -152,6 +178,8 @@ def _sync(backend, config, request, now):
         writable(root, config)
         journal = Journal(root)
         try:
+            journal.retire_legacy()
+            journal.reap()
             limit = config.get('gap_retry_limit', 3)
             allowed = None
             end = None
@@ -372,61 +400,3 @@ def sync(backend, config, request, now):
         result['failed_batches'] += sum(r.get('failed_batches', 0) for r in recovered)
         result['complete'] = result['complete'] and not failures and all(r['complete'] for r in recovered)
     return result
-
-
-def classify_gaps(backend, config, request, now):
-    """Reassess receipts from stored bars and source evidence, without fetching bars."""
-    maximum = request.get('max_batches', 100)
-    require(type(maximum) is int and maximum > 0, 'max_batches 须为正整数。')
-    with writer(config['root']):
-        writable(config['root'], config)
-        journal = Journal(config['root'])
-        try:
-            tasks = []
-            selected = set(request.get('symbols') or [])
-            for row in journal.db.execute('SELECT id,dataset,symbol,start,end,status FROM batch ORDER BY updated_at,rowid'):
-                task = dict(zip(('id', 'dataset', 'symbol', 'start', 'end', 'previous_status'), row))
-                task['original_start'], task['original_end'] = task['start'], task['end']
-                if selected and task['symbol'] not in selected:
-                    continue
-                if request.get('start'):
-                    task['start'] = max(task['start'], request['start'])
-                if request.get('end'):
-                    task['end'] = min(task['end'], request['end'])
-                if task['start'] > task['end']:
-                    continue
-                # Revisit previously exempted receipts on explicit refresh too.
-                relevant = journal.db.execute('''SELECT 1 FROM coverage WHERE dataset=? AND symbol=?
-                    AND session_date BETWEEN ? AND ? AND (complete=0 OR (? AND reason!='')) LIMIT 1''',
-                    (task['dataset'], task['symbol'], task['start'], task['end'], bool(request.get('refresh')))).fetchone()
-                if relevant or task['previous_status'] != 'complete':
-                    tasks.append(task)
-            results = []
-            for task in tasks[:maximum]:
-                try:
-                    receipt = backend.review(task, refresh=request.get('refresh', False))
-                    sessions = backend.sessions(task['start'], task['end'])
-                    missing = {r['session_date'] for r in receipt['gaps']}
-                    journal.record(task, sessions, missing, receipt.get('not_expected', []), count_attempt=False,
-                                   gap_reasons={r['session_date']: r.get('reason', '') for r in receipt['gaps']})
-                    closed = journal.deferred_dates(task['dataset'], task['symbol'], config.get('gap_retry_limit', 3))
-                    state = ('complete' if not missing else 'failed' if task['previous_status'] == 'failed' else
-                             'deferred' if missing <= closed else 'partial')
-                    # A narrowed reassessment cannot complete a batch with holes outside it.
-                    checked = {r[0] for r in journal.db.execute('''SELECT session_date FROM coverage
-                        WHERE dataset=? AND symbol=? AND complete=1 AND session_date BETWEEN ? AND ?''',
-                        (task['dataset'], task['symbol'], task['original_start'], task['original_end']))}
-                    remaining = set(backend.sessions(task['original_start'], task['original_end'])) - checked
-                    if state == 'complete' and remaining:
-                        state = task['previous_status'] if task['previous_status'] != 'complete' else 'partial'
-                    journal.status(task, state, receipt, now.isoformat())
-                    results.append({**task, 'status': state, **receipt})
-                except Exception as exc:
-                    results.append({**task, 'status': 'failed', 'error': str(exc)})
-            return {'complete': len(results) == len(tasks) and all(r['status'] == 'complete' for r in results), 'batches': results,
-                    'reviewed_batches': len(results), 'remaining_batches': max(0, len(tasks) - len(results)),
-                    'failed_batches': sum(r['status'] == 'failed' for r in results),
-                    'evidence_failures': [f for r in results for f in r.get('evidence_failures', [])],
-                    'bars_fetched': False, **space(config['root'], config)}
-        finally:
-            journal.close()

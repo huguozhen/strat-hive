@@ -1,4 +1,5 @@
 """Date-wide collection, reconciliation and restartable historical plans."""
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections import defaultdict
 from hashlib import sha256
 from contextlib import contextmanager
@@ -28,7 +29,7 @@ CREATE INDEX IF NOT EXISTS day_check_work ON daily_check(state,due_at,session_da
 CREATE INDEX IF NOT EXISTS day_check_latest ON daily_check(session_date,kind,observed_on);
 CREATE TABLE IF NOT EXISTS daily_gap (
     session_date TEXT, kind TEXT, symbol TEXT, reason TEXT,
-    attempts INTEGER DEFAULT 0, due_at TEXT DEFAULT '', candidate TEXT DEFAULT '',
+    attempts INTEGER DEFAULT 0, due_at TEXT DEFAULT '', candidate TEXT DEFAULT '', detail TEXT DEFAULT '',
     PRIMARY KEY(session_date,kind,symbol));
 CREATE INDEX IF NOT EXISTS day_gap_work ON daily_gap(due_at, session_date);
 CREATE TABLE IF NOT EXISTS daily_backfill (
@@ -53,6 +54,11 @@ def progress(key, stage, started=None):
     """Phase lines on stderr, so a long run is distinguishable from a stuck one."""
     took = f' ({monotonic() - started:.1f}s)' if started is not None else ''
     print(f'daily_check {key[1]} {key[2]}: {stage}{took}', file=sys.stderr, flush=True)
+
+
+def observed_values(row):
+    """Readable record of one side of a disagreement."""
+    return {**{key: str(number(row[key])) for key in VALUE_FIELDS}, 'source': row.get('source')}
 
 
 def same_values(first, second):
@@ -97,6 +103,7 @@ def capacity_state(db):
     ''').fetchone()[0]
     return {'collector': BAO, 'verified_through': verified, 'latest_run': latest, 'checks': checks,
             'gaps': dict(db.execute('SELECT reason,COUNT(*) FROM daily_gap GROUP BY reason')),
+            'gaps_final': dict(db.execute("SELECT reason,COUNT(*) FROM daily_gap WHERE due_at='' GROUP BY reason")),
             'gap_sample': [dict(row) for row in db.execute('''
                 SELECT session_date,kind,symbol,reason,attempts,due_at FROM daily_gap
                 ORDER BY session_date DESC,kind,symbol LIMIT 100''')],
@@ -124,6 +131,9 @@ class Daily:
             journal = Journal(self.root)
             try:
                 journal.db.executescript(SCHEMA)
+                if 'detail' not in {r[1] for r in journal.db.execute('PRAGMA table_info(daily_gap)')}:
+                    journal.db.execute("ALTER TABLE daily_gap ADD COLUMN detail TEXT DEFAULT ''")
+                journal.retire_legacy()
                 yield journal.db
                 journal.db.commit()
             finally:
@@ -277,7 +287,7 @@ class Daily:
                 return None
             previous = {s: (reason, candidate) for s, reason, candidate in db.execute(
                 'SELECT symbol,reason,candidate FROM daily_gap WHERE session_date=? AND kind=?', (session, kind))}
-            changes, gaps, positive = [], {}, set()
+            changes, gaps, positive, details = [], {}, set(), {}
             for security in sorted(names):
                 old, new = existing.get(security), bars.get(security)
                 if preserve_existing and old:
@@ -295,16 +305,20 @@ class Daily:
                         changes.append({**new, 'pre_close': new['pre_close'] or old.get('pre_close')})
                     else:
                         gaps[security] = ('pending_revision' if old['source'] == BAO else 'source_conflict', digest)
+                        details[security] = {'old': observed_values(old), 'new': observed_values(new)}
                 elif security in suspended and not old and security not in excused:
                     continue
                 elif security in suspended and old:
                     gaps[security] = ('conflicting_evidence', '')
+                    details[security] = {'old': observed_values(old), 'new': None, 'note': '数据源标记停牌，但库内已有行情'}
                 elif security in excused:
                     continue
                 elif old and scan_only:
                     positive.add(security)
                 else:
                     gaps[security] = ('missing_bar' if old else 'source_absence_unconfirmed', '')
+                    if old:
+                        details[security] = {'old': observed_values(old), 'new': None, 'note': '数据源本日无该证券行情'}
             if changes:
                 writable(self.root, self.config)
                 self.backend.put('daily_bars', self.backend.pl.DataFrame(changes),
@@ -333,14 +347,15 @@ class Daily:
                 complete=1,reason=excluded.reason,gap_attempts=0''', records)
             db.executemany('''DELETE FROM daily_gap WHERE (session_date,kind,symbol)=(?,?,?)''',
                            [(session, kind, s) for s in covered])
-            db.executemany('''INSERT INTO daily_gap(session_date,kind,symbol,reason,due_at,candidate) VALUES (?,?,?,?,?,?)
+            db.executemany('''INSERT INTO daily_gap(session_date,kind,symbol,reason,due_at,candidate,detail) VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(session_date,kind,symbol) DO UPDATE SET
-                reason=excluded.reason,candidate=excluded.candidate,
+                reason=excluded.reason,candidate=excluded.candidate,detail=excluded.detail,
                 attempts=CASE WHEN daily_gap.reason=excluded.reason AND daily_gap.candidate=excluded.candidate
                     THEN daily_gap.attempts ELSE 0 END,
                 due_at=CASE WHEN daily_gap.reason=excluded.reason AND daily_gap.candidate=excluded.candidate
                     THEN daily_gap.due_at ELSE excluded.due_at END''',
-                [(session, kind, s, reason, self.stamp(120 if reason == 'pending_revision' else 0), candidate)
+                [(session, kind, s, reason, self.stamp(120 if reason == 'pending_revision' else 0), candidate,
+                  json.dumps(details[s], ensure_ascii=False) if s in details else '')
                  for s, (reason, candidate) in gaps.items()])
             if raw is not None and state != 'failed':
                 # Successful date-wide observations count even if every targeted
@@ -400,6 +415,158 @@ class Daily:
                 'results': results, 'failed_batches': sum(r['state']=='failed' for r in results),
                 'review_complete': review_ok,
                 'continuation_needed': bool(len(jobs) > len(results) or detail['gaps']), **space(self.root, self.config)}
+
+    @contextmanager
+    def readonly(self):
+        """Reports must not wait for, or be blocked by, a running collection."""
+        path = self.root / 'strathive-sync.sqlite3'
+        require(path.is_file(), '历史同步记录尚未建立。', 'history_not_initialized')
+        db = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True)
+        db.row_factory = sqlite3.Row
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def report(self, start=None, end=None):
+        """Completeness of the daily history, from the check receipts and remaining gaps."""
+        end = end or self.last_session()
+        if not start:
+            last_day = day(end)
+            start = last_day.replace(year=last_day.year - 3, day=min(last_day.day, 28) if last_day.month == 2 else last_day.day).isoformat()
+        sessions = self.backend.sessions(start, end)
+        require(bool(sessions), '窗口内没有交易日。')
+        first, last = sessions[0], sessions[-1]
+        with self.readonly() as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            require('daily_check' in tables, '尚未采集过按交易日的日线。', 'history_not_initialized')
+            best = {}
+            for row in db.execute("""SELECT session_date,kind,state,detail FROM daily_check
+                    WHERE session_date BETWEEN ? AND ? ORDER BY rowid""", (first, last)):
+                key = (row['session_date'], row['kind'])
+                finished = row['state'] in ('complete', 'partial')
+                if finished or key not in best or best[key][0] not in ('complete', 'partial'):
+                    best[key] = (row['state'], json.loads(row['detail'] or '{}'))
+            columns = {r[1] for r in db.execute('PRAGMA table_info(daily_gap)')}
+            gap_rows = db.execute(f"""SELECT kind,reason,due_at='' AS final,substr(session_date,1,4) AS year,COUNT(*) AS n
+                FROM daily_gap WHERE session_date BETWEEN ? AND ? GROUP BY kind,reason,final,year""", (first, last)).fetchall()
+            factors = (db.execute('SELECT COUNT(*) FROM factor_check WHERE complete=1 AND session_date BETWEEN ? AND ?',
+                                  (first, last)).fetchone()[0] if 'factor_check' in tables else 0)
+        gaps_by = defaultdict(int)
+        distribution = defaultdict(lambda: {'retrying': 0, 'final': 0})
+        for row in gap_rows:
+            gaps_by[row['kind'], row['year']] += row['n']
+            distribution[row['kind'], row['reason']]['final' if row['final'] else 'retrying'] += row['n']
+        kinds = defaultdict(lambda: defaultdict(lambda: {'days': 0, 'expected': 0}))
+        unchecked, index = [], {session: number for number, session in enumerate(sessions)}
+        for session in sessions:
+            states = [best.get((session, kind), ('missing', {}))[0] for kind in KINDS]
+            if not all(state in ('complete', 'partial') for state in states):
+                if unchecked and unchecked[-1][2] == index[session] - 1:
+                    unchecked[-1][1], unchecked[-1][2] = session, index[session]
+                else:
+                    unchecked.append([session, session, index[session]])
+            for kind in KINDS:
+                state, detail = best.get((session, kind), ('missing', {}))
+                if state in ('complete', 'partial'):
+                    cell = kinds[kind][session[:4]]
+                    cell['days'] += 1
+                    cell['expected'] += detail.get('expected', 0)
+
+        def summary(parts):
+            expected = sum(c['expected'] for c in parts)
+            return expected, sum(c['days'] for c in parts)
+        result = {'window': {'start': first, 'end': last, 'trading_days': len(sessions)}, 'kinds': {}, 'by_year': {}}
+        for kind in KINDS:
+            expected, days = summary(kinds[kind].values())
+            gaps = sum(n for (k, _), n in gaps_by.items() if k == kind)
+            result['kinds'][kind] = {'checked_days': days, 'expected_cells': expected, 'gap_cells': gaps,
+                                     'covered_cells': expected - gaps,
+                                     'completeness': round((expected - gaps) / expected, 6) if expected else None,
+                                     'gaps': {reason: states for (k, reason), states in sorted(distribution.items()) if k == kind}}
+        for year in sorted({y for kind in KINDS for y in kinds[kind]}):
+            expected = sum(kinds[kind][year]['expected'] for kind in KINDS if year in kinds[kind])
+            gaps = sum(n for (_, y), n in gaps_by.items() if y == year)
+            result['by_year'][year] = {'expected_cells': expected, 'gap_cells': gaps,
+                                       'completeness': round((expected - gaps) / expected, 6) if expected else None}
+        total_expected = sum(v['expected_cells'] for v in result['kinds'].values())
+        total_gaps = sum(v['gap_cells'] for v in result['kinds'].values())
+        result['total'] = {'expected_cells': total_expected, 'gap_cells': total_gaps,
+                           'completeness': round((total_expected - total_gaps) / total_expected, 6) if total_expected else None}
+        result['unchecked'] = {'days': sum(index[r[1]] - index[r[0]] + 1 for r in unchecked),
+                               'ranges': [[r[0], r[1]] for r in unchecked]}
+        result['factors'] = {'complete_days': factors, 'trading_days': len(sessions)}
+        return result
+
+    def gaps(self, *, reason=None, kind=None, state=None, security=None, start=None, end=None,
+             limit=50, cursor=None, summary=False):
+        """Counts per category, or one keyset page of the exact cells."""
+        require(state in (None, 'retrying', 'final'), 'state 为 retrying 或 final。')
+        require(kind in (None, *KINDS), 'kind 为 stock 或 etf。')
+        require(type(limit) is int and 1 <= limit <= 500, 'limit 须在 1 到 500 之间。')
+        where, params = ['1=1'], []
+        for column, value in (('reason', reason), ('kind', kind), ('symbol', security)):
+            if value:
+                where.append(f'{column}=?')
+                params.append(value)
+        if start:
+            where.append('session_date>=?')
+            params.append(start)
+        if end:
+            where.append('session_date<=?')
+            params.append(end)
+        if state:
+            where.append("due_at=''" if state == 'final' else "due_at<>''")
+        clause = ' AND '.join(where)
+        with self.readonly() as db:
+            columns = {r[1] for r in db.execute('PRAGMA table_info(daily_gap)')}
+            detail = 'detail' if 'detail' in columns else "'' AS detail"
+            if summary:
+                rows = db.execute(f"""SELECT reason,kind,due_at='' AS final,COUNT(*) AS n FROM daily_gap
+                    WHERE {clause} GROUP BY reason,kind,final""", params).fetchall()
+                counts = defaultdict(lambda: {'total': 0, 'retrying': 0, 'final': 0, 'kinds': {}})
+                for row in rows:
+                    entry = counts[row['reason']]
+                    entry['total'] += row['n']
+                    entry['final' if row['final'] else 'retrying'] += row['n']
+                    entry['kinds'][row['kind']] = entry['kinds'].get(row['kind'], 0) + row['n']
+                return {'total': sum(v['total'] for v in counts.values()), 'reasons': dict(sorted(counts.items()))}
+            total = db.execute(f'SELECT COUNT(*) FROM daily_gap WHERE {clause}', params).fetchone()[0]
+            if cursor:
+                try:
+                    session, key_kind, key_symbol = json.loads(urlsafe_b64decode(cursor.encode()))
+                except Exception as exc:
+                    raise LedgerError('invalid_input', '无效的分页游标。') from exc
+                clause += ' AND (session_date<? OR (session_date=? AND (kind>? OR (kind=? AND symbol>?))))'
+                params += [session, session, key_kind, key_kind, key_symbol]
+            page = db.execute(f"""SELECT session_date,kind,symbol,reason,attempts,due_at,candidate,{detail} FROM daily_gap
+                WHERE {clause} ORDER BY session_date DESC,kind,symbol LIMIT ?""", (*params, limit + 1)).fetchall()
+        more, page = len(page) > limit, page[:limit]
+        rows = []
+        for row in page:
+            item = {'session_date': row['session_date'], 'kind': row['kind'], 'symbol': row['symbol'],
+                    'reason': row['reason'], 'attempts': row['attempts'],
+                    'state': 'retrying' if row['due_at'] else 'final', 'due_at': row['due_at'] or None}
+            if row['detail']:
+                item.update(json.loads(row['detail']))
+            elif row['candidate']:
+                item['candidate_fingerprint'] = row['candidate']
+            rows.append(item)
+        # Rows from before values were recorded: read the stored side from the lake, for this page only.
+        pending = defaultdict(list)
+        for item in rows:
+            if 'old' not in item and item['reason'] in ('source_conflict', 'conflicting_evidence', 'missing_bar', 'pending_revision'):
+                pending[item['session_date']].append(item)
+        for session, items in pending.items():
+            old, _ = self.backend.daily_coverage({item['symbol'] for item in items}, session)
+            for item in items:
+                if item['symbol'] in old:
+                    item['old'] = observed_values(old[item['symbol']])
+                    item['new'] = 'unavailable' if item['reason'] != 'missing_bar' else None
+        last = page[-1] if more else None
+        return {'total': total, 'rows': rows,
+                'next_cursor': urlsafe_b64encode(json.dumps([last['session_date'], last['kind'], last['symbol']]).encode()).decode()
+                if last else None}
 
     def snapshot(self, session=None):
         self.reference()
@@ -474,8 +641,8 @@ class Daily:
                             covered.append((kind, security, ''))
                         else:
                             used = attempts + int(not source_error)
-                            unknown = reason == 'source_absence_unconfirmed'
-                            due = ('' if unknown and used >= self.config.get('gap_retry_limit', 3)
+                            # Every reason stops after the retry limit and keeps its final reason.
+                            due = ('' if used >= self.config.get('gap_retry_limit', 3)
                                    else self.stamp(7*86400 if used >= 3 else 86400 if used else 1800))
                             db.execute('UPDATE daily_gap SET attempts=?,due_at=? WHERE (session_date,kind,symbol)=(?,?,?)',
                                        (used, due, session, kind, security))
@@ -772,8 +939,12 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
         result['factor_retry'] = daily.factors(target, maximum=min(100, budget))
         result['target_factors_complete'] = result['factor_retry']['complete']
         if job == 'preopen':
-            result['complete'] = (result['target_daily_complete'] and result['target_factors_complete']
-                                  and bool(result['verified_through']) and result['verified_through']>=target)
+            # The gate is the target day. Older holes are reported, not fatal.
+            result['complete'] = bool(result['target_daily_complete'] and result['target_factors_complete'])
+            earlier = sorted(r['session_date'] for r in result.get('checks', [])
+                             if r['session_date'] < target and r['state'] != 'complete')
+            result['warnings'] = {'verified_through': result.get('verified_through'),
+                                  'earlier_open_dates': sorted(set(earlier))}
         else:
             if backend.config.get('minute_symbols'):
                 result['minute_retry'] = sync(backend, backend.config,

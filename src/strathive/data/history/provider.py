@@ -115,7 +115,15 @@ class History:
                         from .daily import capacity_state
                         result['daily_sync'] = capacity_state(db)
                     if 'coverage' in tables and 'reason' in {r[1] for r in db.execute('PRAGMA table_info(coverage)')}:
-                        result['coverage_reasons'] = dict(db.execute("SELECT reason,count(*) FROM coverage WHERE reason!='' GROUP BY reason"))
+                        # One scan: reasons on any receipt, plus open receipts that never got a reason.
+                        reasons = {}
+                        for reason, complete, count in db.execute(
+                                "SELECT reason,complete,count(*) FROM coverage WHERE complete=0 OR reason!='' GROUP BY reason,complete"):
+                            if reason:
+                                reasons[reason] = reasons.get(reason, 0) + count
+                            else:
+                                result['unclassified_gaps'] = count
+                        result['coverage_reasons'] = reasons
             except sqlite3.Error:
                 result['journal_error'] = 'history_journal_unavailable'
         return result

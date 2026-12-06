@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from strathive.data.history.evidence import Collector, archive, classify, valid_reference
-from strathive.data.history.sync import Journal, classify_gaps, sync
+from strathive.data.history.sync import Journal, sync
 
 
 SESSION = '2026-11-23'
@@ -95,51 +95,6 @@ def test_known_nontrading_receipt_stops_refresh_without_inventing_bars(tmp_path)
         journal.close()
 
 
-def test_classification_does_not_charge_bar_retries_or_complete_unreviewed_dates(tmp_path):
-    from test_history import Backend, NOW, config
-    backend, cfg = Backend(), config(tmp_path)
-    Path(cfg['root']).mkdir()
-    journal = Journal(cfg['root'])
-    task = journal.add('daily_bars', 'SH.510300', SESSION, '2026-11-24', NOW.isoformat())
-    journal.status(task, 'failed', {}, NOW.isoformat())
-    journal.close()
-    backend.review = lambda task, **kw: {'gaps': [], 'not_expected': []}
-    result = classify_gaps(backend, cfg, {'start': '2026-11-24', 'max_batches': 1}, NOW)
-    assert not result['complete']
-    journal = Journal(cfg['root'])
-    try:
-        assert journal.db.execute('SELECT status,attempts FROM batch').fetchone() == ('failed', 0)
-    finally:
-        journal.close()
-
-
-def test_bounded_classification_moves_past_unresolved_early_batches(tmp_path):
-    from test_history import Backend, NOW, config
-    from datetime import timedelta
-    backend, cfg = Backend(), config(tmp_path)
-    Path(cfg['root']).mkdir()
-    journal = Journal(cfg['root'])
-    for security in ('SH.510300', 'SZ.159915'):
-        task = journal.add('daily_bars', security, SESSION, SESSION, NOW.isoformat())
-        journal.record(task, [SESSION], {SESSION})
-        journal.status(task, 'partial', {}, NOW.isoformat())
-    journal.close()
-    seen = []
-    def review(task, **kwargs):
-        seen.append(task['symbol'])
-        return {'gaps': [{'session_date': SESSION}], 'not_expected': []}
-    backend.review = review
-    for offset in (1, 2):
-        result = classify_gaps(backend, cfg, {'max_batches': 1}, NOW + timedelta(hours=offset))
-        assert not result['complete'] and result['remaining_batches'] == 1
-    assert len(set(seen)) == 2
-    journal = Journal(cfg['root'])
-    try:
-        assert {r[0] for r in journal.db.execute('SELECT gap_attempts FROM coverage')} == {1}
-    finally:
-        journal.close()
-
-
 def test_confirmed_missing_bars_and_conflicts_are_not_retired_by_unknown_gap_limit(tmp_path):
     from test_history import Backend, NOW, config
     backend, cfg = Backend(), config(tmp_path)
@@ -167,16 +122,8 @@ def test_evidence_configuration_preserves_minute_window_and_cli_scope(monkeypatc
     assert configured.exit_code == 0
     assert settings.settings()['history']['minute_days'] == 90
     assert not settings.settings()['history']['evidence_enabled']
-    calls = []
-    def call(self, action, **kwargs):
-        calls.append((action, kwargs['request']))
-        return {'failed_batches': 0}
-    monkeypatch.setattr(History, 'call', call)
-    result = runner.invoke(app, ['data', 'history', 'classify-gaps', '--security', '511650.SH',
-        '--start', SESSION, '--end', SESSION, '--max-batches', '3', '--refresh'])
-    assert result.exit_code == 0
-    assert calls == [('classify', {'symbols': ['SH.511650'], 'start': SESSION, 'end': SESSION,
-                                   'max_batches': 3, 'refresh': True})]
+    result = runner.invoke(app, ['data', 'history', 'classify-gaps', '--max-batches', '3'])
+    assert result.exit_code != 0 and 'No such command' in result.output
 
 
 def test_confirmed_missing_data_does_not_starve_unstarted_backfill(tmp_path):
