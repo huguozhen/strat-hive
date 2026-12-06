@@ -1,16 +1,19 @@
 """Ledger/data orchestration; all network I/O happens outside ledger transactions."""
-from decimal import Decimal, ROUND_FLOOR
+from decimal import Decimal
 from hashlib import sha256
 import json
 
 from strathive.core.ledger import Ledger, resolve
 from strathive.core.replay import rebuild
-from strathive.core.rules import LedgerError, require, timestamp, to_cents, money_text
+from strathive.core.rules import LedgerError, require, timestamp, money_text
 from strathive.core.requests import recoverable_write
 from strathive.data.service import Data
 
+from .reports import ReportUseCases
+from .valuation import market_values
 
-class Application(Ledger):
+
+class Application(ReportUseCases, Ledger):
     def __init__(self, store, data=None):
         super().__init__(store)
         self.data = data or Data(catalog=store.catalog)
@@ -43,15 +46,18 @@ class Application(Ledger):
             return {}
 
     def open_account(self, title, cash, rate=None, as_of=None, positions=(), allocations=(), *,
-                     stock_rate=None, etf_rate=None, request_id=None):
+                     stock_rate=None, etf_rate=None, opening_cash=None, request_id=None):
         inputs = dict(title=title, cash=cash, rate=rate, as_of=as_of, positions=positions, allocations=allocations)
         if stock_rate is not None:
             inputs['stock_rate'] = stock_rate
         if etf_rate is not None:
             inputs['etf_rate'] = etf_rate
+        if opening_cash is not None:
+            inputs['opening_cash'] = opening_cash
         previous = self._recover('account.open', inputs, request_id)
         if previous is not None:
             return previous
+        require(not allocations, "opening holdings belong to the account's carryover run; omit allocations")
         self.prepare_references()
         symbols = [resolve(lambda **f: [r for r in self.references if all(r.get(k) == v for k,v in f.items())], p['security'])['symbol'] for p in positions]
         prices = self.boundary_prices(as_of, symbols)
@@ -63,14 +69,16 @@ class Application(Ledger):
         rows = tx.find('opening_position', run_id=[r['id'] for r in tx.find('run', account_id=result['id'])])
         if not rows:
             return result
-        return {**result, 'opening_valuations': [
+        return {**result, 'carryover_run_id': rows[0]['run_id'], 'opening_valuations': [
             {'run_id': row['run_id'], 'symbol': row['symbol'], 'quantity': row['quantity'],
              'unit_cost': row['unit_cost'], 'price': row['valuation_price'], 'source': row['valuation_meta']}
             for row in rows]}
 
-    def close_run(self, run_id, effective_at, successor_run_id=None, successor_cash='0', valuations=(), *, request_id=None):
+    def close_run(self, run_id, effective_at, successor_run_id=None, successor_cash='0', valuations=(), *,
+                  request_id=None, cancel_open_instructions=False, expected_revision=None):
         inputs = dict(run_id=run_id, effective_at=effective_at, successor_run_id=successor_run_id,
-                      successor_cash=successor_cash, valuations=valuations)
+                      successor_cash=successor_cash, valuations=valuations,
+                      **self._close_options(cancel_open_instructions, expected_revision))
         previous = self._recover('run.close', inputs, request_id)
         if previous is not None:
             return previous
@@ -81,7 +89,7 @@ class Application(Ledger):
             holdings = account['current']['runs'][str(run_id)]['positions']
         prices = self.boundary_prices(effective_at, [p['symbol'] for p in holdings]) if successor_run_id else {}
         return recoverable_write(self.store, 'run.close', self._close_run, request_id,
-                                 context={'market_prices': prices}, **inputs)
+                                 context={'market_prices': prices, 'account_revision': account['ledger_revision']}, **inputs)
 
     def record_trade(self, *args, **kwargs):
         self.prepare_references()
@@ -90,6 +98,18 @@ class Application(Ledger):
     def edit_trade(self, *args, **kwargs):
         self.prepare_references()
         return super().edit_trade(*args, **kwargs)
+
+    def submit_instruction(self, *args, **kwargs):
+        self.prepare_references()
+        return super().submit_instruction(*args, **kwargs)
+
+    def resolve_trade_fact(self, *args, **kwargs):
+        self.prepare_references()
+        return super().resolve_trade_fact(*args, **kwargs)
+
+    def record_reconciliation(self, *args, **kwargs):
+        self.prepare_references()
+        return super().record_reconciliation(*args, **kwargs)
 
     def reconcile(self, *args, **kwargs):
         self.prepare_references()
@@ -117,30 +137,12 @@ class Application(Ledger):
             raise LedgerError('busy', '估值期间账本持续变化，请重试。')
         prices = quoted['prices']
         missing = quoted['missing']
-        run_values = {key: Decimal(0) for key in current['runs']}
-        market = 0
-        for position in current['positions']:
-            symbol = position['symbol']
-            if symbol not in prices:
-                continue
-            price = Decimal(prices[symbol]['price'])
-            cents = to_cents(price * position['quantity'])
-            market += cents
-            allocations = []
-            for key, run in current['runs'].items():
-                count = sum(p['quantity'] for p in run['positions'] if p['symbol'] == symbol)
-                raw = price * count * 100
-                floor = int(raw.to_integral_value(rounding=ROUND_FLOOR))
-                allocations.append((key, floor, raw - floor))
-            remainder = cents - sum(value for _, value, _ in allocations)
-            ranked = sorted(allocations, key=lambda row: (-row[2], int(row[0])))
-            for index, (key, floor, _) in enumerate(ranked):
-                run_values[key] += floor + (1 if index < remainder else 0)
+        market, run_values = market_values(current, prices)
         runs = {}
         for key, run in current['runs'].items():
             unpriced = [p['symbol'] for p in run['positions'] if p['symbol'] not in prices]
             runs[key] = {**run, 'priced_market_value': money_text(int(run_values[key])),
-                         'total_assets': None if unpriced else format(Decimal(run['cash']) + run_values[key]/100, '.2f'),
+                         'total_assets': None if unpriced else format(Decimal(run['cash']) + Decimal(run_values[key])/100, '.2f'),
                          'unpriced_positions': unpriced}
         result = {'account_id': account_id, 'cash': current['cash'], 'unallocated_cash': current['unallocated_cash'],
                   'priced_market_value': money_text(market), 'total_assets': None if missing else format(Decimal(current['cash']) + Decimal(market)/100, '.2f'),
@@ -164,32 +166,39 @@ class Application(Ledger):
     def complete_valuation(self, run_id):
         with self.store.transaction() as tx:
             run = tx.get('run', run_id)
+            account = tx.get('account', run['account_id'])
             opening = tx.find('opening_position', run_id=run_id)
-            events = tx.find('ledger_event', account_id=run['account_id'])
-            boundaries = [e for e in events if e['kind']=='close' and
-                          (e['run_id']==run_id or e['details'].get('successor_run_id')==run_id)]
+            boundaries = [e for e in tx.find('ledger_event', account_id=account['id']) if e['kind'] == 'close' and
+                          (e['run_id'] == run_id or e['details'].get('successor_run_id') == run_id)]
         requests = [(run['started_at'], [p['symbol'] for p in opening if p['valuation_price'] is None])]
         for event in boundaries:
-            with self.store.transaction() as tx:
-                account = tx.get('account', run['account_id'])
             positions = account['current']['runs'][str(event['run_id'])]['closing']['positions']
-            requests.append((event['effective_at'], [p['symbol'] for p in positions if p['valuation'] is None]))
+            event['missing_symbols'] = {p['symbol'] for p in positions if p['valuation'] is None}
+            requests.append((event['effective_at'], event['missing_symbols']))
         grouped = {}
         for at, symbols in requests:
             if at and symbols:
                 grouped.setdefault(at, set()).update(symbols)
         prices = {at: self.boundary_prices(at, symbols) for at, symbols in grouped.items()}
         with self.store.transaction(write=True) as tx:
-            for row in tx.find('opening_position', run_id=run_id):
-                p = prices.get(run['started_at'], {}).get(row['symbol'])
-                if row['valuation_price'] is None and p:
-                    tx.update('opening_position', row['id'], valuation_price=p['price'], valuation_meta=p)
+            require(tx.get('account', account['id'])['ledger_revision'] == account['ledger_revision'],
+                    'ledger changed during boundary pricing; retry', 'busy')
+            changed = False
+            for row in opening:
+                price = prices.get(run['started_at'], {}).get(row['symbol'])
+                if row['valuation_price'] is None and price:
+                    tx.update('opening_position', row['id'], valuation_price=price['price'], valuation_meta=price)
+                    changed = True
             for event in boundaries:
-                current = tx.get('ledger_event', event['id'])
-                details = current['details']
+                details = event['details']
                 marks = dict(details['valuations'])
-                for symbol, p in prices.get(event['effective_at'], {}).items():
-                    marks.setdefault(symbol, {**p, 'source': p['provider']})
-                tx.update('ledger_event', event['id'], details={**details, 'valuations': marks})
-            rebuild(tx, run['account_id'])
+                for symbol, price in prices.get(event['effective_at'], {}).items():
+                    if symbol in event['missing_symbols']:
+                        marks.setdefault(symbol, {**price, 'source': price['provider']})
+                if marks != details['valuations']:
+                    tx.update('ledger_event', event['id'], details={**details, 'valuations': marks})
+                    changed = True
+            if changed:
+                self._touch_account(tx, account['id'])
+                rebuild(tx, account['id'])
         return self.runs(run_id)

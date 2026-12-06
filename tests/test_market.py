@@ -12,7 +12,7 @@ from strathive.core.rules import LedgerError
 from strathive.data.cache import PriceCache
 from strathive.data.models import Price
 from strathive.data.service import Data, configuration
-from test_ledger import CATALOG, CUTOFF, FIRST, SECOND, allocation, holdings
+from test_ledger import CATALOG, CUTOFF, FIRST, SECOND, holdings
 
 NOW = datetime.fromisoformat('2026-11-19T02:00:00+00:00')
 
@@ -89,13 +89,11 @@ def make_ledger(tmp_path):
 
 def test_valuation_and_facts_unchanged(tmp_path):
     ledger, store = make_ledger(tmp_path)
-    strategy = ledger.create_strategy('s')
-    account = ledger.open_account('a', '1000', '0.0003', CUTOFF, holdings(),
-                                  [allocation(strategy, 'a', 40), allocation(strategy, 'b', 60)])
+    account = ledger.open_account('a', '1000', '0.0003', CUTOFF, holdings())
     before = ledger.accounts()
     valued = ledger.valuation(account_id=account['id'])
     assert valued['total_assets'] == '2200.00'
-    assert valued['runs']['1']['priced_market_value'] == '480.00'
+    assert valued['runs']['1']['priced_market_value'] == '1200.00'
     assert ledger.accounts() == before
     ledger.data.providers['fake'].missing = ('SH.600000',)
     ledger.data.cache = PriceCache(tmp_path / 'empty.db')
@@ -109,7 +107,7 @@ def test_valuation_and_facts_unchanged(tmp_path):
 def test_boundary_prices_retries_and_empty_completion(tmp_path):
     ledger, store = make_ledger(tmp_path)
     strategy = ledger.create_strategy('s')
-    inputs = ('a', '1000', '0.0003', CUTOFF, holdings(), [allocation(strategy, 'a', 100)])
+    inputs = ('a', '1000', '0.0003', CUTOFF, holdings())
     opened = ledger.open_account(*inputs, request_id='opening')
     assert opened['current']['runs']['1']['initial_capital'] == '1200.00'
     ledger.data.providers['fake'].price = '99'
@@ -170,19 +168,6 @@ def test_cli_valuation_options(tmp_path, monkeypatch):
     assert json.loads(result.output)['data']['total_assets'] == '1000.00'
 
 
-def test_0004_migration_preserves_prices_and_receipts(tmp_path):
-    ledger, store = make_ledger(tmp_path)
-    strategy = ledger.create_strategy('s')
-    opened = ledger.open_account('a', '1000', '0.0003', CUTOFF, holdings(), [allocation(strategy, 'a', 100, '10')], request_id='old')
-    with store.transaction(write=True) as tx:
-        tx.connection.exec_driver_sql('ALTER TABLE opening_position DROP COLUMN valuation_meta')
-        tx.connection.exec_driver_sql("UPDATE alembic_version SET version_num='0004'")
-    result = store.initialize()
-    assert result['revision'] == '0005'
-    assert result['migration_backup']
-    assert ledger.open_account('a', '1000', '0.0003', CUTOFF, holdings(), [allocation(strategy, 'a', 100, '10')], request_id='old') == opened
-
-
 def test_galaxy_bounded_snapshot_worker_uses_exchange_timestamp(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import os
@@ -212,3 +197,26 @@ def test_galaxy_bounded_snapshot_worker_uses_exchange_timestamp(tmp_path, monkey
     assert row['price'] == '12.5'
     assert row['as_of'] == NOW.isoformat()
     assert row['symbol'] == 'SH.600000'
+
+
+def test_performance_uses_canonical_prices_and_tracks_concentration(tmp_path):
+    ledger, _ = make_ledger(tmp_path)
+    ledger.clock = lambda: NOW
+    account = ledger.open_account('cash', '1000', '0.0003', CUTOFF)
+    strategy = ledger.create_strategy('s')
+    run = ledger.create_run(strategy['id'], account['id'], 'r')
+    ledger.start_run(run['id'], '1000', FIRST)
+    ledger.record_trade(run['id'], '600000', 'buy', 10, '9', FIRST)
+    raw = ledger.valuation(run_id=run['id'])
+    perf = ledger.run_performance(run['id'])
+    assert perf['current_value'] == raw['current']['total_assets'] == '1025.00'
+    assert perf['profit'] == '25.00'
+    saved = ledger.save_review(run['id'], kind='performance')
+    assert saved['snapshot']['performance']['prices']['SH.600000']['provider'] == 'fake'
+
+    ledger.configure_monitoring(run['id'], {'mode': 'off', 'max_position_weight': '0.10'})
+    issues = ledger.assess_run(run['id'])['issues']
+    assert [item['code'] for item in issues] == ['concentration_above_limit']
+    ledger.data.cache = PriceCache(tmp_path / 'none.db')
+    assert ledger.assess_run(run['id'], offline=True)['issues'][0]['code'] == 'concentration_unavailable'
+    assert ledger.reviews(review_id=saved['id'])['snapshot']['performance']['current_value'] == '1025.00'

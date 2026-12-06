@@ -1,11 +1,11 @@
 ---
 name: strathive
-description: Use the local StratHive CLI to manage strategy-run ledgers, record executed trades, reconcile broker accounts, value holdings, query or export historical market bars, and install or uninstall the optional history component.
+description: Use the local StratHive CLI for strategy runs and versions, trade instructions and fills, supervision and reviews, broker reconciliation, valuation, market data, and history component management.
 ---
 
 1. Verify the requested command with `strathive … --help`. Use the installed CLI's options and default JSON envelope; report a version mismatch if a required command is absent.
 2. Select the workflow reference:
-   - Accounts, strategy versions, runs, executed trades, holdings handoffs, reconciliation and valuation: [ledger](references/ledger.md). Read [structured inputs](references/inputs.md) when supplying opening holdings, commissions, handoff prices or broker CSV.
+   - Accounts, strategy definitions, run versions, instructions, executed trades, supervision, reconciliation and reviews: [ledger](references/ledger.md). Read [structured inputs](references/inputs.md) for holdings, strategy definitions, instruction terms, activity settings, pending fills or broker snapshots.
    - Quotes, historical OHLCV, adjustment, aggregation, exports or data synchronization: [market data](references/market.md).
    - Installing, repairing, inspecting or removing the optional history component: [components](references/components.md).
 3. Pass a user-selected ledger through the global `--db PATH` option. Market-data and component commands can run without a ledger. Resolve requested identities and scope before mutations; pass input as data rather than shell syntax.

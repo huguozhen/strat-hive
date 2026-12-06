@@ -23,7 +23,7 @@ app = typer.Typer(help="策略蜂巢本地账本。用 子命令 --help 查看�
 GROUP_HELP = {
     "db": "初始化、备份和恢复账本。",
     "security": "查询、导入或同步证券目录。",
-    "strategy": "管理人工策略。",
+    "strategy": "管理策略定义和版本。",
     "account": "管理券商账户和资金进出。",
     "run": "管理策略运行。",
     "trade": "录入、查询和更正已成交交易。",
@@ -32,7 +32,7 @@ Name = Annotated[str, typer.Option("--name", "-n", help="名称。")]
 AccountId = Annotated[int, typer.Option(help="券商账户 ID。")]
 StrategyId = Annotated[int, typer.Option(help="策略 ID。")]
 Version = Annotated[int, typer.Option(help="策略内的版本号。")]
-OptionalVersion = Annotated[int | None, typer.Option(help="省略时绑定最新版。")]
+OptionalVersion = Annotated[int | None, typer.Option(help="有发布版本时默认选择最新版。")]
 RequestId = Annotated[str | None, typer.Option(help="关键写入的重试标识。")]
 RunId = Annotated[int, typer.Option(help="策略运行 ID。")]
 TradeId = Annotated[int, typer.Option(help="成交记录 ID。")]
@@ -153,9 +153,20 @@ def security_status(ctx: typer.Context):
     output(ctx.obj.store.catalog.status(source))
 
 
-@groups["strategy"].command("create", help="创建人工策略。")
-def strategy_create(ctx: typer.Context, name: Name, description: Description = ""):
-    output(ctx.obj.ledger.create_strategy(name, description))
+def strategy_definition(definition_file, body_file):
+    require(definition_file is None or body_file is None, "choose --definition or --body-file")
+    if definition_file is not None:
+        return json_file(definition_file)
+    if body_file is not None:
+        return {"body": body_file.read_text(encoding="utf-8")}
+    return None
+
+
+@groups["strategy"].command("create", help="创建策略，可选 Markdown 正文或结构化定义。")
+def strategy_create(ctx: typer.Context, name: Name, description: Description = "",
+                    definition: Path | None = typer.Option(None, help="策略定义 JSON 文件。"),
+                    body_file: Path | None = typer.Option(None, help="Markdown 正文文件。")):
+    output(ctx.obj.ledger.create_strategy(name, description, definition=strategy_definition(definition, body_file)))
 
 
 @groups["strategy"].command("list", help="列出策略。")
@@ -170,13 +181,34 @@ def strategy_show(ctx: typer.Context, strategy_id: int):
 
 @groups["strategy"].command("edit", help="修改策略。")
 def strategy_edit(ctx: typer.Context, strategy_id: Annotated[int, typer.Option(help="策略 ID。")],
-                  name: NameOption = None, description: DescriptionOption = None):
-    output(ctx.obj.ledger.edit_strategy(strategy_id, name, description))
+                  name: NameOption = None, description: DescriptionOption = None,
+                  definition: Path | None = typer.Option(None, help="完整策略定义 JSON 文件。"),
+                  body_file: Path | None = typer.Option(None, help="替换正文，保留原参数与引用。"),
+                  expected_revision: int | None = typer.Option(None)):
+    values = strategy_definition(definition, body_file)
+    if body_file is not None:
+        current = ctx.obj.ledger.strategies(strategy_id)
+        values = {**current["definition"], **values}
+        if expected_revision is None:
+            expected_revision = current["revision"]
+    output(ctx.obj.ledger.edit_strategy(strategy_id, name, description, definition=values,
+                                        expected_revision=expected_revision))
 
 
-@version_app.command("create", help="固化策略当前名称和描述。")
-def version_create(ctx: typer.Context, strategy_id: StrategyId):
-    output(ctx.obj.ledger.create_version(strategy_id))
+@version_app.command("enable", help="开启版本管理并发布首个版本。")
+def version_enable(ctx: typer.Context, strategy_id: StrategyId, reason: str = typer.Option(""),
+                   expected_revision: int | None = typer.Option(None), request_id: RequestId = None,
+                   review_id: int | None = typer.Option(None)):
+    output(ctx.obj.ledger.create_version(strategy_id, reason=reason, expected_revision=expected_revision,
+                                         request_id=request_id, first=True, review_id=review_id))
+
+
+@version_app.command("create", help="发布策略当前定义的不可变快照。")
+def version_create(ctx: typer.Context, strategy_id: StrategyId, reason: str = typer.Option(""),
+                   expected_revision: int | None = typer.Option(None), request_id: RequestId = None,
+                   review_id: int | None = typer.Option(None)):
+    output(ctx.obj.ledger.create_version(strategy_id, reason=reason, expected_revision=expected_revision,
+                                         request_id=request_id, review_id=review_id))
 
 
 @version_app.command("list", help="查询策略的版本记录。")
@@ -194,12 +226,13 @@ def account_open(ctx: typer.Context, name: Name, cash: Annotated[str, typer.Opti
                  as_of: Annotated[str, typer.Option(help="建账截止时间，默认北京时间。")],
                  commission_rate: RateOption = None, stock_commission_rate: StockRateOption = None,
                  etf_commission_rate: EtfRateOption = None,
-                 opening: Annotated[Path | None, typer.Option(help="期初持仓与运行分配 JSON 文件。")] = None,
-                 request_id: RequestId = None):
+                 opening: Annotated[Path | None, typer.Option(help="期初持仓快照 JSON 文件。")] = None,
+                 request_id: RequestId = None,
+                 carryover_cash: str | None = typer.Option(None, help="显式分给存量承接运行的期初现金。")):
     details = json_file(opening) if opening else {}
     require(set(details) <= {"positions", "allocations"}, "unexpected opening input field")
     output(ctx.obj.ledger.open_account(name, cash, commission_rate, as_of, stock_rate=stock_commission_rate,
-                                      etf_rate=etf_commission_rate, request_id=request_id, **details))
+                                      etf_rate=etf_commission_rate, opening_cash=carryover_cash, request_id=request_id, **details))
 
 
 @groups["account"].command("list", help="列出券商账户。")
@@ -230,7 +263,7 @@ def withdraw(ctx: typer.Context, account_id: AccountId, amount: Amount, at: At):
     output(ctx.obj.ledger.move(account_id, "withdraw", amount, at))
 
 
-@groups["run"].command("create", help="创建运行，绑定账户及具体策略版本。")
+@groups["run"].command("create", help="创建运行，绑定账户及可选的起始策略版本。")
 def run_create(ctx: typer.Context, strategy_id: StrategyId, account_id: AccountId, name: Name,
                version: OptionalVersion = None):
     output(ctx.obj.ledger.create_run(strategy_id, account_id, name, version))
@@ -238,8 +271,9 @@ def run_create(ctx: typer.Context, strategy_id: StrategyId, account_id: AccountI
 
 @groups["run"].command("start", help="启动运行并固定期初分配。")
 def run_start(ctx: typer.Context, run_id: RunId,
-              cash: Annotated[str, typer.Option(help="期初分配现金，单位为元。")], at: At):
-    output(ctx.obj.ledger.start_run(run_id, cash, at))
+              cash: Annotated[str, typer.Option(help="期初分配现金，单位为元。")], at: At,
+              expected_revision: int | None = typer.Option(None), request_id: RequestId = None):
+    output(ctx.obj.ledger.start_run(run_id, cash, at, expected_revision=expected_revision, request_id=request_id))
 
 
 @groups["run"].command("close", help="结清运行，或将持仓交接给同账户的新运行。")
@@ -247,14 +281,16 @@ def run_close(ctx: typer.Context, run_id: RunId, at: At,
               successor_run_id: Annotated[int | None, typer.Option(help="待启动的承接运行 ID。")] = None,
               successor_cash: Annotated[str, typer.Option(help="承接运行期初分配现金。")] = "0",
               handoff_valuation: Annotated[Path | None, typer.Option(help="交接估值 JSON 文件。")] = None,
-              request_id: RequestId = None):
+              request_id: RequestId = None, expected_revision: int | None = typer.Option(None),
+              cancel_open_instructions: bool = typer.Option(False, help="结束时同时终结未处理的系统内授权。")):
     valuations = ()
     if handoff_valuation is not None:
         payload = json_file(handoff_valuation)
         require(set(payload) == {"valuations"}, "expected a valuations array")
         valuations = payload["valuations"]
     output(ctx.obj.ledger.close_run(run_id, at, successor_run_id, successor_cash, valuations,
-                                         request_id=request_id))
+                                         request_id=request_id, expected_revision=expected_revision,
+                                         cancel_open_instructions=cancel_open_instructions))
 
 
 @groups["run"].command("list", help="列出策略运行。")
@@ -269,8 +305,11 @@ def run_show(ctx: typer.Context, run_id: int):
 
 @groups["run"].command("status", help="切换运行状态。")
 def run_status(ctx: typer.Context, run_id: RunId,
-               status: Annotated[str, typer.Option(help="运行状态：active 恢复，paused 暂停。")]):
-    output(ctx.obj.ledger.transition(run_id, status))
+               status: Annotated[str, typer.Option(help="运行状态：active 恢复，paused 暂停。")],
+               reason: str = typer.Option(""), expected_revision: int | None = typer.Option(None),
+               request_id: RequestId = None):
+    output(ctx.obj.ledger.transition(run_id, status, reason=reason, expected_revision=expected_revision,
+                                     request_id=request_id))
 
 
 def fee_overrides(commission, stamp_duty, transfer_fee):
@@ -283,10 +322,14 @@ def fee_overrides(commission, stamp_duty, transfer_fee):
 def trade_add(ctx: typer.Context, run_id: RunId, security: Security, side: Side, quantity: Quantity,
               price: Price, at: At, commission: CommissionOption = None, stamp_duty: StampDutyOption = None,
               transfer_fee: TransferFeeOption = None, reason: Reason = "", note: Note = "",
-              request_id: RequestId = None):
+              request_id: RequestId = None, instruction_id: int | None = typer.Option(None),
+              instruction_revision_id: int | None = typer.Option(None),
+              source: str | None = typer.Option(None), external_trade_id: str | None = typer.Option(None)):
     overrides = fee_overrides(commission, stamp_duty, transfer_fee)
     output(ctx.obj.ledger.record_trade(run_id, security, side, quantity, price, at,
-                                             overrides, reason, note, request_id=request_id))
+                                             overrides, reason, note, request_id=request_id,
+                                             instruction_id=instruction_id, instruction_revision_id=instruction_revision_id,
+                                             external_source=source, external_trade_id=external_trade_id))
 
 
 @groups["trade"].command("show", help="查看成交详情。")
@@ -306,7 +349,8 @@ def trade_edit(ctx: typer.Context, trade_id: TradeId, file: FileOption = None,
                security: SecurityOption = None, side: SideOption = None, quantity: QuantityOption = None,
                price: PriceOption = None, at: AtOption = None, reason: ReasonOption = None,
                note: NoteOption = None, commission: CommissionOption = None,
-               stamp_duty: StampDutyOption = None, transfer_fee: TransferFeeOption = None):
+               stamp_duty: StampDutyOption = None, transfer_fee: TransferFeeOption = None,
+               correction_reason: str = typer.Option("", help="更正原因。"), request_id: RequestId = None):
     values = {key: value for key, value in dict(security=security, side=side, quantity=quantity,
               price=price, effective_at=at, reason=reason, note=note).items() if value is not None}
     overrides = fee_overrides(commission, stamp_duty, transfer_fee)
@@ -316,15 +360,17 @@ def trade_edit(ctx: typer.Context, trade_id: TradeId, file: FileOption = None,
         require(not values, "supply either --file or named changes")
         values = json_file(file)
     require(bool(values) and set(values) <= {"security", "side", "quantity", "price", "effective_at",
-                                             "reason", "note", "overrides"}, "invalid trade changes")
-    output(ctx.obj.ledger.edit_trade(trade_id, values))
+                                             "reason", "note", "overrides", "instruction_id",
+                                             "instruction_revision_id"}, "invalid trade changes")
+    output(ctx.obj.ledger.edit_trade(trade_id, values, correction_reason=correction_reason, request_id=request_id))
 
 
 @groups["trade"].command("delete", help="删除成交并重算账本。")
 def trade_delete(ctx: typer.Context, trade_id: TradeId,
-                 yes: bool = typer.Option(False, "--yes", help="确认删除此成交。")):
+                 yes: bool = typer.Option(False, "--yes", help="确认撤销此成交。"),
+                 reason: str = typer.Option(""), request_id: RequestId = None):
     require(yes, "pass --yes to confirm deletion")
-    output(ctx.obj.ledger.delete_trade(trade_id))
+    output(ctx.obj.ledger.delete_trade(trade_id, reason=reason, request_id=request_id))
 
 
 @app.command(help="核对券商账面现金与持仓。")
@@ -349,6 +395,9 @@ def reconcile(ctx: typer.Context, account_id: AccountId,
 from .market import install
 install(app, output)
 
+from .management import install as install_management
+install_management(app, groups, output)
+
 def main():
     args = sys.argv[1:]
     # Machine mode applies to the full invocation, including parser errors.
@@ -363,7 +412,7 @@ def main():
         code, message, status = "invalid_input", exc.format_message(), exc.exit_code
     except LedgerError as exc:
         code, message = exc.code, str(exc)
-        status = {"invalid_input": 2, "not_found": 3, "busy": 4, "ledger_conflict": 5, "request_conflict": 6}.get(code, 1)
+        status = {"invalid_input": 2, "not_found": 3, "busy": 4, "ledger_conflict": 5, "request_conflict": 6, "revision_conflict": 7}.get(code, 1)
     except (ValueError, TypeError, KeyError, OverflowError, csv.Error, FileNotFoundError) as exc:
         code, message, status = "invalid_input", str(exc), 2
     except (OSError, SQLAlchemyError, sqlite3.DatabaseError, CommandError) as exc:
