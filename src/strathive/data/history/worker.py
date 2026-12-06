@@ -715,11 +715,18 @@ class Backend:
             if 'gap_attempts' not in columns:
                 return []
             reason_column = 'reason' if 'reason' in columns else "''"
-            return [{'session_date': d, 'attempts': attempts, 'reason': reason or 'source_absence_unconfirmed',
+            rows = {d: {'session_date': d, 'attempts': attempts, 'reason': reason or 'source_absence_unconfirmed',
                      'automatic_retry': reason in ('missing_bar', 'conflicting_evidence') or attempts < self.config.get('gap_retry_limit', 3)}
                     for d, attempts, reason in db.execute(f'''SELECT session_date,gap_attempts,{reason_column} FROM coverage
                         WHERE dataset=? AND symbol=? AND session_date BETWEEN ? AND ? AND complete=0 ORDER BY session_date''',
-                        (dataset, security, start, end))]
+                        (dataset, security, start, end))}
+            if dataset == 'daily_bars' and db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_gap'").fetchone():
+                for d, attempts, reason, due in db.execute('''
+                    SELECT session_date,attempts,reason,due_at FROM daily_gap
+                    WHERE symbol=? AND session_date BETWEEN ? AND ?''', (security,start,end)):
+                    rows[d] = {'session_date': d, 'attempts': attempts, 'reason': reason,
+                               'automatic_retry': bool(due), 'retry_at': due or None}
+            return [rows[d] for d in sorted(rows)]
 
     def maintain(self, *, retain_days=None, cleanup_grace_hours=24, compact=False, scheduled=False):
         from .maintenance import clean_staging

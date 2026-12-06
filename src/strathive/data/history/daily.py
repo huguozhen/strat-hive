@@ -324,6 +324,14 @@ class Daily:
                     THEN daily_gap.due_at ELSE excluded.due_at END''',
                 [(session, kind, s, reason, self.stamp(120 if reason == 'pending_revision' else 0), candidate)
                  for s, (reason, candidate) in gaps.items()])
+            if raw is not None and state != 'failed':
+                # Successful date-wide observations count even if every targeted
+                # K-line fallback expresses an empty result as a source exception.
+                limit = self.config.get('gap_retry_limit', 3)
+                db.execute('''UPDATE daily_gap SET attempts=attempts+1,
+                                      due_at=CASE WHEN attempts+1>=? THEN '' ELSE due_at END
+                    WHERE session_date=? AND kind=? AND reason='source_absence_unconfirmed' AND due_at<>'' ''',
+                    (limit, session, kind))
             # Align the old receipts without reopening their broad historical requests.
             db.execute('''UPDATE batch SET status='complete'
                 WHERE dataset='daily_bars' AND status IN ('pending','running','failed','partial','deferred')

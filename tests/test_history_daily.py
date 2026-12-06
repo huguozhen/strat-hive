@@ -236,3 +236,18 @@ def test_quote_uses_dated_closing_snapshot_without_waiting_for_realtime(tmp_path
     assert value['kind'] == 'close' and value['quote_stage'] == 'closed'
     assert value['as_of'] == '2026-12-04T15:00:00+08:00'
     assert quote._close_snapshot({STOCK}, NOW + timedelta(days=1)) == {}
+
+
+def test_repeated_successful_cohort_absence_defers_without_hiding_gap(upstream, monkeypatch):
+    backend, _ = upstream
+    names = {f'SZ.00000{index}': 'stock' for index in range(10)}
+    monkeypatch.setattr(backend, 'daily_universe', lambda session: names)
+    monkeypatch.setattr(daily, 'baostock', lambda kind, session: [
+        fixture_row(session, kind, code=f'sz.00000{index}') for index in range(1,10)])
+    session = DATES[-1]
+    for observed in ('2026-12-04', '2026-12-07', '2026-12-08'):
+        data = daily.Daily(backend, NOW)
+        summary = data.check((observed, session, 'stock'))
+        assert summary['state'] == 'partial' and summary['gaps'] == 1
+    with data.journal() as db:
+        assert db.execute('SELECT symbol,attempts,due_at FROM daily_gap').fetchall() == [('SZ.000000',3,'')]
