@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import batched
 import json
 import sqlite3
+import sys
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -40,6 +41,18 @@ CREATE TABLE IF NOT EXISTS factor_check (
 CREATE TABLE IF NOT EXISTS history_source_state (
     source TEXT PRIMARY KEY, retry_at TEXT, error TEXT);
 '''
+
+# The primary key leads with dataset. A `dataset<>` predicate cannot use it and
+# scans the whole journal once per security, which stalls a long-lived journal.
+REOPEN_EXEMPTIONS = ("UPDATE coverage SET complete=0,reason='',gap_attempts=0,evidence='' "
+                     "WHERE dataset IN ('minute_bars','adj_factors') AND symbol=? AND session_date=? "
+                     "AND reason IN ('suspended','no_print')")
+
+
+def progress(key, stage, started=None):
+    """Phase lines on stderr, so a long run is distinguishable from a stuck one."""
+    took = f' ({monotonic() - started:.1f}s)' if started is not None else ''
+    print(f'daily_check {key[1]} {key[2]}: {stage}{took}', file=sys.stderr, flush=True)
 
 
 def same_values(first, second):
@@ -222,7 +235,9 @@ class Daily:
             db.execute('''INSERT INTO daily_check(observed_on,session_date,kind,state,attempts) VALUES (?,?,?,'running',1)
                        ON CONFLICT(observed_on,session_date,kind) DO UPDATE SET state='running',attempts=attempts+1''', key)
         try:
+            started = monotonic()
             names = {s for s, category in self.backend.daily_universe(session).items() if category == kind}
+            progress(key, f'证券范围 {len(names)}', started)
             require(bool(names), '尚无可验证的证券范围。', 'history_reference_failed')
             if not verify_existing:
                 result = self.reconcile(key, names, {}, set(), set(), None, scan_only=True)
@@ -236,14 +251,18 @@ class Daily:
                 observed_at = datetime.fromisoformat(payload['fetched_at'])
                 raw = payload['rows']
             else:
+                started = monotonic()
                 raw = self._bao(kind, session)
                 observed_at = self.now
+                progress(key, f'BaoStock 返回 {len(raw)} 行', started)
             bars, suspended, invalid = parse_daily(raw, session, kind, observed_at)
             if not path.exists():
                 stage = path.with_suffix('.tmp')
                 stage.write_text(json.dumps({'fetched_at': observed_at.isoformat(), 'rows': raw}), encoding='utf-8')
                 stage.replace(path)
+            started = monotonic()
             result = self.reconcile(key, names, bars, suspended, invalid, raw, preserve_existing=not verify_existing)
+            progress(key, f"核对完成 {result['state']}", started)
             path.unlink(missing_ok=True)
             return result
         except Exception as exc:
@@ -304,11 +323,10 @@ class Daily:
                 state = 'failed'
             else:
                 state = 'failed' if self.reference_warning else 'partial' if gaps else 'complete'
+            progress(key, f'已写入 {len(changes)} 行，缺口 {len(gaps)}，更新核对记录')
             revision = self.backend.lake.snapshot()
             # A newly proven trade invalidates a whole-day exemption for every dataset.
-            db.executemany("UPDATE coverage SET complete=0,reason='',gap_attempts=0,evidence='' "
-                           "WHERE symbol=? AND session_date=? AND dataset<>'daily_bars' "
-                           "AND reason IN ('suspended','no_print')", [(s, session) for s in positive])
+            db.executemany(REOPEN_EXEMPTIONS, [(s, session) for s in positive])
             records = [(s, 'daily_bars', session, int(s in covered), verified.get(s, ''), 0) for s in covered]
             db.executemany('''INSERT INTO coverage(symbol,dataset,session_date,complete,reason,gap_attempts)
                 VALUES (?,?,?,?,?,?) ON CONFLICT(dataset,symbol,session_date) DO UPDATE SET

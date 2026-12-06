@@ -268,3 +268,61 @@ def test_repair_checks_independent_evidence_before_tdx(upstream, monkeypatch):
     day_sync.repair(session, maximum=12)
     with day_sync.journal() as db:
         assert db.execute('SELECT count(*) FROM daily_gap').fetchone() == (0,)
+
+
+def test_reopening_exemptions_uses_the_coverage_key():
+    import sqlite3
+    db = sqlite3.connect(':memory:')
+    db.execute('''CREATE TABLE coverage (dataset TEXT, symbol TEXT, session_date TEXT, complete INTEGER,
+                  gap_attempts INTEGER, reason TEXT, evidence TEXT, PRIMARY KEY(dataset,symbol,session_date))''')
+    plan = ' '.join(row[-1] for row in db.execute('EXPLAIN QUERY PLAN ' + daily.REOPEN_EXEMPTIONS, ('SH.600000', DATES[-1])))
+    assert 'SCAN' not in plan and 'USING' in plan, plan
+    db.executemany('INSERT INTO coverage VALUES (?,?,?,1,2,?,?)',
+                   [(d, STOCK, DATES[-1], 'suspended', 'proof') for d in ('daily_bars', 'minute_bars', 'adj_factors')])
+    db.execute(daily.REOPEN_EXEMPTIONS, (STOCK, DATES[-1]))
+    assert dict(db.execute('SELECT dataset,complete FROM coverage')) == {'daily_bars': 1, 'minute_bars': 0, 'adj_factors': 0}
+
+
+def test_worker_group_is_reaped_on_timeout(tmp_path):
+    import subprocess, sys, time
+    from strathive.data.history.provider import run_isolated
+    marker = tmp_path / 'pid'
+    code = ("import os,subprocess,sys,time;"
+            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+            f"open({str(marker)!r},'w').write(str(c.pid));time.sleep(60)")
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_isolated([sys.executable, '-c', code], env=os.environ, timeout=2)
+    grandchild = int(marker.read_text())
+    for _ in range(50):
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError('worker descendants survived the timeout')
+
+
+def test_terminated_parent_takes_the_worker_with_it(tmp_path):
+    import signal, subprocess, sys, time
+    marker = tmp_path / 'pid'
+    worker = tmp_path / 'worker.py'
+    worker.write_text(f"import os,time\nopen({str(marker)!r},'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    parent = tmp_path / 'parent.py'
+    parent.write_text("import os,sys\nfrom strathive.data.history.provider import run_isolated\n"
+                      f"run_isolated([sys.executable, {str(worker)!r}], env=os.environ, timeout=60)\n")
+    process = subprocess.Popen([sys.executable, str(parent)], env={**os.environ, 'PYTHONPATH': 'src'})
+    for _ in range(100):
+        if marker.exists() and marker.read_text():
+            break
+        time.sleep(0.1)
+    pid = int(marker.read_text())
+    process.send_signal(signal.SIGTERM)
+    process.wait(timeout=10)
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    raise AssertionError('worker outlived its terminated parent')
