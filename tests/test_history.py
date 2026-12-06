@@ -473,11 +473,35 @@ def test_old_journal_is_upgraded_without_losing_pending_work(tmp_path):
           start TEXT, end TEXT, status TEXT, detail TEXT, updated_at TEXT);
           CREATE TABLE coverage (dataset TEXT, symbol TEXT, session_date TEXT, complete INTEGER,
           PRIMARY KEY(dataset,symbol,session_date));''')
-        db.execute('INSERT INTO batch VALUES (?,?,?,?,?,?,?,?)',
-            ('old', 'daily_bars', 'SH.510300', '2026-11-23', '2026-11-24', 'partial', '{}', NOW.isoformat()))
+        db.executemany('INSERT INTO batch VALUES (?,?,?,?,?,?,?,?)', [
+            ('old', 'minute_bars', 'SH.510300', '2026-11-23', '2026-11-24', 'partial', '{}', NOW.isoformat()),
+            ('legacy', 'daily_bars', 'SH.510300', '2026-11-23', '2026-11-24', 'running', '{}', NOW.isoformat()),
+            ('factors', 'adj_factors', 'SH.510300', '2026-11-23', '2026-11-24', 'failed', '{}', NOW.isoformat())])
+        db.executemany('INSERT INTO coverage VALUES (?,?,?,?)', [
+            ('daily_bars', 'SH.510300', '2026-11-23', 0), ('adj_factors', 'SH.510300', '2026-11-23', 0),
+            ('daily_bars', 'SH.510300', '2026-11-24', 1), ('minute_bars', 'SH.510300', '2026-11-23', 0)])
     result = sync(Backend(), cfg, {'retry_only': True}, NOW)
-    assert result['complete'] and result['batches'][0]['id'] == 'old'
-    assert History(cfg).status()['batches']['complete'] == 1
+    assert result['complete'] and [b['id'] for b in result['batches']] == ['old']
+    assert History(cfg).status()['batches'] == {'complete': 1}
+    with sqlite3.connect(root / 'strathive-sync.sqlite3') as db:
+        # The per-security daily/factor queue and its open receipts are gone; proven receipts stay.
+        assert {r[0] for r in db.execute('SELECT id FROM batch')} == {'old'}
+        assert db.execute("SELECT dataset,complete FROM coverage WHERE dataset<>'minute_bars' ORDER BY dataset").fetchall() == [('daily_bars', 1)]
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
+
+
+def test_running_batches_of_a_dead_process_are_replayed(tmp_path):
+    from strathive.data.history.sync import Journal
+    cfg = config(tmp_path)
+    Path(cfg['root']).mkdir()
+    journal = Journal(cfg['root'])
+    task = journal.add('minute_bars', 'SH.510300', '2026-11-23', '2026-11-24', NOW.isoformat())
+    journal.status(task, 'running', {}, NOW.isoformat())
+    journal.close()
+    assert History(cfg).status()['batches'] == {'running': 1}
+    result = sync(Backend(), cfg, {'retry_only': True}, NOW)
+    assert result['complete'] and result['batches'][0]['id'] == task['id']
+    assert History(cfg).status()['batches'] == {'complete': 1}
 
 
 def test_scheduled_sync_waits_for_writer_then_runs(tmp_path):
@@ -614,3 +638,19 @@ def test_new_base_data_reopens_deferred_factor_dates(tmp_path):
         assert journal.db.execute("SELECT gap_attempts FROM coverage WHERE dataset='adj_factors' AND session_date='2026-11-23'").fetchone()[0] == 1
     finally:
         journal.close()
+
+
+def test_status_reports_open_receipts_without_a_reason(tmp_path):
+    from strathive.data.history.sync import Journal
+    cfg = config(tmp_path)
+    Path(cfg['root']).mkdir()
+    journal = Journal(cfg['root'])
+    journal.db.executemany('INSERT INTO coverage(dataset,symbol,session_date,complete,reason) VALUES (?,?,?,?,?)', [
+        ('minute_bars', 'SH.510300', '2026-11-23', 0, ''), ('minute_bars', 'SH.510300', '2026-11-24', 0, ''),
+        ('minute_bars', 'SH.510500', '2026-11-24', 0, 'missing_bar'), ('daily_bars', 'SH.510300', '2026-11-24', 1, 'suspended'),
+        ('daily_bars', 'SH.510300', '2026-11-23', 1, '')])
+    journal.db.commit()
+    journal.close()
+    status = History(cfg).status()
+    assert status['unclassified_gaps'] == 2
+    assert status['coverage_reasons'] == {'missing_bar': 1, 'suspended': 1}

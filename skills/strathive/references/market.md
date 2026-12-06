@@ -35,9 +35,9 @@
 
 全市场三年回刷用 `data history backfill` 预览并生成 ID。明确要求执行后用 `data history backfill --plan PLAN_ID --apply --max-batches N`，按 `continuation_needed` 和缺口状态续跑。用户明确要逐日核对全部存量时，创建计划时加 `--full-review`。
 
-`data sync` 支持显式证券和日期，盘中采此前已完成日期用 `--completed-only`，日线与分钟窗口分别由回填计划和配置确定。手动只采日线时用 `--period 1d --without-factors`。`data sync --retry-only --retry-status failed|deferred` 可处理旧版定向任务收据。新日期任务使用 `history run retry`，用户要求复核暂缓项时加 `--include-deferred`。已确认的停牌或无竞价成交按证据免除，未知缺口暂缓后仍显示。
+日线和因子按交易日采集，`data sync` 不再接受逐证券的日线或因子同步；回刷某段日期用 `data history backfill --start --end`（先预览，再 `--apply`）。`--security`、日期和 `--completed-only` 只用于 `--period 1m`。新日期任务使用 `history run retry`，用户要求复核暂缓项时加 `--include-deferred`。已确认的停牌或无竞价成交按证据免除。其余缺口每类自动重试 3 次后保留最终原因，仍显示。
 
-旧缺口用 `data history classify-gaps --max-batches N` 按批次重新评估；支持证券、起止日期和 `--refresh`，包括 deferred，但不重抓行情，也不增加行情重试次数。先从用户指定范围开始；用户明确要求全库重评估时才省略证券。限量未完成可重复执行，未知项会移至队尾；`--refresh` 可更新已确认的旧证据并重新打开对应缺口。新成交证据会撤销跨日线／分钟／因子的整日豁免。
+查看完整度用 `data history report`（默认近三年）；按类别统计缺口用 `data history gaps --summary`；列出具体格子用 `data history gaps --reason R --state final --limit N`，翻页时传上一页的 `next_cursor`。`gaps` 给出证券、日期、原因、重试次数和两个来源的 OHLCV 值。新成交证据会撤销跨日线／分钟／因子的整日豁免。
 
 证据请求默认每个历史进程最多 100 组，股票按证券日期段查询，深圳基金报表按日期共享。`history configure --evidence-requests N` 调整预算，`--no-evidence` 停止新增证据请求但保留已有证据，`--evidence` 恢复。未知／失败结果缓存 24 小时，`--refresh` 可跳过；有证据的日期不保证覆盖全部历史范围，不将查询无结果解释为停牌。状态观察和报文引用独立于行情保存，证据归档随历史库保留。
 

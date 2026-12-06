@@ -67,7 +67,7 @@ strathive data history uninstall
 安装只准备软件、检查临时离线样本并初始化历史库，不自动采集全市场或启用历史定时器。需要行情时再指定证券、日期和周期：
 
 ```sh
-strathive data sync --security SH.510300 --period 1d --start 2026-11-09 --end 2026-11-23
+strathive data history backfill --start 2026-11-09 --end 2026-11-23
 strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 ```
 
@@ -138,15 +138,22 @@ strathive data history run factors
 strathive data history run maintain
 ```
 
-`data sync --period 1d` 运行增量和复查，可用 `--without-factors` 拆分。显式 `--security` 或起止日期仍可使用原来的定向同步，盘中指定今日时加 `--completed-only`。使用 `data history status` 查看历史取数源、最新日线、因子与剩余缺口。
+`data sync --period 1d` 运行增量和复查，可用 `--without-factors` 拆分。日线和因子按交易日采集，不再支持逐证券的定向同步；需要回刷某段日期时用 `data history backfill --start --end`（先预览，再加 `--apply`）。`--security`、起止日期和 `--completed-only` 只用于 `--period 1m` 的分钟线。使用 `data history status` 查看历史取数源、最新日线、因子与剩余缺口。
 
-同步发现缺行时，会在独立组件内按需查询股票历史交易状态和交易所基金报表，默认每次进程最多新增 100 组证据请求。确认全天停牌或当日无竞价 K 线的日期在 `not_expected` 中单独列出原因、来源和证据引用，不算数据缺口，也不会补造 K 线。确认有交易但缺行情、证据冲突均保持待补；原因未知的缺行默认成功重查 3 次后标为 `deferred`，仍保留缺口和 `complete=false`。来源失败、空响应及缺行本身都不能证明停牌。
+同步发现缺行时，会在独立组件内按需查询股票历史交易状态和交易所基金报表，默认每次进程最多新增 100 组证据请求。确认全天停牌或当日无竞价 K 线的日期单独列出原因、来源和证据引用，不算数据缺口，也不会补造 K 线。其余缺口记录在 `daily_gap`，每类缺口自动重试 3 次后不再重试，保留最终原因（`source_absence_unconfirmed`、`source_conflict`、`conflicting_evidence`、`missing_bar`），查询仍返回 `complete=false`。来源失败、空响应及缺行本身都不能证明停牌。
 
-可用以下命令重新评估旧库中的缺口（包括 deferred），只读取本地行情并补查证据，不重抓行情；数量较大时重复执行，未解决批次会移至队尾。`--refresh` 可重查已有证据，也会复核以前已豁免的范围：
+查看日线历史的完整度和缺口：
 
 ```sh
-strathive data history classify-gaps --max-batches 100
-strathive data history classify-gaps --security SH.511650 --start 2024-06-25 --end 2024-06-25 --refresh
+strathive data history report                      # 默认近三年：应有格数、缺口分布、未核对区间、因子完整度
+strathive data history gaps --summary             # 每类缺口的数量，区分仍在重试和已用尽重试（final）
+strathive data history gaps --reason source_conflict --state final --limit 50
+strathive data history gaps --reason source_conflict --state final --limit 50 --cursor <上一页的 next_cursor>
+```
+
+`gaps` 的每一行给出证券、日期、原因、已重试次数，以及两个来源各自的 OHLCV 值（旧记录只显示库内已有的一侧）。升级到 0.2.5 时会一次性清理旧版逐证券队列及其未完成回执，不影响已入库行情和已确认的停牌／无竞价记录；需要为三年历史重新生成缺口原因时，用 `data history backfill`。
+
+```sh
 strathive data history configure --evidence-requests 50
 strathive data history configure --no-evidence
 ```

@@ -87,16 +87,27 @@ def install(data, output):
     def inspect():
         output(History().call('inspect'))
 
-    @history.command('classify-gaps')
-    def classify_gaps(security: list[str] = typer.Option(None), start: str | None = None, end: str | None = None,
-                      max_batches: int = typer.Option(100, min=1), refresh: bool = False):
-        if start or end:
-            window(start or end, end or utcnow().date().isoformat(), utcnow())
-        result = History().call('classify', request={'symbols': [symbol(s) for s in security] if security else None,
-            'start': start, 'end': end, 'max_batches': max_batches, 'refresh': refresh})
-        output(result)
-        if result['failed_batches'] or any(f['code'] == 'evidence_source_failed' for f in result.get('evidence_failures', [])):
-            raise typer.Exit(1)
+    @history.command('report')
+    def report(start: str | None = None, end: str | None = None):
+        """日线历史完整度：应有格数、缺口分布和未核对区间，默认近三年。"""
+        if start and end:
+            window(start, end, utcnow())
+        output(History().call('report', request={'start': start, 'end': end}))
+
+    @history.command('gaps')
+    def gaps(reason: str | None = typer.Option(None, help='source_absence_unconfirmed|source_conflict|conflicting_evidence|missing_bar|pending_revision'),
+             kind: str | None = typer.Option(None, help='stock|etf'),
+             state: str | None = typer.Option(None, help='retrying（仍在重试）|final（重试用尽，保留最终原因）'),
+             security: str | None = None, start: str | None = None, end: str | None = None,
+             summary: bool = typer.Option(False, help='只输出每类缺口的数量。'),
+             limit: int = typer.Option(50, min=1, max=500), cursor: str | None = typer.Option(None, help='上一页返回的 next_cursor。')):
+        """按类别统计缺口，或分页列出具体的证券日期格子。"""
+        if start and end:
+            window(start, end, utcnow())
+        output(History().call('gaps', request={'reason': reason, 'kind': kind, 'state': state,
+                                                'security': symbol(security) if security else None,
+                                                'start': start, 'end': end, 'limit': limit, 'cursor': cursor,
+                                                'summary': summary}))
 
     @history.command('maintain')
     def maintain(retain_days: int | None = typer.Option(None, min=1, help='回收早于此天数的旧快照，保留最新完整历史。'),
@@ -191,7 +202,7 @@ def install(data, output):
 
     @data.command('sync')
     def synchronize(security: list[str] = typer.Option(None),
-                    period: str = typer.Option('all', help='all|1d|1m|factors；1d 和 1m 默认同时采复权因子，可用 --without-factors 拆分。'),
+                    period: str = typer.Option('all', help='all|1d|1m|factors；1d 默认同时采复权因子，可用 --without-factors 拆分；1m 只采分钟线。'),
                     start: str | None = None, end: str | None = None, retry_only: bool = False, scheduled: bool = False,
                     with_factors: bool = typer.Option(True, '--with-factors/--without-factors'),
                     completed_only: bool = typer.Option(False, help='日期上限自动取已完成交易日。'),
@@ -204,15 +215,14 @@ def install(data, output):
         require(retry_only or retry_status == 'unfinished', '--retry-status 须配合 --retry-only。')
         if start or end:
             window(start or end, end or utcnow().date().isoformat(), utcnow())
-        datasets = {'all': ['daily_bars', 'minute_bars', 'adj_factors'], '1d': ['daily_bars', 'adj_factors'],
-                    '1m': ['minute_bars', 'adj_factors'], 'factors': ['adj_factors']}[period]
-        if not with_factors:
-            require(period != 'factors', 'factors 不能配合 --without-factors。')
-            datasets = [d for d in datasets if d != 'adj_factors']
-        if not security and not start and not end:
+        scoped = bool(security or start or end)
+        require(not scoped or period == '1m',
+                '逐证券的日线和因子同步已退役：日线按交易日采集，请用 strathive data history run daily，'
+                '或 strathive data history backfill --start --end 回刷；--security/--start/--end 仅用于 --period 1m。')
+        if not scoped:
             job = ('retry' if retry_only and retry_status == 'unfinished' else
                    {'1d': 'daily-all' if with_factors else 'daily-review', 'all': 'all' if with_factors else 'all-raw',
-                    'factors': 'factors', '1m': None if with_factors else 'minute'}.get(period)
+                    'factors': 'factors', '1m': 'minute'}.get(period)
                    if not retry_only else None)
             if job:
                 result = History().call('run_daily', request={'job': job, 'maximum': max_batches,
@@ -221,8 +231,10 @@ def install(data, output):
                 if result.get('failed_batches'):
                     raise typer.Exit(1)
                 return
+        # Only the minute queue is per-security now.
         result = History().call('sync', request={'symbols': [symbol(s) for s in security] if security else None,
-                                               'datasets': datasets, 'start': start, 'end': end, 'retry_only': retry_only,
+                                               'datasets': ['minute_bars'], '_datasets': ['minute_bars'],
+                                               'start': start, 'end': end, 'retry_only': retry_only,
                                                'scheduled': scheduled, 'completed_only': completed_only,
                                                'max_batches': max_batches, 'retry_status': retry_status})
         output(result)

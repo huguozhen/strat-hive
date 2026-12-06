@@ -326,3 +326,140 @@ def test_terminated_parent_takes_the_worker_with_it(tmp_path):
             return
         time.sleep(0.1)
     raise AssertionError('worker outlived its terminated parent')
+
+
+def seed_gaps(day_sync, rows):
+    with day_sync.journal() as db:
+        db.executemany("""INSERT INTO daily_gap(session_date,kind,symbol,reason,attempts,due_at,candidate,detail)
+                          VALUES (?,?,?,?,?,?,?,?)""", rows)
+
+
+@pytest.mark.parametrize('reason', ['source_absence_unconfirmed', 'source_conflict', 'conflicting_evidence', 'missing_bar'])
+def test_every_gap_reason_stops_after_three_retries_and_keeps_its_reason(upstream, monkeypatch, reason):
+    backend, _ = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, 'stock', STOCK, reason, 0, data.stamp(), 'fp', '')])
+    monkeypatch.setattr(backend, 'prefetch_daily_evidence', lambda *a: None)
+    monkeypatch.setattr(backend, 'repair_daily', lambda *a: {})
+    for expected in (1, 2, 3):
+        with data.journal() as db:
+            db.execute("UPDATE daily_gap SET due_at=?", (data.stamp(),))
+        data.repair(session, maximum=12)
+        with data.journal() as db:
+            attempts, due = db.execute('SELECT attempts,due_at FROM daily_gap').fetchone()
+        assert attempts == expected
+    assert due == ''
+    data.repair(session, maximum=12)
+    with data.journal() as db:
+        assert db.execute('SELECT reason,attempts FROM daily_gap').fetchall() == [(reason, 3)]
+
+
+def test_gaps_summary_filters_and_keyset_pages(upstream, monkeypatch):
+    backend, _ = upstream
+    data = daily.Daily(backend, NOW)
+    rows = [(DATES[-1 - i % 3], 'stock' if i % 2 else 'etf', f'SZ.{i:06}', 'missing_bar' if i % 4 else 'source_conflict',
+             3 if i % 5 == 0 else 1, '' if i % 5 == 0 else data.stamp(), 'fp', '') for i in range(23)]
+    seed_gaps(data, rows)
+    total = data.gaps(summary=True)
+    assert total['total'] == 23 and set(total['reasons']) == {'missing_bar', 'source_conflict'}
+    assert sum(v['final'] for v in total['reasons'].values()) == len([r for r in rows if r[5] == ''])
+    assert data.gaps(summary=True, state='final', kind='stock')['total'] == len([r for r in rows if r[5] == '' and r[1] == 'stock'])
+    seen, cursor, pages = [], None, 0
+    while True:
+        page = data.gaps(reason='missing_bar', limit=4, cursor=cursor)
+        pages += 1
+        seen += [(r['session_date'], r['kind'], r['symbol']) for r in page['rows']]
+        assert page['total'] == len([r for r in rows if r[3] == 'missing_bar'])
+        cursor = page['next_cursor']
+        if not cursor:
+            break
+    assert len(seen) == len(set(seen)) == page['total'] and pages == -(-page['total'] // 4)
+    assert seen == sorted(seen, key=lambda k: (tuple(-ord(c) for c in k[0]), k[1], k[2]))
+    with pytest.raises(LedgerError):
+        data.gaps(cursor='not-a-cursor')
+    with pytest.raises(LedgerError):
+        data.gaps(limit=501)
+
+
+def test_gap_values_are_recorded_and_old_rows_are_read_from_the_lake(upstream, monkeypatch):
+    backend, _ = upstream
+    session = DATES[-1]
+    backend.rows[STOCK, session] = {'open': '10', 'high': '11', 'low': '9', 'close': '10', 'volume': '100',
+                                    'amount': '1000', 'source': 'tdx_protocol'}
+    monkeypatch.setattr(daily, 'baostock', lambda kind, date: [fixture_row(date, kind)] if kind == 'stock' else [])
+    monkeypatch.setattr(backend, 'daily_universe', lambda date: {STOCK: 'stock'})
+    data = daily.Daily(backend, NOW)
+    assert data.check((session, session, 'stock'))['gaps'] == 1
+    row = data.gaps()['rows'][0]
+    assert row['reason'] == 'source_conflict' and row['old']['source'] == 'tdx_protocol'
+    assert row['new']['close'] == '10.12' and row['new']['source'] == 'baostock_daily'
+    # A row written before values were stored: old side comes from the lake.
+    with data.journal() as db:
+        db.execute("UPDATE daily_gap SET detail=''")
+    old = data.gaps()['rows'][0]
+    assert old['old']['close'] == '10' and old['new'] == 'unavailable' and old['candidate_fingerprint']
+
+
+def test_report_counts_cells_gaps_and_unchecked_ranges(upstream, monkeypatch):
+    backend, _ = upstream
+    daily.run(backend, NOW, job='daily')
+    daily.run(backend, NOW, job='review')
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(DATES[-1], 'stock', 'SZ.000009', 'missing_bar', 3, '', 'fp', '')])
+    report = data.report(DATES[0], DATES[-1])
+    assert report['window']['trading_days'] == len(DATES)
+    # Only the five most recent days were checked.
+    assert report['unchecked'] == {'days': 3, 'ranges': [[DATES[0], DATES[2]]]}
+    assert report['kinds']['stock']['expected_cells'] == 5 and report['kinds']['etf']['expected_cells'] == 5
+    assert report['kinds']['stock']['gap_cells'] == 1 and report['kinds']['stock']['covered_cells'] == 4
+    assert report['kinds']['stock']['gaps'] == {'missing_bar': {'retrying': 0, 'final': 1}}
+    assert report['total']['expected_cells'] == 10 and report['total']['completeness'] == 0.9
+    assert report['by_year']['2026']['gap_cells'] == 1
+    default = data.report()
+    assert default['window']['end'] == DATES[-1] and default['window']['start'] == DATES[0]
+
+
+def test_preopen_gate_is_the_target_day_and_exit_code_follows(upstream, monkeypatch):
+    backend, _ = upstream
+    daily.run(backend, NOW, job='daily')
+    daily.run(backend, NOW, job='review')
+    data = daily.Daily(backend, NOW)
+    # An older day is left open; the target day is complete.
+    with data.journal() as db:
+        db.execute("UPDATE daily_check SET state='failed',due_at='9999' WHERE session_date=? AND kind='stock'", (DATES[-3],))
+    ready = daily.run(backend, NOW, job='preopen')
+    assert ready['complete'] and ready['warnings']['earlier_open_dates'] == [DATES[-3]]
+    assert ready['warnings']['verified_through'] != DATES[-1]
+    monkeypatch.setattr(History, 'call', lambda self, action, **kw: ready)
+    assert CliRunner().invoke(app, ['data', 'history', 'run', 'preopen']).exit_code == 0
+    monkeypatch.setattr(History, 'call', lambda self, action, **kw: {**ready, 'complete': False})
+    assert CliRunner().invoke(app, ['data', 'history', 'run', 'preopen']).exit_code == 1
+
+
+def test_legacy_queue_is_retired_when_collection_opens_the_journal(upstream):
+    backend, _ = upstream
+    from strathive.data.history.sync import Journal
+    journal = Journal(backend.root)
+    for dataset in ('daily_bars', 'adj_factors', 'minute_bars'):
+        task = journal.add(dataset, STOCK, DATES[0], DATES[1], NOW.isoformat())
+        journal.status(task, 'failed', {}, NOW.isoformat())
+        journal.db.execute('INSERT INTO coverage(dataset,symbol,session_date,complete) VALUES (?,?,?,0)', (dataset, STOCK, DATES[0]))
+    journal.db.commit()
+    journal.close()
+    data = daily.Daily(backend, NOW)
+    with data.journal() as db:
+        assert {r[0] for r in db.execute('SELECT dataset FROM batch')} == {'minute_bars'}
+        assert {r[0] for r in db.execute('SELECT dataset FROM coverage')} == {'minute_bars'}
+
+
+def test_scoped_daily_and_factor_sync_is_retired(monkeypatch):
+    calls = []
+    monkeypatch.setattr(History, 'call', lambda self, action, **kw: calls.append((action, kw)) or {'complete': True, 'failed_batches': 0})
+    runner = CliRunner()
+    for period in ('1d', 'factors', 'all'):
+        result = runner.invoke(app, ['data', 'sync', '--period', period, '--security', 'SH.600000'])
+        assert result.exit_code != 0 and 'backfill' in str(result.exception)
+    assert not calls
+    assert runner.invoke(app, ['data', 'sync', '--period', '1m', '--security', 'SH.600000']).exit_code == 0
+    assert calls[-1][1]['request']['datasets'] == ['minute_bars']
