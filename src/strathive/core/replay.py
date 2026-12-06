@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 
-from .rules import Balance, money_text, require, to_cents
+from .rules import Balance, money_text, require, to_cents, timestamp
 
 
 @dataclass
@@ -70,13 +70,21 @@ def close(event, runs, unallocated):
 
 def rebuild(tx, account_id):
     """按固定精度重放并写入当前投影，由调用方管理事务。"""
+    current = snapshot_at(tx, account_id)
+    return tx.update("account", account_id, current=current)
+
+
+def snapshot_at(tx, account_id, as_of=None):
+    """Project business facts up to an inclusive timestamp without writing."""
     with localcontext() as ctx:
         ctx.prec = 50
-        return _rebuild(tx, account_id)
+        return _snapshot(tx, account_id, timestamp(as_of) if as_of is not None else None)
 
 
-def _rebuild(tx, account_id):
+def _snapshot(tx, account_id, as_of):
     account = tx.get("account", account_id)
+    if as_of is not None:
+        require(as_of >= account["opened_at"], "snapshot precedes the account opening", "ledger_conflict")
     account_balance = Balance(cash=account["initial_cash"])
     unallocated = Balance(cash=account["initial_cash"])
     runs = {row["id"]: RunAssets(Balance(cash=row["opening_cash"]), row["opening_cash"])
@@ -88,7 +96,8 @@ def _rebuild(tx, account_id):
         basis = Decimal(row["unit_cost"]) * count
         account_balance.buy(symbol, count, basis)
         runs[row["run_id"]].add_opening(symbol, count, basis, row["valuation_price"])
-    events = tx.find("ledger_event", account_id=account_id)
+    events = [event for event in tx.find("ledger_event", account_id=account_id)
+              if as_of is None or event["effective_at"] <= as_of]
     trades = {row["id"]: row for row in tx.find("trade", id=[e["id"] for e in events if e["kind"] == "trade"])}
     # 同一时刻沿用原始记账顺序；先启动、后成交、再交接的顺序可重放。
     for event in sorted(events, key=lambda row: (row["effective_at"], row["id"])):
@@ -123,6 +132,5 @@ def _rebuild(tx, account_id):
                 else:
                     balance.sell(symbol, count)
                     balance.change_cash(gross - fees)
-    current = {**account_balance.snapshot(), "unallocated_cash": money_text(unallocated.cash),
+    return {**account_balance.snapshot(), "unallocated_cash": money_text(unallocated.cash),
                "runs": {str(key): run.snapshot() for key, run in runs.items()}}
-    return tx.update("account", account_id, current=current)

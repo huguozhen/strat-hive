@@ -4,36 +4,24 @@ from importlib import import_module
 from pathlib import Path
 
 import pytest
-from sqlalchemy import table, column
 from typer.testing import CliRunner
 
 from strathive import schedule, settings
 from strathive.adapters.files import catalog_file
-from strathive.adapters.schema import instruments
 from strathive.bootstrap import build
 from strathive.cli import app
 from strathive.core.rules import LedgerError
 from strathive.sources import sdk, sync
 
-from test_ledger import CATALOG, CUTOFF, FIRST, allocation, holdings
+from test_ledger import CATALOG
+from legacy_fixture import old_holdings
 
 
 def test_split_legacy_catalog_and_restore_without_cache(tmp_path, monkeypatch):
     ledger, store = build(tmp_path / "old.db")
-    store.initialize()
     assert not store.catalog.path.exists()
     store.catalog.prepare(CATALOG)
-    strategy = ledger.create_strategy("版本")
-    ledger.open_account("账户", "1000", "0.0003", CUTOFF, holdings(), [allocation(strategy, "原运行", 100, "10")])
-    ledger.record_trade(1, "SH.600000", "sell", 10, "10", FIRST, request_id="legacy-sell")
-
-    # 模拟 0002 结构及未被业务事实引用的旧目录条目。
-    revision = table("alembic_version", column("version_num"))
-    with store.engine.begin() as connection:
-        connection.exec_driver_sql("ALTER TABLE opening_position DROP COLUMN valuation_meta")
-        connection.exec_driver_sql("ALTER TABLE account DROP COLUMN etf_commission_rate")
-        connection.execute(revision.update().values(version_num="0002"))
-        connection.execute(instruments.insert(), [CATALOG[1]])
+    old_holdings(store, "0002")
     catalog_file_path = ledger.store.catalog.path
     catalog_file_path.unlink()
 

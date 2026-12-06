@@ -12,26 +12,69 @@
 
 ## 期初持仓
 
-`account open --name NAME --cash CASH --stock-commission-rate STOCK_RATE --etf-commission-rate ETF_RATE --as-of TIME --opening FILE` 在建账截止时点创建并启动承接运行。每只证券分配数量之和须等于账户持仓数量，所有运行分配现金之和须在账户期初现金范围内。先创建策略，并在各分配项填写 `strategy_id`。可用正整数 `version` 指定已有版本，省略时在建账事务内绑定当时的最新版。可为承接持仓提供期初估值，缺少估值时相关绩效待估值。
+`account open --name NAME --cash CASH --stock-commission-rate STOCK_RATE --as-of TIME --opening FILE` 按券商快照建账。系统把全部期初持仓记入该账户的存量承接运行。持仓日期可省略。现金默认留在账户的未分配余额，可用 `--carryover-cash CASH` 显式给承接运行分配一笔现金。
 
 ```json
 {
   "positions": [
-    {"security": "SH.600000", "quantity": 100, "unit_cost": "10.25", "position_date": "2026-10-12"}
-  ],
-  "allocations": [
-    {
-      "strategy_id": 1,
-      "version": 1,
-      "run": "首期",
-      "cash": "1000.00",
-      "positions": [{"security": "SH.600000", "quantity": 100, "valuation_price": "11.00"}]
-    }
+    {"security": "SH.600000", "quantity": 100, "unit_cost": "10.25"}
   ]
 }
 ```
 
-对于纯现金账户，省略 `--opening`，之后可用 `run start --run-id ID --cash CASH --at TIME` 启动新运行。
+纯现金账户可省略 `--opening`。建账后使用 `run create` 和 `run start --run-id ID --cash CASH --at TIME` 启动正式运行。报告建账回执中的承接运行 ID、期初估值和未分配现金。
+
+## 策略定义
+
+`strategy create --name NAME --definition FILE` 接收 JSON，也可用 `--body-file FILE` 提交 Markdown 正文。编辑支持相同文件选项，`--definition` 提交完整定义，`--body-file` 只更新正文。
+
+```json
+{
+  "body": "Agent 提出计划，我决定是否交易。对我自己提出的意图，Agent 只提供复核意见。",
+  "parameters": {"signal": {"model": "signal-model"}, "pre_trade_review": {"model": "review-model"}},
+  "resources": [{"purpose": "交易前复核", "uri": "file:review.md", "revision": "r1"}]
+}
+```
+
+## 交易指令
+
+`instruction submit --run-id ID --security SYMBOL --side buy --file FILE` 提交，`instruction accept --instruction-id ID` 接受。数量是股或份，单价用元表示，时间需覆盖预期执行区间。
+
+```json
+{
+  "quantity_min": 100,
+  "quantity_max": 300,
+  "price_max": "4.50",
+  "valid_from": "2026-12-07T09:30:00+08:00",
+  "valid_until": "2026-12-07T15:00:00+08:00"
+}
+```
+
+调整价量或有效期用 `instruction revise --instruction-id ID --file FILE`，之后重新接受。已接受的指令经运行暂停后需用 `instruction reconfirm` 重新确认。券商成交后用 `trade add --instruction-id ID` 入账。保留真实价格、数量及成交时间。
+
+## 活动、监督与复盘
+
+`run monitoring configure --run-id ID --file FILE` 接收预期活动、超时和对账时效，时间单位为秒。人工确认周期可以省略。外部执行开始、结束、失败事件用相同 `--execution-id` 配对。
+
+```json
+{
+  "mode": "external",
+  "interval_seconds": 3600,
+  "grace_seconds": 300,
+  "timeout_seconds": 900,
+  "reconciliation_seconds": 86400
+}
+```
+
+交易前复核可用 `run activity add --run-id ID --kind pre_trade_review --summary TEXT` 留痕。保存复盘用 `run review create --run-id ID --file FILE`，文件可包含 `observation`、`conclusion`、`next_action` 和证据引用。查询绩效用 `run performance --run-id ID`，加 `--save` 固化报告，报告调整用 `--previous-id` 引用原结果。
+
+## 待处理成交回单
+
+对建账后无法直接归属的真实成交，可用 `trade fact receive --account-id ID --source SOURCE --reason TEXT --file FILE` 保留原始事实，确定归属后用 `trade fact resolve --fact-id ID --run-id ID` 入账。
+
+```json
+{"security": "SH.600000", "side": "sell", "count": 100, "price": "10.25", "effective_at": "2026-12-07T10:30:00+08:00"}
+```
 
 ## 结束与持仓交接
 

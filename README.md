@@ -1,6 +1,6 @@
 # 策略蜂巢（StratHive）
 
-在本机记录券商账户、策略运行、成交和资产交接，并与券商账面数据对账。一次策略运行直接绑定所选策略的一个具体版本及一个资产账户，启动时分配期初资产，结束时结清名下现金与持仓。
+在本机记录券商账户、策略运行、成交和资产交接，并与券商账面数据对账。一次策略运行归属一个策略和一个资金账户，独立记录资金、持仓和绩效。策略版本可以在运行内切换，资金归属由建账、启动、结束和交接操作管理。
 
 ## Ubuntu 24.04 x86-64 安装
 
@@ -44,8 +44,11 @@ strathive --help
 
 CLI 面向 Agent 和自动化调用。业务命令默认返回 JSON，命令参数用 `--help` 查看。CLI 默认使用向导选定的账本，全局 `--db PATH` 可覆盖单次操作。下列接口和 [结构化输入示例](skills/strathive/references/inputs.md) 描述本版设计，排障时以安装版本的帮助为准。
 
-- `strategy create` 生成 `v1`。更新策略资料后可用 `strategy version create --strategy-id ID` 固化新版本。`run create` 可通过 `--version` 指定版本，省略时绑定当时的最新版。
-- `run show ID` 返回绑定版本和运行资产。记成交、带持仓建账及结束运行等写入可通过请求 ID 恢复已提交结果。
+- `account open --opening FILE` 按券商快照建账。全部期初持仓归该账户的存量承接运行，现金默认留在未分配余额。建账后再为正式运行分配资金。
+- `strategy create` 创建无版本策略，可附 Markdown 正文或 JSON 定义。`strategy version enable` 发布首版，`strategy version create` 发布后续快照。`run version apply` 在同一运行中登记版本切换。
+- `instruction submit`、`instruction accept` 管理交易指令。`trade add` 可直接记成交，也可通过 `--instruction-id` 关联指令。用 `trade audit` 查询更正和撤销。
+- `reconciliation record` 保存指定时点的券商对账证据。`run monitoring status` 查看运行状态、执行健康和账本可信度。`run performance` 查询累计收益及版本时间线，`run review create` 保存复盘，`report daily` 提取日报数据。
+- `run show ID` 返回运行资产、版本历史和监督状态。关键写入可用同一个请求 ID 与原输入恢复已提交结果。
 - `strathive db backup --file backup.sqlite3` 创建一致性备份。`strathive --db recovered.sqlite3 db restore --file backup.sqlite3` 恢复到新账本。恢复后可通过 `strathive setup` 选用这个文件。打开旧版账本时，向导会在迁移前生成备份。
 - `strathive security sync` 手动刷新目录，`strathive security sync-status` 查看最后一次尝试和成功时间。`strathive security import --file securities.csv` 把 CSV 导入独立的证券目录库。
 

@@ -3,12 +3,14 @@
 from pathlib import Path
 import sqlite3
 
+import pytest
 from alembic import command
 from sqlalchemy import MetaData, Table
 
 from strathive.bootstrap import build
 
-from test_ledger import CATALOG, CUTOFF, FIRST
+from test_ledger import CUTOFF
+from legacy_fixture import old_holdings
 
 
 def test_legacy_funding_and_open_ended_run_migrate(tmp_path):
@@ -51,35 +53,23 @@ def test_legacy_funding_and_open_ended_run_migrate(tmp_path):
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_existing_uniform_rates_and_requests_survive_upgrade(tmp_path):
+@pytest.mark.parametrize("revision", ["0003", "0004", "0005"])
+def test_existing_positions_versions_and_receipts_survive_upgrade(tmp_path, revision):
     ledger, store = build(tmp_path / "uniform.db")
-    store.initialize()
-    store.catalog.prepare(CATALOG)
-    account = ledger.open_account("原账户", "1000000", "0.0003", CUTOFF, request_id="opening")
-    strategy = ledger.create_strategy("策略")
-    run = ledger.create_run(strategy["id"], account["id"], "运行")
-    ledger.start_run(run["id"], "1000000", FIRST)
-    trade = ledger.record_trade(run["id"], "159915", "buy", 10000, "10", FIRST, request_id="trade")
-    before = ledger.accounts(account["id"])["current"]
-    original_receipt = {key: value for key, value in account.items() if key != "etf_commission_rate"}
-    # 恢复为 0003 的账户结构及建账回执，验证真实升级和重试路径。
-    with store.transaction(write=True) as tx:
-        tx.update("write_request", "opening", result=original_receipt)
-        tx.connection.exec_driver_sql("ALTER TABLE opening_position DROP COLUMN valuation_meta")
-        tx.connection.exec_driver_sql("ALTER TABLE account DROP COLUMN etf_commission_rate")
-        tx.connection.exec_driver_sql("UPDATE alembic_version SET version_num = '0003'")
-
+    original, positions, allocations = old_holdings(store, revision)
     result = store.initialize()
     with sqlite3.connect(result["migration_backup"]) as backup:
-        assert backup.execute("SELECT version_num FROM alembic_version").fetchone() == ("0003",)
-        assert "etf_commission_rate" not in {row[1] for row in backup.execute("PRAGMA table_info(account)")}
-    migrated = ledger.accounts(account["id"])
+        assert backup.execute("SELECT version_num FROM alembic_version").fetchone() == (revision,)
+    migrated = ledger.accounts(1)
     assert migrated["commission_rate"] == migrated["etf_commission_rate"] == "0.0003"
-    assert migrated["current"] == before
-    assert ledger.open_account("原账户", "1000000", "0.0003", CUTOFF, request_id="opening") == original_receipt
+    assert migrated["current"] == original["current"]
+    assert ledger.runs(1)["version"]["description"] == "旧规则"
+    assert ledger.run_versions(1)[0]["source"] == "migration"
+    assert ledger.trade(1)["quantity"] == 10
+    values = ledger.runs(1)["opening_valuations"]
+    assert values[0]["price"] == "10"
+    if revision == "0005":
+        assert values[0]["source"]["provider"] == "old-price"
+    assert ledger.open_account("原账户", "1000", "0.0003", CUTOFF, positions, allocations,
+                               request_id="old-opening") == original
     assert len(ledger.accounts()) == 1
-    assert ledger.record_trade(run["id"], "159915", "buy", 10000, "10", FIRST, request_id="trade") == trade
-    ledger.edit_account(account["id"], etf_rate="0.0001")
-    assert ledger.trade(trade["id"]) == trade
-    added = ledger.record_trade(run["id"], "159915", "buy", 10000, "10", FIRST)
-    assert added["fees"]["commission"] == "10.00"

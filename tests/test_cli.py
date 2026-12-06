@@ -21,8 +21,8 @@ def invoke(db, *args):
 
 def test_cli_packaging_inputs_and_concurrency(tmp_path):
     db = tmp_path / "ledger.db"
-    assert invoke(db, "db", "init")["revision"] == "0005"
-    assert invoke(db, "db", "init")["revision"] == "0005"
+    assert invoke(db, "db", "init")["revision"] == "0006"
+    assert invoke(db, "db", "init")["revision"] == "0006"
     assert invoke(db, "security", "lookup", "000001")["market"] == "SZ"
     assert invoke(db, "security", "lookup", "SH.510300")["kind"] == "etf"
     account = invoke(db, "account", "open", "--name", "test", "--cash", "100", "--commission-rate", "0.0003",
@@ -43,7 +43,7 @@ def test_cli_packaging_inputs_and_concurrency(tmp_path):
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(create_version, range(2)))
-    assert sorted(version["number"] for version in versions) == [2, 3]
+    assert sorted(version["number"] for version in versions) == [1, 2]
 
     snapshot = tmp_path / "broker.csv"
     snapshot.write_text("type,cash,security,quantity,unit_cost\ncash,102.50,,,\n")
@@ -78,16 +78,14 @@ def test_opening_to_broker_reconciliation(tmp_path):
     opening.write_text(json.dumps({
         "positions": [{"security": "SH.600000", "quantity": 100, "unit_cost": "9",
                        "position_date": "2026-10-01"}],
-        "allocations": [{"strategy_id": 1, "version": 1, "run": "A",
-                         "positions": [{"security": "SH.600000", "quantity": 100}]}],
     }))
     invoke(db, "account", "open", "--name", "示例", "--cash", "1000", "--commission-rate", "0.0003",
            "--as-of", "2026-11-01T09:00:00", "--opening", str(opening), "--request-id", "opening")
     invoke(db, "strategy", "edit", "--strategy-id", "1", "--description", "next")
     invoke(db, "strategy", "version", "create", "--strategy-id", "1")
     successor = invoke(db, "run", "create", "--strategy-id", "1", "--account-id", "1", "--name", "B")
-    assert successor["version"]["number"] == 2
-    assert invoke(db, "run", "show", "1")["version"]["number"] == 1
+    assert successor["version"]["number"] == 1
+    assert invoke(db, "run", "show", "1")["version"] is None
     args = ("trade", "add", "--run-id", "1", "--security", "SH.600000", "--side", "sell", "-q", "10",
             "--price", "10", "--at", "2026-11-02T09:30:00", "--commission", "0.20", "--request-id", "sale")
     sale = invoke(db, *args)

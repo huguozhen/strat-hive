@@ -37,24 +37,29 @@ def allocation(strategy, title, count, valuation=None):
 
 def test_opening_allocation_is_atomic_and_retryable(ledger):
     strategy = ledger.create_strategy("A")
-    with pytest.raises(LedgerError, match="must be assigned"):
+    with pytest.raises(LedgerError, match="omit allocations"):
         ledger.open_account("Account", "1000", "0.0003", CUTOFF, holdings(), [allocation(strategy, "A", 40)],
                             request_id="opening")
     assert ledger.accounts() == []
     assert ledger.runs() == []
-    inputs = ("Account", "1000", "0.0003", CUTOFF, holdings(),
-              [allocation(strategy, "A", 40, "10"), allocation(strategy, "B", 60)])
+    inputs = ("Account", "1000", "0.0003", CUTOFF, holdings())
     account = ledger.open_account(*inputs, request_id="opening")
     assert ledger.open_account(*inputs, request_id="opening") == account
     assert account["current"]["positions"][0]["quantity"] == 100
-    assert account["current"]["runs"]["1"]["initial_capital"] == "400.00"
-    assert account["current"]["runs"]["2"]["initial_capital"] is None
+    run, = ledger.runs()
+    assert run["purpose"] == "carryover"
+    assert run["strategy_id"] != strategy["id"]
+    assert account["current"]["runs"][str(run["id"])]["initial_capital"] is None
+    assert account["current"]["unallocated_cash"] == "1000.00"
+    second = ledger.open_account("Second", "1000", "0.0003", CUTOFF, holdings(), opening_cash="100")
+    assert ledger.runs()[-1]["strategy_id"] == run["strategy_id"]
+    assert second["current"]["unallocated_cash"] == "900.00"
 
 
 def test_versions_handoff_and_late_trade_correction(ledger):
     strategy = ledger.create_strategy("A", "before")
-    account = ledger.open_account("Account", "1000", "0.0003", CUTOFF, holdings(),
-                                  [allocation(strategy, "A", 100, "10")])
+    ledger.create_version(strategy["id"])
+    account = ledger.open_account("Account", "1000", "0.0003", CUTOFF, holdings())
     source, = ledger.runs()
     ledger.edit_strategy(strategy["id"], "B", "after")
     assert ledger.create_version(strategy["id"])["number"] == 2
@@ -62,7 +67,7 @@ def test_versions_handoff_and_late_trade_correction(ledger):
     assert target["version"]["description"] == "after"
     assert str(target["id"]) in ledger.accounts(account["id"])["current"]["runs"]
     assert ledger.runs(target["id"])["current"]["cash"] == "0.00"
-    assert ledger.runs(source["id"])["version"]["description"] == "before"
+    assert ledger.runs(source["id"])["version"] is None
     assert ledger.create_run(strategy["id"], account["id"], "old", version=1)["version"]["number"] == 1
 
     ledger.transition(source["id"], "paused")

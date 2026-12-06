@@ -19,7 +19,7 @@ from sqlalchemy.exc import OperationalError
 from strathive.core.replay import rebuild
 from strathive.core.rules import LedgerError, require
 
-from .schema import instruments, metadata, opening, trades
+from .schema import instructions, instruments, metadata, opening, trades
 
 
 class Transaction:
@@ -62,6 +62,7 @@ class Transaction:
             instruments.c.symbol == symbol,
             ~select(trades.c.symbol).where(trades.c.symbol == symbol).exists(),
             ~select(opening.c.symbol).where(opening.c.symbol == symbol).exists(),
+            ~select(instructions.c.symbol).where(instructions.c.symbol == symbol).exists(),
         ))
 
 
@@ -148,7 +149,9 @@ class SQLiteStore:
             self.configure(connection)
             previous = MigrationContext.configure(connection).get_current_revision()
             if exists:
-                required = {"account", "strategy", "trade", "instrument", "pool"} if previous == "0001" else set(metadata.tables)
+                base = {"account", "strategy", "trade", "instrument", "run", "ledger_event", "opening_position"}
+                required = (base | {"pool"} if previous == "0001" else
+                            set(metadata.tables) if previous == self.head else base | {"strategy_version", "write_request"})
                 require(previous in self.revisions and required <= set(inspect(connection).get_table_names()),
                         "file is not a compatible StratHive ledger", "invalid_ledger")
             connection.commit()
@@ -162,6 +165,10 @@ class SQLiteStore:
                 connection.commit()
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
             connection.commit()
+            # SQLite must allow replacing a referenced table during a migration. Verify
+            # all references before commit while the exclusive maintenance lock is held.
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.commit()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             try:
                 self.migrations.attributes["connection"] = connection
@@ -174,7 +181,7 @@ class SQLiteStore:
                         after = rebuild(tx, account["id"])["current"]
                         require(all(before[field] == after[field] for field in ("cash", "unallocated_cash", "positions")),
                                 "migration changed account assets", "migration_conflict")
-                        if previous in {"0002", "0003"}:
+                        if previous in {"0002", "0003", "0004", "0005"}:
                             require(before["runs"] == after["runs"], "migration changed run assets", "migration_conflict")
                         run_ids = self.migrations.attributes.get("legacy_run_ids", {})
                         for old_id, old_assets in before.get("pools", {}).items():
@@ -186,6 +193,8 @@ class SQLiteStore:
                         "migration left invalid references", "migration_conflict")
                 connection.commit()
             finally:
+                connection.rollback()
+                self.configure(connection)
                 self.migrations.attributes.pop("connection", None)
                 self.migrations.attributes.pop("legacy_run_ids", None)
             return backup
