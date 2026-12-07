@@ -155,7 +155,7 @@ strathive data history gaps --reason source_conflict --state final --limit 50 --
 
 `gaps` 的每一行给出证券、日期、原因、已重试次数，以及两个来源各自的 OHLCV 值（旧记录只显示库内已有的一侧）。升级到 0.2.5 时会一次性清理旧版逐证券队列及其未完成回执，不影响已入库行情和已确认的停牌／无竞价记录；需要为三年历史重新生成缺口原因时，用 `data history backfill`。
 
-从 0.2.6 起，复核对 TDX 和 BaoStock 之间价格完全一致、量额在舍入容差内的日线沿用库内行情。首次采集或执行回刷时会重判旧的来源冲突，证据不足的日期加入复核队列。保留的真实缺口依然可通过 `report` 和 `gaps` 查看。
+从 0.2.7 起，复核对 TDX 和 BaoStock 之间价格完全一致、量额在舍入容差内的日线沿用库内行情。首次日线采集或执行回刷时会重判旧的来源冲突，证据不足的日期加入复核队列。保留的真实缺口依然可通过 `report` 和 `gaps` 查看。
 
 ```sh
 strathive data history configure --evidence-requests 50

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Real DuckLake and pinned source parsers, synthetic offline observations only."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from strathive.data.history.daily import Daily
 from strathive.data.history.evidence import Collector
-from strathive.data.history.sync import Journal, classify_gaps, sync
+from strathive.data.history.sync import Journal, sync
 from strathive.data.history.worker import Backend, verify_version
 
 
@@ -78,9 +79,19 @@ def main():
         old_snapshot = backend.lake.snapshot()
         cfg['evidence_enabled'] = True
         backend.config['evidence_enabled'] = True
-        result = classify_gaps(backend, cfg, {'max_batches': 10}, NOW)
-        assert result['complete'] and not result['bars_fetched'], result
-        assert {r['not_expected'][0]['state'] for r in result['batches']} == {'suspended', 'no_print'}
+        daily = Daily(backend, NOW)
+        for kind, names in [('stock', {scopes[0]}), ('etf', set(scopes[1:]))]:
+            key = (DATES[-1], DATES[1], kind)
+            with daily.journal() as db:
+                db.execute("INSERT INTO daily_check(observed_on,session_date,kind,state) VALUES (?,?,?,'running')", key)
+            result = daily.reconcile(key, names, {}, set(), set(), None)
+            assert result['state'] == 'partial' and result['gaps'] == len(names)
+        with patch.object(backend, 'repair_daily', return_value={}) as fetch_bars:
+            daily.repair(DATES[-1], maximum=10)
+            fetch_bars.assert_not_called()
+        assert daily.gaps(summary=True)['total'] == 0
+        with daily.journal() as db:
+            assert db.execute("SELECT DISTINCT state FROM daily_check").fetchall() == [('complete',)]
         assert len(requests) == 3
         with backend.reader(old_snapshot) as reader:
             old = backend._query({'symbols': scopes, 'start': DATES[0], 'end': DATES[-1]}, reader)
