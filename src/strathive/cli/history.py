@@ -156,7 +156,7 @@ def install(data, output):
     @history.command('run')
     def run_task(job: str = typer.Argument(help='snapshot|daily|review|minute|factors|retry|preopen|maintain'),
                  session: str | None = typer.Option(None, help='交易日 YYYY-MM-DD，默认由交易日历确定。'),
-                 max_batches: int | None = typer.Option(None, min=1),
+                 max_batches: int | None = typer.Option(None, min=1, help='最多处理的批次。手动 retry 默认 12，可提高至 100。'),
                  include_deferred: bool = typer.Option(False, help='手动复核已暂缓的日线缺口。'),
                  scheduled: bool = False):
         from strathive.schedule import HISTORY_TASKS

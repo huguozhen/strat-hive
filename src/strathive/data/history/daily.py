@@ -4,7 +4,7 @@ from collections import defaultdict
 from hashlib import sha256
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from itertools import batched
+from itertools import batched, groupby
 import json
 import sqlite3
 import sys
@@ -18,6 +18,11 @@ from .maintenance import staged_response_name
 from .sync import Journal, space, writable, writer
 
 REVIEW_DAYS = 5
+RETRY_BATCHES = 12
+MANUAL_RETRY_LIMIT = 100
+CHECKED = ('complete', 'partial')
+COOLDOWN = 'history_source_cooldown'
+SOURCE_CONFLICTS_REVIEWED = 3
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS daily_check (
@@ -66,16 +71,34 @@ def same_values(first, second):
 
 
 def comparable(first, second):
-    # Different auction feeds can round the amount or report an odd lot differently.
-    return (all(number(first[key]) == number(second[key]) for key in VALUE_FIELDS[:4])
-            and abs(number(first['volume']) - number(second['volume'])) < 100
-            and abs(number(first['amount']) - number(second['amount']))
-            <= max(number('0.5'), abs(number(first['amount'])) * number('0.00000006')))
+    if {first.get('source'), second.get('source')} != {'tdx_protocol', BAO}:
+        return False
+    if any(number(first[key]) != number(second[key]) for key in VALUE_FIELDS[:4]):
+        return False
+    volume = sorted((number(first['volume']), number(second['volume'])))
+    amount = sorted((number(first['amount']), number(second['amount'])))
+    # The absolute volume limit covers one lot and the relative limit protects small trades.
+    return (volume[1] - volume[0] < 100
+            and volume[1] - volume[0] <= volume[1] * number('0.0005')
+            and amount[1] - amount[0] <= max(number('0.01'), amount[1] * number('0.0000001')))
 
 
 def fingerprint(row):
     values = [str(number(row[key]).normalize()) for key in VALUE_FIELDS]
     return sha256(json.dumps(values).encode()).hexdigest()
+
+
+def recorded_conflict(payload, candidate):
+    try:
+        detail = json.loads(payload or '{}')
+        old, new = detail.get('old'), detail.get('new')
+        if isinstance(old, dict) and isinstance(new, dict) and fingerprint(new) == candidate:
+            fingerprint(old)
+            if old.get('source') and new.get('source') == BAO:
+                return old, new
+    except (ValueError, KeyError, TypeError, LedgerError, AttributeError):
+        pass
+    return None
 
 
 def capacity_state(db):
@@ -108,6 +131,8 @@ def capacity_state(db):
                 SELECT session_date,kind,symbol,reason,attempts,due_at FROM daily_gap
                 ORDER BY session_date DESC,kind,symbol LIMIT 100''')],
             'backfills': [dict(row) for row in db.execute('''SELECT p.*, a.last_run,
+                (SELECT COUNT(DISTINCT c.session_date) FROM daily_check c
+                 WHERE c.observed_on='backfill:'||p.id AND c.state IN ('pending','running','failed')) AS unfinished_check_days,
                 (SELECT COUNT(*) FROM daily_backfill_factor f WHERE f.plan_id=p.id AND f.state='partial') AS factor_gaps
                 FROM daily_backfill p LEFT JOIN daily_backfill_active a ON a.plan_id=p.id ORDER BY p.created_at DESC''')],
             'factors': [dict(row) for row in db.execute(
@@ -123,7 +148,9 @@ class Daily:
         self.now = now.astimezone(timezone.utc)
         self.clock = self.now.astimezone(SHANGHAI)
         self.reference_warning = None
-        self.source_failed = False
+        self.source_pause = None
+        self.bao_requests = 0
+        self.started = monotonic()
 
     @contextmanager
     def journal(self):
@@ -194,36 +221,57 @@ class Daily:
             '''
             if not retry:
                 query += ' AND substr(c.observed_on,1,10)=?'
-            query += ' ORDER BY (c.session_date=?) DESC, c.session_date DESC, c.kind DESC'
+            query += ' ORDER BY (c.session_date=?) DESC'
+            if retry:
+                query += """, EXISTS(SELECT 1 FROM daily_check n WHERE n.session_date=c.session_date
+                    AND n.kind=c.kind AND n.state IN ('complete','partial'))"""
+            query += ', c.session_date DESC, c.kind DESC'
             params = (self.stamp(), end, *((end,) if not retry else ()), end)
             return db.execute(query, params).fetchall()
+
+    def source_stamp(self, seconds=0):
+        return self.stamp(int(monotonic() - self.started) + seconds)
+
+    def cooldown(self):
+        with self.journal() as db:
+            row = db.execute("SELECT retry_at,error FROM history_source_state WHERE source='baostock' AND retry_at>?",
+                             (self.source_stamp(),)).fetchone()
+        return {'retry_at': row[0], 'source_error': row[1]} if row else None
 
     def _error(self, key, exc):
         code = getattr(exc, 'code', 'history_source_failed')
         # Cool down across workers and scheduled invocations when the transport fails.
         failed = code in ('history_source_failed', 'history_source_timeout', 'history_source_limited')
-        seconds = 3600 if code == 'history_source_limited' else 600 if failed else 120
         message = str(exc)
+        state = 'pending' if code == COOLDOWN else 'failed'
         with self.journal() as db:
-            db.execute('UPDATE daily_check SET state=\'failed\',due_at=?,detail=? WHERE (observed_on,session_date,kind)=(?,?,?)',
-                       (self.stamp(seconds), json.dumps({'code': code, 'message': message}), *key))
             if failed:
-                db.execute("INSERT OR REPLACE INTO history_source_state VALUES ('baostock',?,?)",
-                           (self.stamp(seconds), code))
-        self.source_failed |= failed
-        return {'session_date': key[1], 'kind': key[2], 'state': 'failed', 'code': code, 'message': message}
+                retry_at = self.source_stamp(3600 if code == 'history_source_limited' else 600)
+                db.execute("""INSERT INTO history_source_state VALUES ('baostock',?,?)
+                    ON CONFLICT(source) DO UPDATE SET retry_at=excluded.retry_at,error=excluded.error
+                    WHERE history_source_state.retry_at < excluded.retry_at""", (retry_at, code))
+                retry_at, source_error = db.execute(
+                    "SELECT retry_at,error FROM history_source_state WHERE source='baostock'").fetchone()
+                self.source_pause = {'retry_at': retry_at, 'source_error': source_error}
+            due = self.source_pause['retry_at'] if code == COOLDOWN or failed else self.stamp(120)
+            db.execute('''UPDATE daily_check SET state=?,due_at=?,detail=?,attempts=attempts-?
+                          WHERE (observed_on,session_date,kind)=(?,?,?)''',
+                       (state, due, json.dumps({'code': code, 'message': message}), int(code == COOLDOWN), *key))
+        return {'session_date': key[1], 'kind': key[2], 'state': state, 'code': code, 'message': message}
 
     def _bao(self, kind, session):
-        with self.journal() as db:
-            paused = db.execute("SELECT retry_at FROM history_source_state WHERE source='baostock' AND retry_at>?",
-                                (self.stamp(),)).fetchone()
-        require(not paused, 'BaoStock 暂停请求，已保留待补范围。', 'history_source_cooldown')
+        self.source_pause = self.cooldown()
+        require(not self.source_pause, 'BaoStock 暂停请求，已保留待补范围。', COOLDOWN)
+        self.bao_requests += 1
         try:
             return baostock(kind, session)
         except LedgerError as exc:
             if exc.code not in ('history_source_timeout', 'history_source_failed'):
                 raise
             sleep(2)
+            self.source_pause = self.cooldown()
+            require(not self.source_pause, 'BaoStock 暂停请求，已保留待补范围。', COOLDOWN)
+            self.bao_requests += 1
             return baostock(kind, session)
 
     def check(self, key, *, verify_existing=True):
@@ -240,7 +288,7 @@ class Daily:
         observed, session, kind = key
         with self.journal() as db:
             saved = db.execute('SELECT state,detail FROM daily_check WHERE (observed_on,session_date,kind)=(?,?,?)', key).fetchone()
-            if saved and saved[0] in ('complete', 'partial'):
+            if saved and saved[0] in CHECKED:
                 return {'session_date': session, 'kind': kind, 'state': saved[0], **json.loads(saved[1]), 'reused': True}
             db.execute('''INSERT INTO daily_check(observed_on,session_date,kind,state,attempts) VALUES (?,?,?,'running',1)
                        ON CONFLICT(observed_on,session_date,kind) DO UPDATE SET state='running',attempts=attempts+1''', key)
@@ -287,13 +335,13 @@ class Daily:
                 return None
             previous = {s: (reason, candidate) for s, reason, candidate in db.execute(
                 'SELECT symbol,reason,candidate FROM daily_gap WHERE session_date=? AND kind=?', (session, kind))}
-            changes, gaps, positive, details = [], {}, set(), {}
+            changes, gaps, positive, details, preserved = [], {}, set(), {}, set()
             for security in sorted(names):
                 old, new = existing.get(security), bars.get(security)
-                if preserve_existing and old:
-                    positive.add(security)
+                if (scan_only or preserve_existing) and old:
+                    (preserved if security in previous else positive).add(security)
                     continue
-                if new and (not old or same_values(old, new) or comparable(old, new) and old['source'] != BAO):
+                if new and (not old or same_values(old, new) or comparable(old, new)):
                     positive.add(security)
                     if not old:
                         changes.append(new)
@@ -313,8 +361,6 @@ class Daily:
                     details[security] = {'old': observed_values(old), 'new': None, 'note': '数据源标记停牌，但库内已有行情'}
                 elif security in excused:
                     continue
-                elif old and scan_only:
-                    positive.add(security)
                 else:
                     gaps[security] = ('missing_bar' if old else 'source_absence_unconfirmed', '')
                     if old:
@@ -329,15 +375,16 @@ class Daily:
                     self.backend.record_bulk_halts(acceptable, session, raw, self.now)
             # Reload evidence for new exemptions and remove exemptions revoked by trades.
             _, verified = self.backend.daily_coverage(names - positive, session) if names - positive else ({}, {})
-            for security in names - positive - gaps.keys() - verified.keys():
+            for security in names - positive - gaps.keys() - preserved - verified.keys():
                 gaps[security] = ('source_absence_unconfirmed', '')
-            covered = (positive | verified.keys()) - gaps.keys()
+            open_gaps = gaps.keys() | preserved
+            covered = (positive | verified.keys()) - open_gaps
             if raw is not None and not preserve_existing and (len(bars.keys() & names) + len(suspended & names)) < len(names)*0.9:
                 # An entire missing market or a short result must be fetched as a cohort again.
                 state = 'failed'
             else:
-                state = 'failed' if self.reference_warning else 'partial' if gaps else 'complete'
-            progress(key, f'已写入 {len(changes)} 行，缺口 {len(gaps)}，更新核对记录')
+                state = 'failed' if self.reference_warning else 'partial' if open_gaps else 'complete'
+            progress(key, f'已写入 {len(changes)} 行，缺口 {len(open_gaps)}，更新核对记录')
             revision = self.backend.lake.snapshot()
             # A newly proven trade invalidates a whole-day exemption for every dataset.
             db.executemany(REOPEN_EXEMPTIONS, [(s, session) for s in positive])
@@ -372,33 +419,43 @@ class Daily:
                     WHERE c.dataset=batch.dataset AND c.symbol=batch.symbol AND c.session_date=? AND c.complete=1)''',
                 (session, session, session))
             detail = {'expected': len(names), 'covered': len(covered), 'written': len(changes),
-                      'gaps': len(gaps), 'invalid_rows': len(invalid & names), 'outside_directory': len((bars.keys() | suspended | invalid) - names),
+                      'gaps': len(open_gaps), 'invalid_rows': len(invalid & names), 'outside_directory': len((bars.keys() | suspended | invalid) - names),
                       'reference_warning': self.reference_warning, 'snapshot': revision}
             db.execute('''UPDATE daily_check SET state=?,due_at=?,snapshot=?,detail=?
                        WHERE (observed_on,session_date,kind)=(?,?,?)''',
                        (state, self.stamp(600) if state == 'failed' else '', revision, json.dumps(detail), *key))
-            if state == 'complete' and not observed.startswith('backfill:'):
-                db.execute("UPDATE daily_check SET state='complete',snapshot=?,detail=? WHERE session_date=? AND kind=? AND observed_on LIKE 'backfill:%' AND state='failed'",
-                           (revision, json.dumps(detail), session, kind))
+            if state in CHECKED and not observed.startswith('backfill:'):
+                db.execute("""UPDATE daily_check SET state=?,due_at='',snapshot=?,detail=?
+                              WHERE session_date=? AND kind=? AND observed_on LIKE 'backfill:%'
+                              AND state IN ('failed','pending')""",
+                           (state, revision, json.dumps(detail), session, kind))
             return {'session_date': session, 'kind': kind, 'state': state, **detail}
 
-    def daily(self, session=None, *, retry=False, preopen=False, maximum=12, phase=None, deferred=False):
+    def daily(self, session=None, *, retry=False, preopen=False, maximum=RETRY_BATCHES, phase=None, deferred=False):
         writable(self.root, self.config)
         self.reference()
         target = self.last_session(session, before_today=preopen)
+        self.recover_source_conflicts()
         if not retry or preopen:
             self.plan_daily(target)
         jobs = self._work(target, retry=retry or preopen)
         if phase:
             jobs = [job for job in jobs if (job[1] == target) == (phase == 'today')]
         results = []
-        deadline = monotonic() + 8*60
+        started = monotonic()
+        requests_before = self.bao_requests
+        deadline = started + 8*60
+        self.source_pause = self.cooldown() if jobs or retry else None
         for observed, date, kind, _ in jobs[:maximum]:
-            if self.source_failed or monotonic() >= deadline:
+            if self.source_pause or monotonic() >= deadline:
                 break
             results.append(self.check((observed, date, kind)))
-        if (retry or preopen) and monotonic() < deadline:
-            self.repair(target, maximum=min(50, max(12, maximum)), deferred=deferred)
+        if (retry or preopen) and not self.source_pause and monotonic() < deadline:
+            self.repair(target, maximum=min(50, max(RETRY_BATCHES, maximum)), deferred=deferred, deadline=deadline)
+        remaining = max(0, len(jobs) - sum(result['state'] in CHECKED for result in results))
+        stop = ('source_cooldown' if self.source_pause else 'deadline' if remaining and monotonic() >= deadline
+                else 'batch_limit' if remaining and len(results) == maximum
+                else 'pending_checks' if remaining else 'queue_drained')
         with self.journal() as db:
             detail = capacity_state(db)
             target_states = db.execute('''SELECT c.kind,c.state FROM daily_check c WHERE c.session_date=?
@@ -413,8 +470,52 @@ class Daily:
         return {**detail, 'target': target, 'complete': ok and (not preopen or factors_ready),
                 'target_daily_complete': ok, 'target_factors_complete': factors_ready,
                 'results': results, 'failed_batches': sum(r['state']=='failed' for r in results),
+                'daily_work': {'eligible': len(jobs), 'attempted': len(results),
+                               'remaining': remaining, 'stop_reason': stop,
+                               'baostock_requests': self.bao_requests - requests_before,
+                               'elapsed_seconds': round(monotonic() - started, 2)},
                 'review_complete': review_ok,
-                'continuation_needed': bool(len(jobs) > len(results) or detail['gaps']), **space(self.root, self.config)}
+                'continuation_needed': bool(remaining or detail['gaps']), **(self.source_pause or {}),
+                **space(self.root, self.config)}
+
+    def recover_source_conflicts(self):
+        """Re-evaluate stored pairs once and queue dates that need fresh evidence."""
+        with self.journal() as db:
+            if db.execute('PRAGMA user_version').fetchone()[0] >= SOURCE_CONFLICTS_REVIEWED:
+                return
+            rows = db.execute("""SELECT session_date,kind,symbol,candidate,detail FROM daily_gap
+                                 WHERE reason='source_conflict' ORDER BY session_date,kind""").fetchall()
+            for (session, kind), group in groupby(rows, key=lambda row: row[:2]):
+                equivalents = {}
+                needs_check = False
+                for _, _, security, candidate, payload in group:
+                    pair = recorded_conflict(payload, candidate)
+                    if pair is None:
+                        needs_check = True
+                    elif comparable(*pair):
+                        equivalents[security] = pair[0]
+                if equivalents:
+                    bars, _ = self.backend.daily_coverage(equivalents.keys(), session)
+                    resolved = sorted(security for security, old in equivalents.items()
+                                      if security in bars and bars[security]['source'] == old['source']
+                                      and same_values(bars[security], old))
+                    needs_check |= len(resolved) != len(equivalents)
+                    db.executemany('DELETE FROM daily_gap WHERE (session_date,kind,symbol)=(?,?,?)',
+                                   [(session, kind, security) for security in resolved])
+                    db.executemany("""INSERT INTO coverage(dataset,symbol,session_date,complete,reason)
+                        VALUES ('daily_bars',?,?,1,'') ON CONFLICT(dataset,symbol,session_date)
+                        DO UPDATE SET complete=1,reason='',gap_attempts=0""",
+                                   [(security, session) for security in resolved])
+                    if resolved:
+                        self._settle(db, session, kind)
+                if needs_check:
+                    previous = db.execute("""SELECT observed_on,state FROM daily_check WHERE session_date=? AND kind=?
+                        AND observed_on NOT LIKE 'backfill:%' ORDER BY observed_on DESC LIMIT 1""", (session, kind)).fetchone()
+                    if not previous or previous[1] in CHECKED:
+                        observed = (previous[0] if previous else session) + '~source-review'
+                        db.execute("""INSERT OR IGNORE INTO daily_check(observed_on,session_date,kind,state)
+                                      VALUES (?,?,?,'pending')""", (observed, session, kind))
+            db.execute(f'PRAGMA user_version={SOURCE_CONFLICTS_REVIEWED}')
 
     @contextmanager
     def readonly(self):
@@ -588,17 +689,21 @@ class Daily:
                 'expected': len(names), 'missing': sorted(set(names) - rows.keys()), 'output': str(path),
                 'complete': len(rows) == len(names)}
 
-    def repair(self, end, *, maximum, deferred=False):
+    def repair(self, end, *, maximum, deferred=False, deadline=float('inf')):
         """Retry exact outstanding keys. Only pending same-source revisions need another full response."""
         from .sync import source_message
 
+        deadline = min(deadline, monotonic() + 120)
         with self.journal() as db:
             revisions = db.execute("""SELECT DISTINCT session_date,kind FROM daily_gap
                 WHERE reason='pending_revision' AND due_at<=? AND session_date<=?
                 ORDER BY session_date DESC LIMIT ?""", (self.stamp(), end, min(maximum, 2))).fetchall()
         for session, kind in revisions:
-            if not self.source_failed:
-                self.check((f'{end}~{self.now.isoformat()}', session, kind))
+            if self.source_pause or monotonic() >= deadline:
+                return
+            self.check((f'{end}~{self.now.isoformat()}', session, kind))
+        if self.source_pause:
+            return
         with self.journal() as db:
             gaps = db.execute("""SELECT session_date,kind,symbol,reason,attempts,candidate FROM daily_gap
                 WHERE (due_at<>'' AND due_at<=? OR due_at='' AND ?) AND session_date<=? AND reason<>'pending_revision'
@@ -607,7 +712,6 @@ class Daily:
         groups = defaultdict(list)
         for session, kind, security, reason, attempts, digest in gaps:
             groups[session].append((kind, security, reason, attempts, digest))
-        deadline = monotonic() + 120
         for session, members in groups.items():
             for batch in batched(members, 12):
                 if monotonic() >= deadline:
@@ -781,37 +885,38 @@ class Daily:
         with self.journal() as db:
             db.execute('INSERT OR IGNORE INTO daily_backfill VALUES (?,?,?,?,?,?)',
                        (identifier, start, end, cursor, mode, self.stamp()))
+            todo = self.backfill_work(db, identifier, dates)
         if not apply:
             inventory = self.backend.backfill_inventory(start, end)
             return {'plan': identifier, 'start': start, 'end': end, 'mode': mode, 'trade_days': len(dates),
-                    'max_daily_requests': 2*sum(not cursor or d<cursor for d in dates),
+                    'dates_remaining': len(todo), 'max_daily_requests': sum(map(len, todo.values())),
                     'selected': [dates[0], dates[-1]], 'inventory': inventory, 'preview': True}
+        self.recover_source_conflicts()
         with self.journal() as db:
             db.execute('INSERT OR REPLACE INTO daily_backfill_active VALUES (?,?)', (identifier, self.stamp()))
-        todo = [d for d in reversed(dates) if not cursor or d<cursor]
+        self.source_pause = self.cooldown() if todo else None
         results = []
-        checked = 0
         deadline = monotonic() + (120 if background else 12*60)
-        for session in todo:
-            if checked+2>maximum or monotonic()>=deadline or self.source_failed:
+        for session, kinds in todo.items():
+            if len(results) + len(kinds) > maximum or monotonic() >= deadline or self.source_pause:
                 break
-            items = [self.check((f'backfill:{identifier}', session, kind), verify_existing=mode=='review') for kind in KINDS]
-            results.extend(items)
-            checked += 2
-            if any(r['state']=='busy' for r in items):
-                break
-            if any(r['state']=='failed' for r in items):
-                with self.journal() as db:
-                    db.executemany("""INSERT OR IGNORE INTO daily_check
-                        (observed_on,session_date,kind,state,due_at) VALUES (?,?,?,'pending',?)""",
-                        [(session, session, r['kind'], self.stamp(600)) for r in items if r['state']=='failed'])
-                if self.source_failed:
+            for kind in kinds:
+                if self.source_pause or monotonic() >= deadline:
                     break
-            with self.journal() as db:
-                db.execute("UPDATE daily_backfill SET cursor=? WHERE id=? AND (cursor='' OR cursor>?)", (session, identifier, session))
-                cursor = session
+                results.append(self.check((f'backfill:{identifier}', session, kind), verify_existing=mode=='review'))
+                if results[-1]['state'] not in CHECKED:
+                    break
+            if results and results[-1]['state'] not in CHECKED:
+                break
         with self.journal() as db:
-            dates_left = sum(not cursor or d<cursor for d in dates)
+            remaining = self.backfill_work(db, identifier, dates)
+            dates_left = len(remaining)
+            cursor = ''
+            for session in reversed(dates):
+                if session in remaining:
+                    break
+                cursor = session
+            db.execute('UPDATE daily_backfill SET cursor=? WHERE id=?', (cursor, identifier))
             owed = db.execute('SELECT COUNT(*) FROM daily_gap WHERE session_date BETWEEN ? AND ?', (start,end)).fetchone()[0]
             failed = db.execute("SELECT COUNT(*) FROM daily_check WHERE observed_on=? AND state='failed'", (f'backfill:{identifier}',)).fetchone()[0]
         factors_left = self.backfill_factors(identifier, start, end, maximum, deadline) if not dates_left else None
@@ -824,7 +929,14 @@ class Daily:
         return {'plan': identifier, 'start': start, 'end': end, 'mode': mode, 'cursor': cursor or None,
                 'dates_remaining': dates_left, 'factor_symbols_remaining': factors_left, 'gaps': owed,
                 'failed_batches': failed, 'results': results, 'complete': complete,
-                'continuation_needed': not complete}
+                'continuation_needed': not complete, **(self.source_pause or {})}
+
+    def backfill_work(self, db, plan, dates):
+        # Derive work from receipts, including failures a pre-0.2.6 cursor skipped.
+        checked = set(db.execute("""SELECT session_date,kind FROM daily_check WHERE observed_on=?
+                                    AND state IN ('complete','partial')""", (f'backfill:{plan}',)))
+        return {session: kinds for session in reversed(dates)
+                if (kinds := [kind for kind in KINDS if (session, kind) not in checked])}
 
     def resume_backfill(self):
         with self.journal() as db:
@@ -897,7 +1009,8 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
     from .sync import sync
 
     daily = Daily(backend, now)
-    budget = min(maximum, 100 if job=='factors' else 12) if maximum else (100 if job=='factors' else 12)
+    limit = 100 if job == 'factors' else RETRY_BATCHES
+    budget = min(maximum, limit) if maximum is not None else limit
     if job == 'snapshot':
         return daily.snapshot(session)
     if job == 'factors':
@@ -928,7 +1041,8 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
         return backend.maintain(retain_days=days, scheduled=scheduled)
     require(job in ('daily', 'review', 'retry', 'preopen', 'daily-all', 'daily-review', 'all', 'all-raw'), '未知历史任务。')
     phase = {'daily': 'today', 'review': 'review'}.get(job)
-    result = daily.daily(session, retry=job in ('retry', 'preopen'), preopen=job=='preopen', maximum=budget,
+    daily_budget = min(maximum, MANUAL_RETRY_LIMIT) if job == 'retry' and not scheduled and maximum is not None else budget
+    result = daily.daily(session, retry=job in ('retry', 'preopen'), preopen=job=='preopen', maximum=daily_budget,
                          phase=phase, deferred=deferred)
     if job in ('all', 'all-raw'):
         result['minute_sync'] = run(backend, now, job='minute', session=session, maximum=maximum, scheduled=scheduled)
@@ -949,6 +1063,6 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
             if backend.config.get('minute_symbols'):
                 result['minute_retry'] = sync(backend, backend.config,
                     {'scheduled': scheduled, 'retry_only': True, '_datasets': ['minute_bars'], 'max_batches': budget}, now)
-            if scheduled and not daily.source_failed:
+            if scheduled and not daily.source_pause:
                 result['backfill'] = daily.resume_backfill()
     return result
