@@ -18,7 +18,7 @@
 
 ## 同步与维护
 
-历史组件未安装时按 [组件流程](components.md) 处理。查看 `data history status` 的 `daily_sync`、`verified_through`、分组检查和因子结果。需要判断服务端是否已出数时用 `data history doctor --probe`。已有回刷计划按计划 ID 续跑。
+历史组件未安装时按 [组件流程](components.md) 处理。用 `data history status` 查看分组检查和因子结果，用 `data history report` 查看完整度、缺口数和未核对日期。需要判断服务端是否已出数时用 `data history doctor --probe`。已有回刷计划按计划 ID 续跑。
 
 | 请求 | 手动命令 |
 | --- | --- |
@@ -36,6 +36,8 @@
 全市场三年回刷用 `data history backfill` 预览并生成 ID。明确要求执行后用 `data history backfill --plan PLAN_ID --apply --max-batches N`，按 `continuation_needed` 和缺口状态续跑。用户明确要逐日核对全部存量时，创建计划时加 `--full-review`。
 
 日线和因子按交易日采集，`data sync` 不再接受逐证券的日线或因子同步；回刷某段日期用 `data history backfill --start --end`（先预览，再 `--apply`）。`--security`、日期和 `--completed-only` 只用于 `--period 1m`。新日期任务使用 `history run retry`，用户要求复核暂缓项时加 `--include-deferred`。已确认的停牌或无竞价成交按证据免除。其余缺口每类自动重试 3 次后保留最终原因，仍显示。
+
+点名重试日线用 `data history retry-cell --security SYMBOL --session YYYY-MM-DD`，可处理 `final`。补录已有来源的未复权日线用 `data history fill-cell`，提供开高低收、量（股或份）、额（元）及来源。已有行情与输入不同时，向用户展示两侧值，明确确认后才使用 `--replace`。
 
 查看完整度用 `data history report`（默认近三年）；按类别统计缺口用 `data history gaps --summary`；列出具体格子用 `data history gaps --reason R --state final --limit N`，翻页时传上一页的 `next_cursor`。`gaps` 给出证券、日期、原因、重试次数和两个来源的 OHLCV 值。新成交证据会撤销跨日线／分钟／因子的整日豁免。
 

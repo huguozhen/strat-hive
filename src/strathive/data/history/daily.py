@@ -13,7 +13,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from strathive.core.rules import LedgerError, SHANGHAI, require
-from .bars import day, number, vendor_symbol, window
+from .bars import day, normalize, number, symbol, vendor_symbol, window
 from .daily_sources import BAO, KINDS, VALUE_FIELDS, baostock, event_symbols, parse_daily, sina_snapshot
 from .maintenance import staged_response_name
 from .sync import Journal, space, writable, writer
@@ -119,21 +119,7 @@ def capacity_state(db):
       FROM daily_check WHERE substr(observed_on,1,10)=? AND observed_on=(SELECT MAX(d.observed_on) FROM daily_check d WHERE d.session_date=daily_check.session_date AND d.kind=daily_check.kind AND d.observed_on NOT LIKE 'backfill:%') ORDER BY session_date DESC, kind''', (latest,))]
     for row in checks:
         row['detail'] = json.loads(row['detail'])
-    # A later complete date does not hide a known earlier daily hole.
-    verified = db.execute('''
-      WITH newest AS (
-        SELECT session_date,kind,MAX(observed_on) AS seen FROM daily_check
-        WHERE observed_on NOT LIKE 'backfill:%' GROUP BY session_date,kind
-      ), days AS (
-        SELECT c.session_date,COUNT(*) AS kinds,SUM(c.state='complete') AS ready
-        FROM newest n JOIN daily_check c ON (c.session_date,c.kind,c.observed_on)=(n.session_date,n.kind,n.seen)
-        GROUP BY c.session_date
-      )
-      SELECT MAX(session_date) FROM days WHERE kinds=2 AND ready=2
-      AND (session_date < (SELECT MIN(session_date) FROM days WHERE kinds<2 OR ready<2)
-           OR NOT EXISTS (SELECT 1 FROM days WHERE kinds<2 OR ready<2))
-    ''').fetchone()[0]
-    return {'collector': BAO, 'verified_through': verified, 'latest_run': latest, 'checks': checks,
+    return {'collector': BAO, 'latest_run': latest, 'checks': checks,
             'gaps': dict(db.execute('SELECT reason,COUNT(*) FROM daily_gap GROUP BY reason')),
             'gaps_final': dict(db.execute("SELECT reason,COUNT(*) FROM daily_gap WHERE due_at='' GROUP BY reason")),
             'gap_sample': [dict(row) for row in db.execute('''
@@ -218,24 +204,29 @@ class Daily:
                            [(session, session, kind) for session in missed if session != previous for kind in KINDS])
         return dates
 
-    def _work(self, end, *, retry=False):
+    def _work(self, end, *, retry=False, include_waiting=False):
         with self.journal() as db:
             query = '''
                 SELECT c.observed_on,c.session_date,c.kind,c.state
                 FROM daily_check c WHERE c.state IN ('pending','running','failed')
-                AND (c.state='running' OR c.due_at<=?) AND c.session_date<=?
+                AND c.session_date<=?
                 AND c.observed_on NOT LIKE 'backfill:%'
                 AND c.observed_on=(SELECT MAX(n.observed_on) FROM daily_check n
                     WHERE n.session_date=c.session_date AND n.kind=c.kind AND n.observed_on NOT LIKE 'backfill:%')
             '''
+            params = [end]
+            if not include_waiting:
+                query += " AND (c.state='running' OR c.due_at<=?)"
+                params.append(self.stamp())
             if not retry:
                 query += ' AND substr(c.observed_on,1,10)=?'
+                params.append(end)
             query += ' ORDER BY (c.session_date=?) DESC'
             if retry:
                 query += """, EXISTS(SELECT 1 FROM daily_check n WHERE n.session_date=c.session_date
                     AND n.kind=c.kind AND n.state IN ('complete','partial'))"""
             query += ', c.session_date DESC, c.kind DESC'
-            params = (self.stamp(), end, *((end,) if not retry else ()), end)
+            params.append(end)
             return db.execute(query, params).fetchall()
 
     def source_stamp(self, seconds=0):
@@ -340,24 +331,27 @@ class Daily:
         with self.journal() as db:
             # When recovery races another job, compare to the latest committed rows under the writer lock.
             existing, excused = self.backend.daily_coverage(names, session)
-            if scan_only and names - existing.keys() - excused.keys():
-                return None
-            previous = {s: (reason, candidate) for s, reason, candidate in db.execute(
-                'SELECT symbol,reason,candidate FROM daily_gap WHERE session_date=? AND kind=?', (session, kind))}
+            previous = {s: (reason, candidate, due_at) for s, reason, candidate, due_at in db.execute(
+                'SELECT symbol,reason,candidate,due_at FROM daily_gap WHERE session_date=? AND kind=?', (session, kind))}
+            if scan_only:
+                final = {security for security, (_, _, due_at) in previous.items() if due_at == ''}
+                if names - existing.keys() - excused.keys() - final:
+                    return None
             changes, gaps, positive, details, preserved = [], {}, set(), {}, set()
             for security in sorted(names):
                 old, new = existing.get(security), bars.get(security)
-                if (scan_only or preserve_existing) and old:
-                    (preserved if security in previous else positive).add(security)
-                    continue
                 if new and (not old or same_values(old, new) or comparable(old, new)):
                     positive.add(security)
                     if not old:
                         changes.append(new)
                     continue
+                if (scan_only or preserve_existing) and old:
+                    (preserved if security in previous else positive).add(security)
+                    continue
                 if new and old:
                     digest = fingerprint(new)
-                    if old['source'] == BAO and previous.get(security) == ('pending_revision', digest):
+                    reason, candidate, due_at = previous.get(security, (None, None, None))
+                    if old['source'] == BAO and reason == 'pending_revision' and candidate == digest and due_at:
                         positive.add(security)
                         changes.append({**new, 'pre_close': new['pre_close'] or old.get('pre_close')})
                     else:
@@ -370,6 +364,8 @@ class Daily:
                     details[security] = {'old': observed_values(old), 'new': None, 'note': '数据源标记停牌，但库内已有行情'}
                 elif security in excused:
                     continue
+                elif security in previous and previous[security][2] == '':
+                    preserved.add(security)
                 else:
                     gaps[security] = ('missing_bar' if old else 'source_absence_unconfirmed', '')
                     if old:
@@ -406,9 +402,11 @@ class Daily:
             db.executemany('''INSERT INTO daily_gap(session_date,kind,symbol,reason,due_at,candidate,detail) VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(session_date,kind,symbol) DO UPDATE SET
                 reason=excluded.reason,candidate=excluded.candidate,detail=excluded.detail,
-                attempts=CASE WHEN daily_gap.reason=excluded.reason AND daily_gap.candidate=excluded.candidate
+                attempts=CASE WHEN daily_gap.due_at='' OR
+                    (daily_gap.reason=excluded.reason AND daily_gap.candidate=excluded.candidate)
                     THEN daily_gap.attempts ELSE 0 END,
-                due_at=CASE WHEN daily_gap.reason=excluded.reason AND daily_gap.candidate=excluded.candidate
+                due_at=CASE WHEN daily_gap.due_at='' OR
+                    (daily_gap.reason=excluded.reason AND daily_gap.candidate=excluded.candidate)
                     THEN daily_gap.due_at ELSE excluded.due_at END''',
                 [(session, kind, s, reason, self.stamp(120 if reason == 'pending_revision' else 0), candidate,
                   json.dumps(details[s], ensure_ascii=False) if s in details else '')
@@ -469,6 +467,8 @@ class Daily:
                 else 'pending_checks' if remaining else 'queue_drained')
         with self.journal() as db:
             detail = capacity_state(db)
+            retrying_gaps = db.execute("SELECT 1 FROM daily_gap WHERE session_date<=? AND due_at<>'' LIMIT 1",
+                                       (target,)).fetchone()
             target_states = db.execute('''SELECT c.kind,c.state FROM daily_check c WHERE c.session_date=?
               AND c.observed_on=(SELECT MAX(n.observed_on) FROM daily_check n WHERE n.kind=c.kind AND n.session_date=c.session_date
                AND n.observed_on NOT LIKE 'backfill:%')''', (target,)).fetchall()
@@ -478,6 +478,9 @@ class Daily:
             review_ok = bool(checked) and all(r['state']=='complete' for r in checked)
             if phase == 'review':
                 ok = review_ok
+        waiting = self._work(target, retry=retry or preopen, include_waiting=True)
+        if phase:
+            waiting = [job for job in waiting if (job[1] == target) == (phase == 'today')]
         return {**detail, 'target': target, 'complete': ok and (not preopen or factors_ready),
                 'target_daily_complete': ok, 'target_factors_complete': factors_ready,
                 'results': results, 'failed_batches': sum(r['state']=='failed' for r in results),
@@ -487,31 +490,36 @@ class Daily:
                                'time_budget_seconds': time_budget_seconds,
                                'elapsed_seconds': round(monotonic() - started, 2)},
                 'review_complete': review_ok,
-                'continuation_needed': bool(remaining or detail['gaps']), **(self.source_pause or {}),
+                'continuation_needed': bool(waiting or retrying_gaps), **(self.source_pause or {}),
                 **space(self.root, self.config)}
 
     def recover_source_conflicts(self):
         """Re-evaluate stored pairs once and queue dates that need fresh evidence."""
         with self.journal() as db:
+            # A v0.2.8 upgrade could queue a date solely to retry a final gap.
+            db.execute("""DELETE FROM daily_check AS c
+                WHERE c.observed_on LIKE '%~source-review' AND c.state IN ('pending','failed')
+                AND NOT EXISTS (SELECT 1 FROM daily_gap g
+                    WHERE (g.session_date,g.kind)=(c.session_date,c.kind) AND g.due_at<>'')""")
             if db.execute('PRAGMA user_version').fetchone()[0] >= SOURCE_CONFLICTS_REVIEWED:
                 return
-            rows = db.execute("""SELECT session_date,kind,symbol,candidate,detail FROM daily_gap
+            rows = db.execute("""SELECT session_date,kind,symbol,candidate,detail,due_at FROM daily_gap
                                  WHERE reason='source_conflict' ORDER BY session_date,kind""").fetchall()
             for (session, kind), group in groupby(rows, key=lambda row: row[:2]):
                 equivalents = {}
                 needs_check = False
-                for _, _, security, candidate, payload in group:
+                for _, _, security, candidate, payload, due_at in group:
                     pair = recorded_conflict(payload, candidate)
                     if pair is None:
-                        needs_check = True
+                        needs_check |= bool(due_at)
                     elif comparable(*pair):
-                        equivalents[security] = pair[0]
+                        equivalents[security] = (pair[0], due_at)
                 if equivalents:
                     bars, _ = self.backend.daily_coverage(equivalents.keys(), session)
-                    resolved = sorted(security for security, old in equivalents.items()
+                    resolved = {security for security, (old, _) in equivalents.items()
                                       if security in bars and bars[security]['source'] == old['source']
-                                      and same_values(bars[security], old))
-                    needs_check |= len(resolved) != len(equivalents)
+                                      and same_values(bars[security], old)}
+                    needs_check |= any(equivalents[security][1] for security in equivalents.keys() - resolved)
                     db.executemany('DELETE FROM daily_gap WHERE (session_date,kind,symbol)=(?,?,?)',
                                    [(session, kind, security) for security in resolved])
                     db.executemany("""INSERT INTO coverage(dataset,symbol,session_date,complete,reason)
@@ -701,6 +709,91 @@ class Daily:
                 'expected': len(names), 'missing': sorted(set(names) - rows.keys()), 'output': str(path),
                 'complete': len(rows) == len(names)}
 
+    def cell_key(self, security, session):
+        security = symbol(security)
+        self.last_session(session)
+        kind = self.backend.daily_universe(session).get(security)
+        require(kind in KINDS, '该证券不在指定交易日的日线目录范围内。')
+        return session, kind, security
+
+    def retry_cell(self, *, security, session):
+        session, kind, security = self.cell_key(security, session)
+        key = (session, kind, security)
+        result = {'session_date': session, 'kind': kind, 'symbol': security}
+        with writer(self.root, name=f'history-date-{session}-{kind}'):
+            existing, excused = self.backend.daily_coverage({security}, session)
+            candidate, error = None, None
+            try:
+                if not existing and not excused:
+                    self.backend.prefetch_daily_evidence(security, session)
+                    _, excused = self.backend.daily_coverage({security}, session)
+                if not excused:
+                    candidate = self.backend.repair_daily([security], session).get(security)
+                    if candidate and not number(candidate['volume']):
+                        candidate = None
+            except Exception as exc:
+                error = {'code': getattr(exc, 'code', 'history_source_failed'), 'message': str(exc)}
+            with self.journal() as db:
+                saved = db.execute("""SELECT reason,due_at FROM daily_gap
+                    WHERE (session_date,kind,symbol)=(?,?,?)""", key).fetchone()
+                existing, excused = self.backend.daily_coverage({security}, session)
+                old = existing.get(security)
+                reason = excused.get(security) if candidate is None else None
+                if reason:
+                    self.resolve_cells(db, session, [(kind, security, reason)])
+                    return {**result, 'state': 'not_expected', 'complete': True, 'written': 0, 'reason': reason}
+                if candidate and not old:
+                    self.backend.put('daily_bars', self.backend.pl.DataFrame([candidate]),
+                                     message=f'daily-retry-cell:{session}:{security}')
+                    self.resolve_cells(db, session, [(kind, security, '')])
+                    return {**result, 'state': 'complete', 'complete': True, 'written': 1}
+                if candidate and old:
+                    matches = same_values(old, candidate) or comparable(old, candidate)
+                    if matches and (not saved or saved[0] not in ('source_conflict', 'conflicting_evidence', 'pending_revision')
+                                    or old['source'] != candidate['source'] and saved[0] == 'source_conflict'):
+                        self.resolve_cells(db, session, [(kind, security, '')])
+                        return {**result, 'state': 'complete', 'complete': True, 'written': 0}
+                    if not matches:
+                        detail = {'old': observed_values(old), 'new': observed_values(candidate)}
+                        if not saved:
+                            db.execute("""INSERT INTO daily_gap(session_date,kind,symbol,reason,detail)
+                                          VALUES (?,?,?,'source_conflict',?)""",
+                                       (*key, json.dumps(detail, ensure_ascii=False)))
+                            self._settle(db, session, kind, include_complete=True)
+                        return {**result, **detail, 'state': 'retrying' if saved and saved[1] else 'final',
+                                'reason': 'source_conflict', 'complete': False, 'written': 0}
+                return {**result, 'state': ('retrying' if saved[1] else 'final') if saved else 'unconfirmed',
+                        'reason': saved[0] if saved else 'source_absence_unconfirmed',
+                        'complete': False, 'written': 0, **(error or {})}
+
+    def fill_cell(self, *, security, session, values, source, replace=False):
+        session, kind, security = self.cell_key(security, session)
+        source = source.strip()
+        require(bool(source), '请提供人工补录的数据来源。')
+        row = {'symbol': vendor_symbol(security), 'trade_date': day(session),
+               **{name: values[name] for name in VALUE_FIELDS},
+               'volume_unit': 'units' if kind == 'etf' else 'shares', 'source': f'manual:{source}',
+               'fetched_at': self.now, 'data_version': 'v1'}
+        checked = normalize(row, '1d', None)
+        require(checked['volume'] > 0, '人工补录须提供有成交的日线，停牌或无竞价请用证据核对。')
+        row.update({name: checked[name] for name in VALUE_FIELDS})
+        result = {'session_date': session, 'kind': kind, 'symbol': security}
+        with writer(self.root, name=f'history-date-{session}-{kind}'), self.journal() as db:
+            existing, _ = self.backend.daily_coverage({security}, session)
+            old = existing.get(security)
+            changed = not old or not same_values(old, row)
+            if old and changed and not replace:
+                return {**result, 'state': 'conflict', 'complete': False, 'written': 0,
+                        'old': observed_values(old), 'new': observed_values(row),
+                        'message': '已有行情与输入不同。核对两侧行情后可用 --replace 确认更正。'}
+            if changed:
+                row['pre_close'] = old.get('pre_close') if old else None
+                self.backend.put('daily_bars', self.backend.pl.DataFrame([row]),
+                                 message=f'daily-fill-cell:{session}:{security}')
+            self.resolve_cells(db, session, [(kind, security, '')])
+            return {**result, 'state': 'complete', 'complete': True, 'written': int(changed),
+                    'snapshot': self.backend.lake.snapshot(), 'source': row['source'] if changed else old['source']}
+
     def repair(self, end, *, maximum, deferred=False, deadline=float('inf')):
         """Retry exact outstanding keys. Only pending same-source revisions need another full response."""
         from .sync import source_message
@@ -708,8 +801,8 @@ class Daily:
         deadline = min(deadline, monotonic() + 120)
         with self.journal() as db:
             revisions = db.execute("""SELECT DISTINCT session_date,kind FROM daily_gap
-                WHERE reason='pending_revision' AND due_at<=? AND session_date<=?
-                ORDER BY session_date DESC LIMIT ?""", (self.stamp(), end, min(maximum, 2))).fetchall()
+                WHERE reason='pending_revision' AND (due_at<>'' AND due_at<=? OR due_at='' AND ?) AND session_date<=?
+                ORDER BY session_date DESC LIMIT ?""", (self.stamp(), deferred, end, min(maximum, 2))).fetchall()
         for session, kind in revisions:
             if self.source_pause or monotonic() >= deadline:
                 return
@@ -717,20 +810,26 @@ class Daily:
         if self.source_pause:
             return
         with self.journal() as db:
-            gaps = db.execute("""SELECT session_date,kind,symbol,reason,attempts,candidate FROM daily_gap
+            gaps = db.execute("""SELECT session_date,kind,symbol,reason,attempts,candidate,due_at FROM daily_gap
                 WHERE (due_at<>'' AND due_at<=? OR due_at='' AND ?) AND session_date<=? AND reason<>'pending_revision'
                 ORDER BY (session_date=?) DESC, due_at, session_date LIMIT ?""",
                 (self.stamp(), deferred, end, end, maximum)).fetchall()
         groups = defaultdict(list)
-        for session, kind, security, reason, attempts, digest in gaps:
-            groups[session].append((kind, security, reason, attempts, digest))
+        for session, *cell in gaps:
+            groups[session].append(tuple(cell))
+        current_cells = """SELECT kind,symbol,reason,attempts,candidate,due_at FROM daily_gap WHERE session_date=?"""
         for session, members in groups.items():
             for batch in batched(members, 12):
                 if monotonic() >= deadline:
                     return
+                with self.journal() as db:
+                    current = set(db.execute(current_cells, (session,)))
+                batch = [cell for cell in batch if cell in current]
+                if not batch:
+                    continue
                 names = {member[1] for member in batch}
                 old, excused = self.backend.daily_coverage(names, session)
-                for _, security, reason, _, _ in batch:
+                for _, security, reason, *_ in batch:
                     if monotonic() >= deadline:
                         break
                     if security not in old and security not in excused and reason != 'source_conflict':
@@ -743,10 +842,14 @@ class Daily:
                 except Exception as exc:
                     bars, source_error = {}, source_message(exc)
                 with self.journal() as db:
+                    current = set(db.execute(current_cells, (session,)))
                     old, excused = self.backend.daily_coverage(names, session)
                     changed = []
                     covered = []
-                    for kind, security, reason, attempts, digest in batch:
+                    for cell in batch:
+                        if cell not in current:
+                            continue
+                        kind, security, reason, attempts, digest, due_at = cell
                         candidate = bars.get(security)
                         if security in excused and not candidate:
                             covered.append((kind, security, excused[security]))
@@ -758,27 +861,32 @@ class Daily:
                         else:
                             used = attempts + int(not source_error)
                             # Every reason stops after the retry limit and keeps its final reason.
-                            due = ('' if used >= self.config.get('gap_retry_limit', 3)
+                            due = ('' if not due_at or used >= self.config.get('gap_retry_limit', 3)
                                    else self.stamp(7*86400 if used >= 3 else 86400 if used else 1800))
                             db.execute('UPDATE daily_gap SET attempts=?,due_at=? WHERE (session_date,kind,symbol)=(?,?,?)',
                                        (used, due, session, kind, security))
                     if changed:
                         self.backend.put('daily_bars', self.backend.pl.DataFrame(changed),
                                          message=f'daily-repair:{session}')
-                    for kind, security, reason in covered:
-                        db.execute('DELETE FROM daily_gap WHERE (session_date,kind,symbol)=(?,?,?)', (session, kind, security))
-                        db.execute("""INSERT INTO coverage(dataset,symbol,session_date,complete,reason)
-                           VALUES ('daily_bars',?,?,1,?) ON CONFLICT(dataset,symbol,session_date)
-                           DO UPDATE SET complete=1,reason=excluded.reason,gap_attempts=0""", (security, session, reason))
-                    for kind in {item[0] for item in covered}:
-                        self._settle(db, session, kind)
+                    self.resolve_cells(db, session, covered)
 
-    def _settle(self, db, session, kind):
+    def resolve_cells(self, db, session, covered):
+        for kind, security, reason in covered:
+            if not reason:
+                db.execute(REOPEN_EXEMPTIONS, (security, session))
+            db.execute('DELETE FROM daily_gap WHERE (session_date,kind,symbol)=(?,?,?)', (session, kind, security))
+            db.execute("""INSERT INTO coverage(dataset,symbol,session_date,complete,reason)
+                       VALUES ('daily_bars',?,?,1,?) ON CONFLICT(dataset,symbol,session_date)
+                       DO UPDATE SET complete=1,reason=excluded.reason,gap_attempts=0""", (security, session, reason))
+        for kind in {item[0] for item in covered}:
+            self._settle(db, session, kind)
+
+    def _settle(self, db, session, kind, *, include_complete=False):
         remaining = db.execute('SELECT COUNT(*) FROM daily_gap WHERE session_date=? AND kind=?',
                                (session, kind)).fetchone()[0]
         for observed, state, payload in db.execute('SELECT observed_on,state,detail FROM daily_check WHERE session_date=? AND kind=?',
                                                    (session, kind)).fetchall():
-            if state != 'partial':
+            if state != 'partial' and not (include_complete and state == 'complete'):
                 continue
             detail = json.loads(payload)
             if detail.get('reference_warning'):
@@ -929,19 +1037,21 @@ class Daily:
                     break
                 cursor = session
             db.execute('UPDATE daily_backfill SET cursor=? WHERE id=?', (cursor, identifier))
-            owed = db.execute('SELECT COUNT(*) FROM daily_gap WHERE session_date BETWEEN ? AND ?', (start,end)).fetchone()[0]
+            owed, retrying = db.execute("""SELECT COUNT(*),COUNT(NULLIF(due_at,''))
+                FROM daily_gap WHERE session_date BETWEEN ? AND ?""", (start, end)).fetchone()
             failed = db.execute("SELECT COUNT(*) FROM daily_check WHERE observed_on=? AND state='failed'", (f'backfill:{identifier}',)).fetchone()[0]
         factors_left = self.backfill_factors(identifier, start, end, maximum, deadline) if not dates_left else None
         if not dates_left and not failed:
             self.adopt_legacy(identifier, start, end, factors=not factors_left)
         complete = not (dates_left or owed or failed or factors_left)
-        if complete:
+        continuation = bool(dates_left or retrying or failed or factors_left)
+        if not continuation:
             with self.journal() as db:
                 db.execute('DELETE FROM daily_backfill_active WHERE plan_id=?', (identifier,))
         return {'plan': identifier, 'start': start, 'end': end, 'mode': mode, 'cursor': cursor or None,
                 'dates_remaining': dates_left, 'factor_symbols_remaining': factors_left, 'gaps': owed,
                 'failed_batches': failed, 'results': results, 'complete': complete,
-                'continuation_needed': not complete, **(self.source_pause or {})}
+                'continuation_needed': continuation, **(self.source_pause or {})}
 
     def backfill_work(self, db, plan, dates):
         # Derive work from receipts, including failures a pre-0.2.6 cursor skipped.
@@ -1021,6 +1131,7 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
         time_budget_minutes=None):
     from .sync import sync
 
+    require(not deferred or job == 'retry' and not scheduled, '仅手动 retry 支持 --include-deferred。')
     if time_budget_minutes is not None:
         require(job == 'retry' and not scheduled, '仅手动 retry 支持 --time-budget-minutes。')
         require(type(time_budget_minutes) is int and 1 <= time_budget_minutes <= MANUAL_RETRY_MAX_MINUTES,
@@ -1074,8 +1185,7 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
             result['complete'] = bool(result['target_daily_complete'] and result['target_factors_complete'])
             earlier = sorted(r['session_date'] for r in result.get('checks', [])
                              if r['session_date'] < target and r['state'] != 'complete')
-            result['warnings'] = {'verified_through': result.get('verified_through'),
-                                  'earlier_open_dates': sorted(set(earlier))}
+            result['warnings'] = {'earlier_open_dates': sorted(set(earlier))}
         else:
             if backend.config.get('minute_symbols'):
                 result['minute_retry'] = sync(backend, backend.config,

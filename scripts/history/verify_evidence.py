@@ -7,7 +7,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from strathive.data.history.daily import BAO, Daily, capacity_state, fingerprint, observed_values
+from strathive.data.history.daily import BAO, Daily, fingerprint, observed_values
 from strathive.data.history.evidence import Collector
 from strathive.data.history.sync import Journal, sync
 from strathive.data.history.worker import Backend, verify_version
@@ -41,10 +41,29 @@ def verify_conflict_upgrade(backend, pl):
     daily.recover_source_conflicts()
     assert daily.gaps(summary=True)['total'] == 0
     with daily.journal() as db:
-        assert capacity_state(db)['verified_through'] == session
+        assert db.execute("SELECT state FROM daily_check WHERE session_date=? AND kind='stock'",
+                          (session,)).fetchone() == ('complete',)
     assert backend.lake.snapshot() == snapshot
     bars, _ = backend.daily_coverage({security}, session)
     assert observed_values(bars[security]) == old
+
+
+def verify_manual_fill(backend):
+    session, security = DATES[-1], 'SZ.000002'
+    daily = Daily(backend, NOW)
+    with daily.journal() as db:
+        db.execute("""INSERT INTO daily_gap(session_date,kind,symbol,reason)
+                      VALUES (?,'stock',?,'source_absence_unconfirmed')""", (session, security))
+    options = {'security': security, 'session': session, 'source': 'offline verification',
+               'values': {'open': '2.00', 'high': '2.06', 'low': '1.98',
+                          'close': '2.01', 'volume': '100', 'amount': '201.00'}}
+    with patch.object(backend, 'daily_universe', return_value={security: 'stock'}):
+        filled = daily.fill_cell(**options)
+        assert filled['written'] == 1 and daily.fill_cell(**options)['written'] == 0
+    assert daily.gaps(security=security)['total'] == 0
+    bars, _ = backend.daily_coverage({security}, session)
+    assert observed_values(bars[security])['source'] == 'manual:offline verification'
+    assert backend.lake.snapshot() == filled['snapshot']
 
 
 def main():
@@ -182,12 +201,13 @@ def main():
         assert all(receipt['not_expected'][0]['state'] == 'no_print' and receipt['revision'] > before_repair
                    for receipt in repaired.values()), repaired
         verify_conflict_upgrade(backend, pl)
+        verify_manual_fill(backend)
         print(json.dumps({**version, 'fixture': 'synthetic_offline_only', 'checks': [
             'historical_receipt_reassessment', 'stock_halt', 'fund_no_auction_print', 'source_parser_identity',
             'snapshot_consistency', 'no_fake_bars', 'weekly_aggregation', 'partial_week', 'strict_adjustment',
             'minute_exemption', 'evidence_cache', 'journal_reconciliation', 'actual_trade_veto', 'proof_integrity',
             'szse_report_parser', 'rounded_volume_positive_amount', 'batch_receipts_repin_after_evidence',
-            'v027_source_conflict_recovery'],
+            'v027_source_conflict_recovery', 'manual_daily_cell_fill'],
             'source_calls': len(requests)}, ensure_ascii=False))
 
 

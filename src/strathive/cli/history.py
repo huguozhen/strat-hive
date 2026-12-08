@@ -191,6 +191,30 @@ def install(data, output):
         if result.get('failed_batches'):
             raise typer.Exit(1)
 
+    @history.command('retry-cell')
+    def retry_cell(security: str = typer.Option(...), session: str = typer.Option(...)):
+        """仅重试指定证券和交易日的日线，可手动复核 final 缺口。"""
+        result = History().call('retry_cell', request={'security': symbol(security), 'session': session})
+        output(result)
+        if not result['complete']:
+            raise typer.Exit(1)
+
+    @history.command('fill-cell')
+    def fill_cell(security: str = typer.Option(...), session: str = typer.Option(...),
+                  open_price: str = typer.Option(..., '--open'), high: str = typer.Option(...),
+                  low: str = typer.Option(...), close: str = typer.Option(...),
+                  volume: str = typer.Option(..., help='股或基金份额，整数。'),
+                  amount: str = typer.Option(..., help='成交额，人民币元。'),
+                  source: str = typer.Option(..., help='数据来源，例如已核对的交易所文件。'),
+                  replace: bool = typer.Option(False, '--replace', help='确认用输入行情更正已有值。')):
+        """录入一根已确认的未复权日线。"""
+        values = {'open': open_price, 'high': high, 'low': low, 'close': close, 'volume': volume, 'amount': amount}
+        result = History().call('fill_cell', request={'security': symbol(security), 'session': session,
+                                                    'values': values, 'source': source, 'replace': replace})
+        output(result)
+        if not result['complete']:
+            raise typer.Exit(1)
+
     @history.command('clear-minute-list')
     def clear_minute_list():
         values = settings.settings()

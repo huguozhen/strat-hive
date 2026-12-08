@@ -110,7 +110,7 @@ def test_schedule_today_first_review_reads_previous_four_and_is_idempotent(upstr
     assert today['complete'] and not today['review_complete']
     assert [name for name, _ in calls] == ['stock', 'etf']
     review = daily.run(backend, NOW, job='review')
-    assert review['review_complete'] and review['verified_through'] == DATES[-1]
+    assert review['review_complete'] and 'verified_through' not in review
     assert len(calls) == 10
     assert {d for _, d in calls} == set(DATES[-5:])
     daily.run(backend, NOW, job='daily')
@@ -430,7 +430,7 @@ def test_preopen_gate_is_the_target_day_and_exit_code_follows(upstream, monkeypa
         db.execute("UPDATE daily_check SET state='failed',due_at='9999' WHERE session_date=? AND kind='stock'", (DATES[-3],))
     ready = daily.run(backend, NOW, job='preopen')
     assert ready['complete'] and ready['warnings']['earlier_open_dates'] == [DATES[-3]]
-    assert ready['warnings']['verified_through'] != DATES[-1]
+    assert ready['warnings'] == {'earlier_open_dates': [DATES[-3]]}
     monkeypatch.setattr(History, 'call', lambda self, action, **kw: ready)
     assert CliRunner().invoke(app, ['data', 'history', 'run', 'preopen']).exit_code == 0
     monkeypatch.setattr(History, 'call', lambda self, action, **kw: {**ready, 'complete': False})
@@ -578,7 +578,7 @@ def test_upgrade_settles_rounding_gaps_and_queues_only_missing_evidence(upstream
          json.dumps({'old': old, 'new': new})),
         (last, 'stock', STOCK, 'source_conflict', 0, data.stamp(), daily.fingerprint(different_price),
          json.dumps({'old': old, 'new': different_price})),
-        (last, 'etf', ETF, 'source_conflict', 3, '', daily.fingerprint(new), ''),
+        (last, 'etf', ETF, 'source_conflict', 2, data.stamp(), daily.fingerprint(new), ''),
     ])
     data.recover_source_conflicts()
     data.recover_source_conflicts()
@@ -589,8 +589,7 @@ def test_upgrade_settles_rounding_gaps_and_queues_only_missing_evidence(upstream
         assert db.execute('PRAGMA user_version').fetchone()[0] == 4
         assert db.execute("SELECT complete FROM coverage WHERE session_date=? AND symbol=?",
                           (first, STOCK)).fetchone() == (1,)
-        status = daily.capacity_state(db)
-    assert status['verified_through'] == first
+        assert db.execute("SELECT state FROM daily_check WHERE session_date=? AND kind='stock'", (first,)).fetchone() == ('complete',)
     assert [(job[1], job[2]) for job in data._work(last, retry=True)] == [(last, 'etf')]
 
 
@@ -672,3 +671,199 @@ def test_retry_time_budget_cli_is_manual_only(monkeypatch):
                     ['retry', '--time-budget-minutes', '121']):
         assert runner.invoke(app, [*command, *options]).exit_code != 0
     assert len(sent) == 1
+
+
+def test_final_conflict_stays_final_on_a_changed_batch_observation(upstream, monkeypatch):
+    backend, calls = upstream
+    session = DATES[-1]
+    old = parse_daily([fixture_row(session, 'stock')], session, 'stock', NOW)[0][STOCK]
+    backend.rows[STOCK, session] = old
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, 'stock', STOCK, 'pending_revision', 3, '', 'old-candidate', '')])
+    monkeypatch.setattr(daily, 'baostock', lambda kind, date: [fixture_row(date, kind, close='10.20')])
+    for observation in ('2026-12-05', '2026-12-06'):
+        assert data.check((observation, session, 'stock'))['state'] == 'partial'
+    assert backend.rows[STOCK, session] == old
+    gap = data.gaps()['rows'][0]
+    assert gap['state'] == 'final' and gap['attempts'] == 3
+    # A subsequent observation without this security must retain the conflict evidence.
+    key = ('2026-12-07', session, 'stock')
+    data.reconcile(key, {STOCK}, {}, set(), set(), [fixture_row(session, 'stock', code='sh.600519')])
+    assert data.gaps()['rows'][0] == gap
+    monkeypatch.setattr(daily, 'baostock', lambda *args: pytest.fail('final revision scheduled a market request'))
+    monkeypatch.setattr(backend, 'repair_daily', lambda *args: pytest.fail('final cell scheduled a targeted request'))
+    data.repair(session, maximum=12)
+    assert not data.daily(session, retry=True)['continuation_needed']
+    assert data.gaps()['rows'][0] == gap
+
+
+def test_normal_batch_can_fill_final_missing_cell(upstream):
+    backend, calls = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, 'stock', STOCK, 'source_absence_unconfirmed', 3, '', '', '')])
+    assert data.check((session, session, 'stock'))['state'] == 'complete'
+    assert calls == [('stock', session)] and (STOCK, session) in backend.rows
+    assert not data.gaps()['rows']
+
+
+def test_final_only_backfill_remains_incomplete_but_stops_scheduling(upstream):
+    backend, calls = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    plan = data.backfill(start=session)['plan']
+    with data.journal() as db:
+        db.executemany("""INSERT INTO daily_check(observed_on,session_date,kind,state)
+                          VALUES (?,?,?,'partial')""", [(f'backfill:{plan}', session, kind) for kind in ('stock', 'etf')])
+    seed_gaps(data, [(session, 'stock', STOCK, 'source_absence_unconfirmed', 3, '', '', '')])
+    result = data.backfill(plan=plan, apply=True)
+    assert not result['complete'] and not result['continuation_needed'] and result['gaps'] == 1
+    assert result['dates_remaining'] == 0 and data.resume_backfill() is None
+    assert calls == []
+
+
+def test_new_fill_plan_does_not_fetch_to_chase_final_cells(upstream):
+    backend, calls = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, kind, security, 'source_absence_unconfirmed', 3, '', '', '')
+                     for kind, security in [('stock', STOCK), ('etf', ETF)]])
+    plan = data.backfill(start=session)['plan']
+    result = data.backfill(plan=plan, apply=True)
+    assert calls == [] and result['gaps'] == 2 and result['dates_remaining'] == 0
+    assert not result['complete'] and not result['continuation_needed']
+
+
+def test_explicit_bulk_retry_cannot_requeue_an_unresolved_final_cell(upstream):
+    backend, _ = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, 'etf', ETF, 'source_absence_unconfirmed', 0, '', '', '')])
+    data.repair(session, maximum=12, deferred=True)
+    assert data.gaps(state='final')['rows'][0]['attempts'] == 1
+
+
+def test_final_conflict_without_saved_comparison_does_not_enqueue_review(upstream):
+    backend, calls = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, 'etf', ETF, 'source_conflict', 3, '', '', '')])
+    data.recover_source_conflicts()
+    assert data._work(session, retry=True) == []
+    with data.journal() as db:
+        db.execute("""INSERT INTO daily_check(observed_on,session_date,kind,state)
+                      VALUES (?,?,'etf','pending')""", (session + '~source-review', session))
+    data.recover_source_conflicts()
+    assert data._work(session, retry=True) == []
+    assert data.gaps(state='final')['total'] == 1 and calls == []
+
+
+def test_retry_cell_attempts_only_selected_final_cell(upstream, monkeypatch):
+    backend, _ = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, kind, security, 'source_absence_unconfirmed', 3, '', '', '')
+                     for kind, security in [('stock', STOCK), ('etf', ETF)]])
+    evidence, requests = [], []
+    monkeypatch.setattr(backend, 'prefetch_daily_evidence', lambda *key: evidence.append(key))
+
+    def fetch(securities, date):
+        requests.append((securities, date))
+        return parse_daily([fixture_row(date, 'stock')], date, 'stock', NOW)[0] if len(requests) > 1 else {}
+
+    monkeypatch.setattr(backend, 'repair_daily', fetch)
+    first = data.retry_cell(security=STOCK, session=session)
+    assert not first['complete'] and first['state'] == 'final'
+    assert data.gaps(state='final')['total'] == 2
+    second = data.retry_cell(security=STOCK, session=session)
+    assert second['complete'] and second['written'] == 1
+    assert evidence == [(STOCK, session)] * 2 and requests == [([STOCK], session)] * 2
+    assert [gap['symbol'] for gap in data.gaps(state='final')['rows']] == [ETF]
+
+
+def test_retry_cell_accepts_verified_halt_without_fetching_bars(upstream, monkeypatch):
+    backend, _ = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, 'stock', STOCK, 'source_absence_unconfirmed', 3, '', '', '')])
+    monkeypatch.setattr(backend, 'prefetch_daily_evidence', lambda *key: backend.halts.update({key: 'suspended'}))
+    monkeypatch.setattr(backend, 'repair_daily', lambda *args: pytest.fail('verified halt fetched bars'))
+    result = data.retry_cell(security=STOCK, session=session)
+    assert result['complete'] and result['state'] == 'not_expected' and result['reason'] == 'suspended'
+    assert not data.gaps()['rows'] and not backend.publications
+
+
+def test_retry_cell_keeps_a_conflict_if_same_source_only_repeats_its_own_value(upstream, monkeypatch):
+    backend, _ = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    bao = parse_daily([fixture_row(session, 'stock')], session, 'stock', NOW)[0][STOCK]
+    tdx = {**bao, 'source': 'tdx_protocol', 'close': '10.10'}
+    backend.rows[STOCK, session] = tdx
+    seed_gaps(data, [(session, 'stock', STOCK, 'source_conflict', 3, '', daily.fingerprint(bao), '')])
+    monkeypatch.setattr(backend, 'repair_daily', lambda *_: {STOCK: tdx})
+    assert not data.retry_cell(security=STOCK, session=session)['complete']
+    assert data.gaps(state='final')['total'] == 1 and not backend.publications
+
+
+def test_retry_cell_exposes_new_disagreement_in_the_day_receipt(upstream, monkeypatch):
+    backend, _ = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    assert data.check((session, session, 'stock'))['state'] == 'complete'
+    old = backend.rows[STOCK, session]
+    monkeypatch.setattr(backend, 'repair_daily',
+                        lambda *_: {STOCK: {**old, 'source': 'tdx_protocol', 'close': '10.20'}})
+    result = data.retry_cell(security=STOCK, session=session)
+    assert not result['complete'] and result['old']['close'] == old['close']
+    assert backend.rows[STOCK, session] == old
+    assert data.gaps(state='final')['rows'][0]['new']['close'] == '10.20'
+    with data.journal() as db:
+        assert db.execute('SELECT state FROM daily_check').fetchone() == ('partial',)
+
+
+def test_fill_cell_validates_and_requires_explicit_replacement(upstream):
+    backend, calls = upstream
+    session = DATES[-1]
+    data = daily.Daily(backend, NOW)
+    seed_gaps(data, [(session, 'stock', STOCK, 'source_absence_unconfirmed', 3, '', '', '')])
+    with data.journal() as db:
+        db.execute("""INSERT INTO daily_check(observed_on,session_date,kind,state,detail)
+                      VALUES (?,?,'stock','partial','{"expected":1,"covered":0,"gaps":1}')""", (session, session))
+    values = {name: fixture_row(session, 'stock')[name] for name in daily.VALUE_FIELDS}
+    args = {'security': STOCK, 'session': session, 'source': 'exchange statement'}
+    with pytest.raises(LedgerError):
+        data.fill_cell(**args, values={**values, 'volume': 0, 'amount': 0})
+    assert not backend.publications and data.gaps(state='final')['total'] == 1
+    assert data.fill_cell(**args, values=values)['written'] == 1
+    assert data.fill_cell(**args, values=values)['written'] == 0
+    amended = {**values, 'close': '10.20'}
+    refusal = data.fill_cell(**args, values=amended)
+    assert not refusal['complete'] and refusal['old']['close'] == '10.12' and refusal['new']['close'] == '10.20'
+    assert data.fill_cell(**args, values=amended, replace=True)['written'] == 1
+    assert backend.rows[STOCK, session]['source'] == 'manual:exchange statement'
+    assert not data.gaps()['rows'] and calls == []
+    with data.journal() as db:
+        assert db.execute('SELECT state FROM daily_check').fetchone() == ('complete',)
+        assert db.execute("SELECT complete FROM coverage WHERE dataset='daily_bars'").fetchone() == (1,)
+
+
+def test_history_cell_cli_uses_exact_worker_actions(monkeypatch):
+    calls = []
+
+    def handle(self, action, *, request):
+        calls.append((action, request))
+        return {'complete': action == 'retry_cell'}
+
+    monkeypatch.setattr(History, 'call', handle)
+    runner = CliRunner()
+    prefix = ['data', 'history']
+    key = ['--security', '000001.SZ', '--session', DATES[-1]]
+    assert runner.invoke(app, [*prefix, 'retry-cell', *key]).exit_code == 0
+    result = runner.invoke(app, [*prefix, 'fill-cell', *key, '--open', '10.0', '--high', '11',
+                                 '--low', '9', '--close', '10', '--volume', '100', '--amount', '1000',
+                                 '--source', 'exchange statement', '--replace'])
+    assert result.exit_code == 1
+    assert calls[0] == ('retry_cell', {'security': STOCK, 'session': DATES[-1]})
+    assert calls[1][0] == 'fill_cell' and calls[1][1]['values']['open'] == '10.0'
+    assert calls[1][1]['replace'] and calls[1][1]['source'] == 'exchange statement'
