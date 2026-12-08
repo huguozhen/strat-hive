@@ -467,8 +467,10 @@ def test_scoped_daily_and_factor_sync_is_retired(monkeypatch):
 
 @pytest.mark.parametrize(('volume', 'amount', 'state'), [
     ('2509947', '33643858.27', 'complete'),
-    ('2510000', '33643858.27', 'partial'),
-    ('2509947', '33643956.00', 'partial'),
+    ('2510000', '33643858.27', 'complete'),
+    ('2509947', '33643956.00', 'complete'),
+    ('2510901', '33643856.00', 'partial'),
+    ('2509947', '33646356.01', 'partial'),
 ])
 def test_review_only_accepts_small_cross_source_differences(upstream, monkeypatch, volume, amount, state):
     backend, _ = upstream
@@ -487,13 +489,18 @@ def test_review_only_accepts_small_cross_source_differences(upstream, monkeypatc
     ('2509900', '2509947', '33643856.00', '33643858.27'),
     ('6565800', '6565866', '67752368.0', '67752363.8'),
     ('4374500', '4374524', '37317928.0', '37317925.64'),
+    ('87066400', '87066500', '174260320.0', '174260319.0'),
+    ('793900', '793940', '2479484.00', '2479483.60'),
+    ('200000', '200921', '410000', '412005'),
 ])
 def test_issue_21_reported_pairs_match_in_both_directions(old_volume, new_volume, old_amount, new_amount):
     old = {'source': 'tdx_protocol', 'open': '10', 'high': '11', 'low': '9', 'close': '10.12',
            'volume': old_volume, 'amount': old_amount}
     new = {**old, 'source': daily.BAO, 'open': '10.0000', 'volume': new_volume, 'amount': new_amount}
     assert daily.comparable(old, new) and daily.comparable(new, old)
-    assert not daily.comparable({**old, 'volume': '100'}, {**new, 'volume': '101'})
+    assert not daily.comparable({**old, 'volume': '10000'}, {**new, 'volume': '10101'})
+    assert not daily.comparable({**old, 'volume': '0'}, {**new, 'volume': '1'})
+    assert not daily.comparable({**old, 'volume': '200001'}, {**new, 'volume': '200040'})
     assert not daily.comparable({**old, 'source': 'other'}, new)
 
 
@@ -557,11 +564,12 @@ def test_upgrade_settles_rounding_gaps_and_queues_only_missing_evidence(upstream
     first, last = DATES[-2:]
     old = {'source': 'tdx_protocol', 'open': '13.28', 'high': '13.58', 'low': '13.13', 'close': '13.55',
            'volume': '2509900', 'amount': '33643856.00'}
-    new = {**old, 'source': daily.BAO, 'open': '13.2800', 'volume': '2509947', 'amount': '33643858.27'}
+    new = {**old, 'source': daily.BAO, 'open': '13.2800', 'volume': '2510000', 'amount': '33643956.00'}
     different_price = {**new, 'close': '13.54'}
     backend.rows[STOCK, first] = old
     detail = json.dumps({'expected': 1, 'covered': 0, 'gaps': 1})
     with data.journal() as db:
+        db.execute('PRAGMA user_version=3')  # v0.2.7 already ran the first conflict migration.
         db.executemany('INSERT INTO daily_check(observed_on,session_date,kind,state,detail) VALUES (?,?,?,?,?)',
                        [(last, first, 'stock', 'partial', detail), (last, first, 'etf', 'complete', '{}'),
                         (last, last, 'stock', 'partial', detail), (last, last, 'etf', 'partial', detail)])
@@ -578,6 +586,7 @@ def test_upgrade_settles_rounding_gaps_and_queues_only_missing_evidence(upstream
     assert backend.rows[STOCK, first] == old
     assert data.gaps(summary=True)['total'] == 2
     with data.journal() as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 4
         assert db.execute("SELECT complete FROM coverage WHERE session_date=? AND symbol=?",
                           (first, STOCK)).fetchone() == (1,)
         status = daily.capacity_state(db)
@@ -615,5 +624,51 @@ def test_manual_retry_honors_larger_batch_budget_and_prefers_unchecked(upstream)
     assert work['elapsed_seconds'] >= 0
     assert {key: value for key, value in work.items() if key != 'elapsed_seconds'} == {
         'eligible': 16, 'attempted': 15, 'remaining': 1, 'stop_reason': 'batch_limit', 'baostock_requests': 15,
+        'time_budget_seconds': 480,
     }
     assert result['continuation_needed']
+
+
+@pytest.mark.parametrize(('minutes', 'attempted', 'stop'), [
+    (None, 20, 'deadline'),
+    (12, 25, 'batch_limit'),
+])
+def test_manual_retry_time_budget_changes_work_done(upstream, monkeypatch, minutes, attempted, stop):
+    from datetime import date
+
+    backend, _ = upstream
+    target = DATES[-1]
+    now = 0
+
+    def fetch(kind, session):
+        nonlocal now
+        if kind == 'events':
+            return []
+        now += 25
+        return [fixture_row(session, kind)]
+
+    monkeypatch.setattr(daily, 'monotonic', lambda: now)
+    monkeypatch.setattr(daily, 'baostock', fetch)
+    dates = [(date.fromisoformat(target) - timedelta(days=i)).isoformat() for i in range(15)]
+    data = daily.Daily(backend, NOW)
+    with data.journal() as db:
+        db.executemany("INSERT INTO daily_check(observed_on,session_date,kind,state) VALUES (?,?,?,'pending')",
+                       [(target, session, kind) for session in dates for kind in ('stock', 'etf')])
+    options = {'time_budget_minutes': minutes} if minutes is not None else {}
+    work = daily.run(backend, NOW, job='retry', maximum=25, **options)['daily_work']
+    assert work['attempted'] == attempted and work['remaining'] == 30 - attempted
+    assert work['stop_reason'] == stop and work['time_budget_seconds'] == (minutes or 8) * 60
+
+
+def test_retry_time_budget_cli_is_manual_only(monkeypatch):
+    sent = []
+    monkeypatch.setattr(History, 'call', lambda self, action, **kw: sent.append(kw['request']) or {'complete': True})
+    runner = CliRunner()
+    command = ['data', 'history', 'run']
+    assert runner.invoke(app, [*command, 'retry', '--time-budget-minutes', '30']).exit_code == 0
+    assert sent[0]['time_budget_minutes'] == 30
+    for options in (['retry', '--scheduled', '--time-budget-minutes', '30'],
+                    ['preopen', '--time-budget-minutes', '30'],
+                    ['retry', '--time-budget-minutes', '121']):
+        assert runner.invoke(app, [*command, *options]).exit_code != 0
+    assert len(sent) == 1

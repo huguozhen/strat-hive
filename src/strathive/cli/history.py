@@ -5,6 +5,7 @@ import typer
 from strathive import settings
 from strathive.core.rules import require
 from strathive.data.history.bars import symbol, window
+from strathive.data.history.daily import MANUAL_RETRY_MAX_MINUTES
 from strathive.data.history.provider import History, configuration
 from strathive.data.models import utcnow
 from strathive.data.service import configuration as data_configuration
@@ -157,16 +158,20 @@ def install(data, output):
     def run_task(job: str = typer.Argument(help='snapshot|daily|review|minute|factors|retry|preopen|maintain'),
                  session: str | None = typer.Option(None, help='交易日 YYYY-MM-DD，默认由交易日历确定。'),
                  max_batches: int | None = typer.Option(None, min=1, help='最多处理的批次。手动 retry 默认 12，可提高至 100。'),
+                 time_budget_minutes: int | None = typer.Option(None, min=1, max=MANUAL_RETRY_MAX_MINUTES,
+                     help='手动 retry 的日线耗时预算（默认 8 分钟）。到期后停止发起新批次。'),
                  include_deferred: bool = typer.Option(False, help='手动复核已暂缓的日线缺口。'),
                  scheduled: bool = False):
         from strathive.schedule import HISTORY_TASKS
         require(job in HISTORY_TASKS, '未知历史任务。')
         require(not session or job != 'maintain', '维护任务无需指定交易日。')
         require(not include_deferred or job == 'retry' and not scheduled, '仅手动 retry 支持 --include-deferred。')
+        require(time_budget_minutes is None or job == 'retry' and not scheduled, '仅手动 retry 支持 --time-budget-minutes。')
         if session:
             window(session, session, utcnow())
         result = History().call('run_daily', request={'job': job, 'session': session,
-                                'maximum': max_batches, 'scheduled': scheduled, 'deferred': include_deferred})
+                                'maximum': max_batches, 'scheduled': scheduled, 'deferred': include_deferred,
+                                'time_budget_minutes': time_budget_minutes})
         output(result)
         if result.get('failed_batches') or (job in ('preopen', 'review') and not result.get('complete')) \
                 or (not scheduled and job != 'snapshot' and result.get('complete') is False and not result.get('continuation_needed')):
