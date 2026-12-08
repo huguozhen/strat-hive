@@ -278,8 +278,8 @@ class Backend:
             security = symbol(row['symbol'])
             require(security in securities and row['trade_date'] == session_day, 'TDX 返回范围外行情。', 'invalid_history_data')
             row['volume_unit'] = 'units' if self.is_fund(security) else 'shares'
-            normalize(row, '1d', None)
-            bars[security] = row
+            if normalize(row, '1d', None)['volume']:
+                bars[security] = row
         return bars
 
     def factor_inputs(self, session, prior):
@@ -839,12 +839,11 @@ def execute(request):
     backend = Backend(config)
     if action == 'validate':
         return {'initialized': True, 'snapshot': backend.lake.snapshot()}
-    if action in ('report', 'gaps'):
+    if action in ('report', 'gaps', 'retry_cell', 'fill_cell'):
         from .daily import Daily
         daily = Daily(backend, datetime.now(timezone.utc))
-        if action == 'report':
-            return daily.report(**request['request'])
-        return daily.gaps(**request['request'])
+        return {'report': daily.report, 'gaps': daily.gaps, 'retry_cell': daily.retry_cell,
+                'fill_cell': daily.fill_cell}[action](**request['request'])
     if action in ('run_daily', 'backfill'):
         from .daily import Daily, run
         now = datetime.now(timezone.utc)
