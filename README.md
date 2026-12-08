@@ -124,7 +124,7 @@ strathive data history run preopen
 strathive data history doctor --probe
 ```
 
-回刷计划按股票和 ETF 的核对回执计算 `dates_remaining`，包含旧版游标越过的失败日期。遇到 BaoStock 冷却时查看结果中的 `retry_at`，到期后用同一计划 ID 续跑。手动 `run retry --max-batches 50` 可提高日期品种批次上限，默认 12，最多 100。结果中的 `daily_work` 给出本轮工作量、BaoStock 请求次数、用时和停止原因。
+回刷计划按股票和 ETF 的核对回执计算 `dates_remaining`，包含旧版游标越过的失败日期。遇到 BaoStock 冷却时查看结果中的 `retry_at`，到期后用同一计划 ID 续跑。手动 `run retry --max-batches 100 --time-budget-minutes 45` 可同时增加批次和日线耗时预算。默认 12 批、8 分钟，分别可设至 100 批和 120 分钟。耗时预算到期后停止发起新的日线批次，已启动批次仍可完成。结果中的 `daily_work` 给出本轮工作量、BaoStock 请求次数、用时和停止原因。
 
 历史库按交易日批量入库。每天先发布当天，再对账近五个交易日，只写新增和确认订正。当天行情可从报价链路读取，收盘快照标记交易日期和实际行情时间。开盘前检查上一交易日，数据未齐时查看 `verified_through`、分组和未完成原因。
 
@@ -155,7 +155,7 @@ strathive data history gaps --reason source_conflict --state final --limit 50 --
 
 `gaps` 的每一行给出证券、日期、原因、已重试次数，以及两个来源各自的 OHLCV 值（旧记录只显示库内已有的一侧）。升级到 0.2.5 时会一次性清理旧版逐证券队列及其未完成回执，不影响已入库行情和已确认的停牌／无竞价记录；需要为三年历史重新生成缺口原因时，用 `data history backfill`。
 
-从 0.2.7 起，复核对 TDX 和 BaoStock 之间价格完全一致、量额在舍入容差内的日线沿用库内行情。首次日线采集或执行回刷时会重判旧的来源冲突，证据不足的日期加入复核队列。保留的真实缺口依然可通过 `report` 和 `gaps` 查看。
+从 0.2.8 起，TDX 与 BaoStock 的日线复核要求 OHLC 数值完全一致。TDX 的成交量已经换算为股或基金份额，仍只有整手粒度。成交量容差取一手与两源较大成交量的 0.5% 中较大的值，上限为 1,000 股或份。成交额容差取 1 元与两源较大成交额的 0.5% 中较大的值，上限为 2,500 元。容差内沿用库内行情。首次日线采集或执行回刷时会重新判定旧冲突（含 0.2.7 留下的冲突），证据不足的日期加入复核队列。
 
 ```sh
 strathive data history configure --evidence-requests 50

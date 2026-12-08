@@ -4,6 +4,7 @@ from collections import defaultdict
 from hashlib import sha256
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from itertools import batched, groupby
 import json
 import sqlite3
@@ -20,9 +21,13 @@ from .sync import Journal, space, writable, writer
 REVIEW_DAYS = 5
 RETRY_BATCHES = 12
 MANUAL_RETRY_LIMIT = 100
+DAILY_TIME_BUDGET_MINUTES = 8
+MANUAL_RETRY_MAX_MINUTES = 120
 CHECKED = ('complete', 'partial')
 COOLDOWN = 'history_source_cooldown'
-SOURCE_CONFLICTS_REVIEWED = 3
+SOURCE_CONFLICTS_REVIEWED = 4
+TDX_LOT = 100
+SOURCE_ROUNDING_FRACTION = Decimal('0.005')
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS daily_check (
@@ -75,12 +80,16 @@ def comparable(first, second):
         return False
     if any(number(first[key]) != number(second[key]) for key in VALUE_FIELDS[:4]):
         return False
-    volume = sorted((number(first['volume']), number(second['volume'])))
-    amount = sorted((number(first['amount']), number(second['amount'])))
-    # The absolute volume limit covers one lot and the relative limit protects small trades.
-    return (volume[1] - volume[0] < 100
-            and volume[1] - volume[0] <= volume[1] * number('0.0005')
-            and amount[1] - amount[0] <= max(number('0.01'), amount[1] * number('0.0000001')))
+    tdx, bao = (first, second) if first['source'] == 'tdx_protocol' else (second, first)
+    tdx_volume, bao_volume = number(tdx['volume']), number(bao['volume'])
+    tdx_amount, bao_amount = number(tdx['amount']), number(bao['amount'])
+    if min(tdx_volume, bao_volume, tdx_amount, bao_amount) <= 0 or tdx_volume % TDX_LOT:
+        return False
+    # CNEquity stores TDX volume in shares/units, with only whole-lot precision.
+    # Issue #21 measured differences up to 921 shares/units and CNY 2,005.
+    volume_tolerance = min(1_000, max(TDX_LOT, max(tdx_volume, bao_volume) * SOURCE_ROUNDING_FRACTION))
+    amount_tolerance = min(2_500, max(1, max(tdx_amount, bao_amount) * SOURCE_ROUNDING_FRACTION))
+    return abs(tdx_volume - bao_volume) <= volume_tolerance and abs(tdx_amount - bao_amount) <= amount_tolerance
 
 
 def fingerprint(row):
@@ -431,7 +440,8 @@ class Daily:
                            (state, revision, json.dumps(detail), session, kind))
             return {'session_date': session, 'kind': kind, 'state': state, **detail}
 
-    def daily(self, session=None, *, retry=False, preopen=False, maximum=RETRY_BATCHES, phase=None, deferred=False):
+    def daily(self, session=None, *, retry=False, preopen=False, maximum=RETRY_BATCHES, phase=None, deferred=False,
+              time_budget_minutes=DAILY_TIME_BUDGET_MINUTES):
         writable(self.root, self.config)
         self.reference()
         target = self.last_session(session, before_today=preopen)
@@ -444,7 +454,8 @@ class Daily:
         results = []
         started = monotonic()
         requests_before = self.bao_requests
-        deadline = started + 8*60
+        time_budget_seconds = time_budget_minutes * 60
+        deadline = started + time_budget_seconds
         self.source_pause = self.cooldown() if jobs or retry else None
         for observed, date, kind, _ in jobs[:maximum]:
             if self.source_pause or monotonic() >= deadline:
@@ -473,6 +484,7 @@ class Daily:
                 'daily_work': {'eligible': len(jobs), 'attempted': len(results),
                                'remaining': remaining, 'stop_reason': stop,
                                'baostock_requests': self.bao_requests - requests_before,
+                               'time_budget_seconds': time_budget_seconds,
                                'elapsed_seconds': round(monotonic() - started, 2)},
                 'review_complete': review_ok,
                 'continuation_needed': bool(remaining or detail['gaps']), **(self.source_pause or {}),
@@ -1005,9 +1017,14 @@ class Daily:
         return len(symbols-settled)
 
 
-def run(backend, now, *, job, session=None, maximum=None, scheduled=False, deferred=False):
+def run(backend, now, *, job, session=None, maximum=None, scheduled=False, deferred=False,
+        time_budget_minutes=None):
     from .sync import sync
 
+    if time_budget_minutes is not None:
+        require(job == 'retry' and not scheduled, '仅手动 retry 支持 --time-budget-minutes。')
+        require(type(time_budget_minutes) is int and 1 <= time_budget_minutes <= MANUAL_RETRY_MAX_MINUTES,
+                f'日线耗时预算须为 1 至 {MANUAL_RETRY_MAX_MINUTES} 分钟。')
     daily = Daily(backend, now)
     limit = 100 if job == 'factors' else RETRY_BATCHES
     budget = min(maximum, limit) if maximum is not None else limit
@@ -1043,7 +1060,7 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
     phase = {'daily': 'today', 'review': 'review'}.get(job)
     daily_budget = min(maximum, MANUAL_RETRY_LIMIT) if job == 'retry' and not scheduled and maximum is not None else budget
     result = daily.daily(session, retry=job in ('retry', 'preopen'), preopen=job=='preopen', maximum=daily_budget,
-                         phase=phase, deferred=deferred)
+                         phase=phase, deferred=deferred, time_budget_minutes=time_budget_minutes or DAILY_TIME_BUDGET_MINUTES)
     if job in ('all', 'all-raw'):
         result['minute_sync'] = run(backend, now, job='minute', session=session, maximum=maximum, scheduled=scheduled)
     if job in ('daily-all', 'all'):

@@ -7,7 +7,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from strathive.data.history.daily import Daily
+from strathive.data.history.daily import BAO, Daily, capacity_state, fingerprint, observed_values
 from strathive.data.history.evidence import Collector
 from strathive.data.history.sync import Journal, sync
 from strathive.data.history.worker import Backend, verify_version
@@ -15,6 +15,36 @@ from strathive.data.history.worker import Backend, verify_version
 
 DATES = ['2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27']
 NOW = datetime.fromisoformat('2026-11-27T12:00:00+00:00')
+
+
+def verify_conflict_upgrade(backend, pl):
+    """Exercise the v0.2.7 journal marker and stored decimal values together."""
+    session, security = DATES[-1], 'SZ.000001'
+    backend.put('daily_bars', pl.DataFrame([{
+        'symbol': '000001.SZ', 'trade_date': date.fromisoformat(session), 'open': '2.00',
+        'high': '2.06', 'low': '1.98', 'close': '2.01', 'volume': 87066400, 'amount': '174260320.0',
+        'source': 'tdx_protocol', 'fetched_at': NOW, 'data_version': 'fixture', 'volume_unit': 'shares',
+    }]))
+    snapshot = backend.lake.snapshot()
+    bars, _ = backend.daily_coverage({security}, session)
+    old = observed_values(bars[security])
+    new = {**old, 'source': BAO, 'volume': '87066500', 'amount': '174260319.0'}
+    daily = Daily(backend, NOW)
+    with daily.journal() as db:
+        db.execute('PRAGMA user_version=3')
+        db.executemany('INSERT INTO daily_check(observed_on,session_date,kind,state,detail) VALUES (?,?,?,?,?)',
+                       [(session, session, 'stock', 'partial', '{"expected":1,"gaps":1}'),
+                        (session, session, 'etf', 'complete', '{"expected":1,"gaps":0}')])
+        db.execute('''INSERT INTO daily_gap(session_date,kind,symbol,reason,candidate,detail)
+                      VALUES (?, 'stock', ?, 'source_conflict', ?, ?)''',
+                   (session, security, fingerprint(new), json.dumps({'old': old, 'new': new})))
+    daily.recover_source_conflicts()
+    assert daily.gaps(summary=True)['total'] == 0
+    with daily.journal() as db:
+        assert capacity_state(db)['verified_through'] == session
+    assert backend.lake.snapshot() == snapshot
+    bars, _ = backend.daily_coverage({security}, session)
+    assert observed_values(bars[security]) == old
 
 
 def main():
@@ -151,11 +181,13 @@ def main():
         repaired = backend.publish_many([(task, pl.DataFrame()) for task in tasks])
         assert all(receipt['not_expected'][0]['state'] == 'no_print' and receipt['revision'] > before_repair
                    for receipt in repaired.values()), repaired
+        verify_conflict_upgrade(backend, pl)
         print(json.dumps({**version, 'fixture': 'synthetic_offline_only', 'checks': [
             'historical_receipt_reassessment', 'stock_halt', 'fund_no_auction_print', 'source_parser_identity',
             'snapshot_consistency', 'no_fake_bars', 'weekly_aggregation', 'partial_week', 'strict_adjustment',
             'minute_exemption', 'evidence_cache', 'journal_reconciliation', 'actual_trade_veto', 'proof_integrity',
-            'szse_report_parser', 'rounded_volume_positive_amount', 'batch_receipts_repin_after_evidence'],
+            'szse_report_parser', 'rounded_volume_positive_amount', 'batch_receipts_repin_after_evidence',
+            'v027_source_conflict_recovery'],
             'source_calls': len(requests)}, ensure_ascii=False))
 
 
