@@ -5,12 +5,15 @@ import hmac
 import json
 from typing import Literal
 
+from strathive.adapters.files import broker_text
 from strathive.application import Application
 from strathive.core.requests import recoverable_write
 from strathive.core.rules import require
 
 from .access import Principal, TOOLS
 from .market import Market, MarketTools
+from .schemas import (Amount, BrokerPosition, FillFact, Fees, HandoffValuation, InstructionTerms, MonitoringPolicy,
+                      OpeningPosition, ReviewContent, StrategyDefinition, TradeChanges, arguments)
 
 
 class _Preview(Exception):
@@ -38,13 +41,20 @@ class Business(MarketTools):
 
     def call(self, tool, arguments):
         """Single entry for every adapter: check the action grant, then run the use case."""
+        values = self.check(tool, arguments)
+        return getattr(self, tool)(**values)
+
+    def check(self, tool, values):
+        """Action grant first, then argument shape; returns the validated arguments."""
         require(tool in TOOLS, f"unknown tool {tool}", "not_found")
         self.principal.allow(tool)
-        return getattr(self, tool)(**arguments)
+        return arguments(getattr(type(self), tool), values)
 
     def _scoped(self, tx):
         app = Application(TransactionStore(self.app.store, tx), self.app.data)
         app.clock = self.app.clock
+        # Securities new to the ledger resolve through the catalog, as in the local use cases.
+        app.prepare_references()
         return app
 
     def _write(self, operation, request_id, inputs, apply):
@@ -96,7 +106,7 @@ class Business(MarketTools):
         return self._write('run.activity.add', request_id, args, lambda app, tx: app.add_activity(**args))
 
     def trade_record(self, run_id: int, security: str, side: Literal['buy','sell'], quantity: int,
-                     price: str, effective_at: str, request_id: str, overrides: dict | None = None,
+                     price: Amount, effective_at: str, request_id: str, overrides: Fees | None = None,
                      reason: str = '', note: str = '', instruction_id: int | None = None,
                      instruction_revision_id: int | None = None, external_source: str | None = None,
                      external_trade_id: str | None = None):
@@ -167,10 +177,10 @@ class Business(MarketTools):
         """Apply a previously previewed and confirmed void."""
         return self._change(trade_id, reason, None, preview_id, request_id)
 
-    def trade_correct_preview(self, trade_id: int, changes: dict, reason: str):
+    def trade_correct_preview(self, trade_id: int, changes: TradeChanges, reason: str):
         return self._change(trade_id, reason, changes)
 
-    def trade_correct(self, trade_id: int, changes: dict, reason: str, request_id: str, preview_id: str | None = None):
+    def trade_correct(self, trade_id: int, changes: TradeChanges, reason: str, request_id: str, preview_id: str | None = None):
         return self._change(trade_id, reason, changes, preview_id, request_id)
 
     def _global(self):
@@ -185,8 +195,8 @@ class Business(MarketTools):
             return self.app.accounts(account_id)
         return [a for a in self.app.accounts() if self.principal.all_objects or a['id'] in self.principal.accounts]
 
-    def account_open(self, title: str, cash: str, stock_rate: str, request_id: str, as_of: str | None = None,
-                     positions: list[dict] | None = None, etf_rate: str | None = None):
+    def account_open(self, title: str, cash: Amount, stock_rate: Amount, request_id: str, as_of: str | None = None,
+                     positions: list[OpeningPosition] | None = None, etf_rate: Amount | None = None):
         """Open an account; existing holdings go to its carryover run."""
         self._global()
         args = dict(title=title, cash=cash, rate=None, as_of=as_of, positions=positions or [], allocations=[],
@@ -196,12 +206,12 @@ class Business(MarketTools):
                            lambda app, tx: app._open_account_presented(tx, **args, market_prices=prices))
 
     def account_update(self, account_id: int, request_id: str, title: str | None = None,
-                       stock_rate: str | None = None, etf_rate: str | None = None):
+                       stock_rate: Amount | None = None, etf_rate: Amount | None = None):
         self.principal.account(account_id)
         return self._command('edit_account', request_id, account_id=account_id, title=title,
                              stock_rate=stock_rate, etf_rate=etf_rate)
 
-    def account_cash_flow(self, account_id: int, kind: Literal['deposit','withdraw'], amount: str,
+    def account_cash_flow(self, account_id: int, kind: Literal['deposit','withdraw'], amount: Amount,
                           effective_at: str, request_id: str):
         self.principal.account(account_id)
         return self._command('move', request_id, account_id=account_id, kind=kind, amount=amount, effective_at=effective_at)
@@ -213,12 +223,14 @@ class Business(MarketTools):
             return self.app.versions(strategy_id, version)
         return self.app.strategies(strategy_id)
 
-    def strategy_create(self, title: str, request_id: str, description: str = '', definition: dict | None = None):
+    def strategy_create(self, title: str, request_id: str, description: str = '',
+                        definition: StrategyDefinition | None = None):
         self._global()
         return self._command('create_strategy', request_id, title=title, description=description, definition=definition)
 
     def strategy_update(self, strategy_id: int, expected_revision: int, request_id: str,
-                        title: str | None = None, description: str | None = None, definition: dict | None = None):
+                        title: str | None = None, description: str | None = None,
+                        definition: StrategyDefinition | None = None):
         self._global()
         return self._command('edit_strategy', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
                              title=title, description=description, definition=definition)
@@ -234,7 +246,7 @@ class Business(MarketTools):
         return self._command('create_run', request_id, account_id=account_id, strategy_id=strategy_id,
                              title=title, version=version)
 
-    def run_start(self, run_id: int, cash: str, effective_at: str, expected_revision: int, request_id: str):
+    def run_start(self, run_id: int, cash: Amount, effective_at: str, expected_revision: int, request_id: str):
         self.principal.account(self._run(run_id)['account_id'])
         return self._command('start_run', request_id, run_id=run_id, cash=cash, effective_at=effective_at,
                              expected_revision=expected_revision)
@@ -252,7 +264,8 @@ class Business(MarketTools):
                              expected_revision=expected_revision, effective_at=effective_at, review_id=review_id)
 
     def run_close(self, run_id: int, effective_at: str, expected_revision: int, request_id: str,
-                  successor_run_id: int | None = None, successor_cash: str = '0', valuations: list[dict] | None = None,
+                  successor_run_id: int | None = None, successor_cash: Amount = '0',
+                  valuations: list[HandoffValuation] | None = None,
                   cancel_open_instructions: bool = False):
         self.principal.account(self._run(run_id)['account_id'])
         if successor_run_id is not None:
@@ -263,12 +276,12 @@ class Business(MarketTools):
         context = self.app.handoff_context(run_id, effective_at, successor_run_id)
         return self._write('run.close', request_id, args, lambda app, tx: app._close_run(tx, **args, **context))
 
-    def run_monitoring_configure(self, run_id: int, configuration: dict, expected_revision: int, request_id: str):
+    def run_monitoring_configure(self, run_id: int, configuration: MonitoringPolicy, expected_revision: int, request_id: str):
         self._run(run_id)
         return self._command('configure_monitoring', request_id, run_id=run_id, configuration=configuration,
                              expected_revision=expected_revision)
 
-    def instruction_submit(self, run_id: int, security: str, side: Literal['buy','sell'], terms: dict,
+    def instruction_submit(self, run_id: int, security: str, side: Literal['buy','sell'], terms: InstructionTerms,
                            request_id: str, reason: str = '', evidence: dict | None = None):
         self._run(run_id)
         return self._command('submit_instruction', request_id, run_id=run_id, security=security, side=side, terms=terms,
@@ -291,7 +304,7 @@ class Business(MarketTools):
         return self._command('change_instruction', request_id, instruction_id=instruction_id, action=action,
                              expected_revision=expected_revision, reason=reason, terms=terms, source=self.principal.name)
 
-    def instruction_revise(self, instruction_id: int, terms: dict, expected_revision: int, request_id: str, reason: str):
+    def instruction_revise(self, instruction_id: int, terms: InstructionTerms, expected_revision: int, request_id: str, reason: str):
         return self._instruction_change(instruction_id, 'revise', expected_revision, request_id, reason, terms)
 
     def instruction_note(self, instruction_id: int, expected_revision: int, request_id: str, reason: str):
@@ -303,7 +316,7 @@ class Business(MarketTools):
             require('instruction_approve' in self.principal.grants, "approval is not granted to this agent", "forbidden")
         return self._instruction_change(instruction_id, action, expected_revision, request_id, reason)
 
-    def pending_fill_receive(self, account_id: int, payload: dict, source: str, reason: str, request_id: str,
+    def pending_fill_receive(self, account_id: int, payload: FillFact, source: str, reason: str, request_id: str,
                              candidate_run_id: int | None = None, external_trade_id: str | None = None):
         self.principal.account(account_id)
         return self._command('receive_trade_fact', request_id, account_id=account_id, payload=payload, source=source,
@@ -319,13 +332,28 @@ class Business(MarketTools):
         self._run(run_id)
         return self._command('resolve_trade_fact', request_id, fact_id=fact_id, run_id=run_id, trade_id=trade_id)
 
-    def reconciliation_compare(self, account_id: int, cash: str, positions: list[dict], cost_basis: str | None = None):
-        self.principal.account(account_id)
-        return self.app.reconcile(account_id, cash, positions, cost_basis)
+    @staticmethod
+    def _broker(cash, positions, csv_text):
+        """Broker books as fields, or as the broker CSV (type,cash,security,quantity,unit_cost) text."""
+        if csv_text is not None:
+            require(cash is None and positions is None, "give csv_text or cash and positions, not both")
+            return broker_text(csv_text)
+        require(cash is not None and positions is not None, "give cash and positions, or csv_text")
+        return cash, positions
 
-    def reconciliation_record(self, account_id: int, cash: str, positions: list[dict], snapshot_at: str,
-                              source: str, request_id: str, cost_basis: str | None = None):
+    def reconciliation_compare(self, account_id: int, cash: Amount | None = None,
+                               positions: list[BrokerPosition] | None = None, csv_text: str | None = None,
+                               cost_basis: Amount | None = None):
+        """Compare broker cash and holdings with the ledger without saving anything."""
         self.principal.account(account_id)
+        return self.app.reconcile(account_id, *self._broker(cash, positions, csv_text), cost_basis)
+
+    def reconciliation_record(self, account_id: int, snapshot_at: str, source: str, request_id: str,
+                              cash: Amount | None = None, positions: list[BrokerPosition] | None = None,
+                              csv_text: str | None = None, cost_basis: Amount | None = None):
+        """Save a timestamped broker snapshot as reconciliation evidence."""
+        self.principal.account(account_id)
+        cash, positions = self._broker(cash, positions, csv_text)
         return self._command('record_reconciliation', request_id, account_id=account_id, cash=cash, positions=positions,
                              snapshot_at=snapshot_at, source=source, cost_basis=cost_basis)
 
@@ -364,7 +392,7 @@ class Business(MarketTools):
         return result
 
     def review_save(self, run_id: int, request_id: str, kind: Literal['review','performance']='review',
-                    as_of: str | None = None, content: dict | None = None, offline: bool = False,
+                    as_of: str | None = None, content: ReviewContent | None = None, offline: bool = False,
                     previous_id: int | None = None):
         require(kind in {'review', 'performance'} and (content is None or isinstance(content, dict)),
                 "invalid review kind or content")

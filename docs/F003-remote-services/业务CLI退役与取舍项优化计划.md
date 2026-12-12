@@ -45,7 +45,8 @@ flowchart LR
 
 - 期初持仓、交接估值、策略定义、指令条款、监督配置、复盘内容、待归属回单改为带字段约束的参数模型（Pydantic），在 `tools/list` 中给出完整 schema，替代现在的 `dict`。
 - 券商对账快照额外接受 `csv_text`，服务端复用现有 `broker_csv` 解析与校验，避免每个 Agent 各写一份 CSV 解析。
-- `run_performance` 增加 `save`，对应旧 `run performance --save`。
+- 旧 `run performance --save` 由 `review_save(kind="performance")` 承接，无需新增参数。
+- 参数在 MCP 层与本机调用中使用同一套校验；校验失败与业务错误统一返回 `{code, message, retryable}` JSON，不带 SDK 前缀。
 
 **验收**：每个原文件输入都有一个 MCP 回归样例，结果与原 CLI 样例一致；非法字段在服务端返回 `invalid_input` 与字段路径。
 

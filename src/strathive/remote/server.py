@@ -65,6 +65,23 @@ class BusinessMCP(FastMCP):
         principal = principal_of(self._mcp_server.request_context.request)
         return [tool for tool in await super().list_tools() if tool.name in principal.tools]
 
+    async def call_tool(self, name, arguments):
+        """Grant and argument checks answer in the service's error shape, ahead of the SDK's own validation."""
+        principal = principal_of(self._mcp_server.request_context.request)
+        try:
+            Business(self.app, principal, self.registry.key, self.market).check(name, arguments)
+        except LedgerError as exc:
+            log.info("tool=%s agent=%s outcome=%s", name, principal.name, exc.code)
+            raise ToolError(json.dumps({"code": exc.code, "message": str(exc), "retryable": False},
+                                       ensure_ascii=False)) from exc
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            # The SDK prefixes tool errors with prose; agents get the service's JSON error alone.
+            if isinstance(exc.__cause__, ToolError):
+                raise exc.__cause__ from None
+            raise
+
     async def invoke(self, principal, name, arguments):
         business = Business(self.app, principal, self.registry.key, self.market)
         target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")

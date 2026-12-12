@@ -199,12 +199,18 @@ def test_mcp_client_sees_only_granted_tools(service):
                 added = await client.call_tool("run_activity_add", {
                     "run_id": run, "kind": "no_signal", "request_id": "obs-1", "summary": "五根 1m 无突破"})
                 denied = await client.call_tool("account_query", {})
-                return names, added, denied
+                typo = await client.call_tool("run_activity_add", {
+                    "run_id": run, "kind": "no_signal", "request_id": "obs-2", "evidnce": {}})
+                hidden = await client.call_tool("run_query", {"run_id": run + 100})
+                return names, added, denied, typo, hidden
 
-    names, added, denied = asyncio.run(session())
+    names, added, denied, typo, hidden = asyncio.run(session())
+    error = lambda result: result.isError and json.loads(result.content[0].text)
+    assert error(typo)["code"] == "invalid_input" and "evidnce" in error(typo)["message"]
+    assert error(hidden)["code"] == "forbidden"
     assert names == access.GRANTS["run_read"] | access.GRANTS["run_write"]
     assert not added.isError and added.structuredContent["result"]["source"] == "hermes"
-    assert denied.isError and json.loads(denied.content[0].text.split(": ", 1)[1])["code"] == "forbidden"
+    assert error(denied)["code"] == "forbidden"
 
     probe = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     headers = {"Accept": "application/json, text/event-stream"}
