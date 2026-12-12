@@ -33,6 +33,7 @@ jobs:
           dpkg-deb --extract "$package" "$staged"
           test -x "$staged/usr/bin/strathive"
           cmp skills/strathive/SKILL.md "$staged/usr/share/strathive/skills/strathive/SKILL.md"
+          cmp skills/strathive-admin/SKILL.md "$staged/usr/share/strathive/skills/strathive-admin/SKILL.md"
           cmp dist/history-component.json "$staged/opt/strathive/python/lib/python3.14/site-packages/strathive/resources/history/component.json"
       - name: Select release verification mode
         id: release_mode
@@ -72,6 +73,7 @@ jobs:
               strathive db backup --file /home/smoke/backup.sqlite3
               strathive --db /home/smoke/restored.sqlite3 db restore --file /home/smoke/backup.sqlite3
               test -f /usr/share/strathive/skills/strathive/SKILL.md
+              test -f /usr/share/strathive/skills/strathive-admin/SKILL.md
               export EQUITYLAKE_EXTENSION_DIR=/extensions
               strathive data history install --bundle /release/strathive-history-*.tar.gz
               strathive data history doctor

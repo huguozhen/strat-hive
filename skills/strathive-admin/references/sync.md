@@ -1,12 +1,12 @@
-# 行情与历史数据
+# 行情来源、诊断与历史同步
 
-用 `strathive data status` 查看来源和历史组件状态。证券标识带市场，例如 `SH.510300` 或 `SZ.159915`；仅有简称或代码时先用 `security lookup` 解析。查询行情、组件和同步命令不需要初始化账本。
+用 `strathive data status` 查看来源和历史组件状态，`data doctor --online` 联网核对交易日历。证券标识带市场，例如 `SH.510300` 或 `SZ.159915`；仅有简称或代码时先用 `security lookup` 解析。这些命令不需要账本，也不需要 MCP 服务运行。
 
-## 盘中报价和估值
+## 诊断查询
 
-`data quote --security SYMBOL` 支持重复证券、`--refresh` 或 `--offline`，两者互斥。报价与参考市值须说明价格时间、来源、缺价及降级情况。账户／运行估值参照 [账本流程](ledger.md)。
+`data quote --security SYMBOL` 和 `data bars` 只用于运维核对：确认来源可用、同步结果与覆盖是否正确。它们与策略 Agent 经 MCP 得到的数据来自同一套来源和历史库。策略判断、记账和估值都由策略 Agent 通过 MCP 完成，运维 Agent 不代为执行。`data quote` 支持重复证券、`--refresh` 或 `--offline`，两者互斥；回显价格时间、来源和降级情况。
 
-## 历史查询
+## 核对历史数据
 
 使用 `data bars --security SYMBOL --start YYYY-MM-DD --end YYYY-MM-DD`，证券可重复。日期为北京时间交易日期，范围含首尾；用户未给定必需的证券和日期时先补齐这些信息。
 

@@ -8,15 +8,15 @@ import typer.main
 from typer.testing import CliRunner
 
 from strathive import schedule
-from strathive.cli import app, deprecation_notice, invoked_leaf
+from strathive.cli import app
 from strathive.core.rules import LedgerError
 from strathive.data.service import Data
 from strathive.remote import access
 from strathive.remote.business import Business
-from strathive.remote.coverage import BUSINESS, MANAGEMENT
+from strathive.remote.coverage import DIAGNOSTICS, MANAGEMENT, RETIRED
 from strathive.remote.market import Market
 from strathive.data.intraday.service import Intraday
-from test_ledger import ledger, CUTOFF
+from test_ledger import ledger
 from test_remote import KEY, agent, code
 from test_strategy_management import setup_run
 
@@ -30,11 +30,22 @@ def leaves(command=None, path=()):
         yield " ".join(path)
 
 
-def test_every_command_has_one_destination():
+def test_cli_is_administration_only():
     commands = set(leaves())
-    assert commands == set(BUSINESS) | MANAGEMENT and not set(BUSINESS) & MANAGEMENT
-    assert len(BUSINESS) == 63 and len(MANAGEMENT - {c for c in MANAGEMENT if c.split()[0] in ("remote", "schedule")}) == 28
-    assert set(BUSINESS.values()) <= access.TOOLS
+    assert commands == MANAGEMENT and not set(RETIRED) & commands
+    assert len(RETIRED) == 60 and len(MANAGEMENT) == 28 + 3 + 9
+    assert set(RETIRED.values()) | set(DIAGNOSTICS.values()) <= access.TOOLS
+
+
+def test_retired_commands_answer_with_their_tool(tmp_path):
+    import subprocess, sys
+    result = subprocess.run([sys.executable, "-m", "strathive", "trade", "add", "--run-id", "1"],
+                            capture_output=True, text=True, timeout=30)
+    error = json.loads(result.stdout)["error"]
+    assert result.returncode == 2 and error["code"] == "invalid_input" and "trade_record" in error["message"]
+    result = subprocess.run([sys.executable, "-m", "strathive", "--db", "x.sqlite3", "run", "pause"],
+                            capture_output=True, text=True, timeout=30)
+    assert "run_set_state" in json.loads(result.stdout)["error"]["message"]
 
 
 def test_mcp_catalog_has_no_management_actions():
@@ -43,17 +54,7 @@ def test_mcp_catalog_has_no_management_actions():
     words = {"backup", "restore", "sync", "schedule", "install", "init", "configure_source", "maintain", "serve",
              "grant", "revoke", "migrate", "exec", "shell"}
     assert not {tool for tool in access.TOOLS if set(tool.split("_")) & words}
-    assert not {c.replace(" ", "_") for c in MANAGEMENT} & access.TOOLS
-
-
-def test_business_commands_point_to_their_tool(capsys):
-    assert invoked_leaf(["--db", "x.sqlite3", "trade", "add", "--run-id", "1"]) == "trade add"
-    assert invoked_leaf(["data", "history"]) is None
-    deprecation_notice(["--db", "x", "run", "pause", "--run-id", "1"])
-    assert "run_set_state" in capsys.readouterr().err
-    deprecation_notice(["db", "backup", "-f", "x"])
-    deprecation_notice(["trade", "add", "--help"])
-    assert capsys.readouterr().err == ""
+    assert not {c.replace(" ", "_") for c in MANAGEMENT - set(DIAGNOSTICS)} & access.TOOLS
 
 
 def test_run_agents_see_their_supervision_without_account_reconciliation(ledger):
@@ -188,3 +189,10 @@ def test_history_pages_share_one_snapshot(ledger):
     assert code(lambda: reader.call("history_bars", {"cursor": tampered})) == "invalid_input"
     history.snapshot = 8
     assert code(lambda: reader.call("history_bars", {"cursor": first["next_cursor"]})) == "snapshot_changed"
+
+
+def test_release_table_matches_the_retired_commands():
+    from pathlib import Path
+    from strathive.remote.coverage import retired_table
+    document = Path(__file__).parents[1] / "docs" / "F003-remote-services" / "旧业务命令对照.md"
+    assert document.read_text(encoding="utf-8").endswith(retired_table())

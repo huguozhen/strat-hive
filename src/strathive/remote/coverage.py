@@ -1,12 +1,11 @@
-"""Where every CLI leaf command goes: a business MCP tool, or the long-lived management CLI.
+"""Where every v0.2 CLI command went: business commands were retired to MCP tools (v0.3);
+administration stays on the service machine's CLI and is never exposed over MCP.
 
-Business commands keep working during the compatibility window and print a notice naming their tool.
-Management commands are never exposed over MCP.
+RETIRED feeds the release notes' old-command table; tests keep both in step with the CLI.
 """
 
-BUSINESS = {
+RETIRED = {
     "reconcile": "reconciliation_compare",
-    "security lookup": "security_lookup",
     "strategy create": "strategy_create",
     "strategy list": "strategy_query",
     "strategy show": "strategy_query",
@@ -49,8 +48,6 @@ BUSINESS = {
     "trade fact receive": "pending_fill_receive",
     "trade fact list": "pending_fill_query",
     "trade fact resolve": "pending_fill_resolve",
-    "data bars": "history_bars",
-    "data quote": "reference_quote",
     "valuation account": "valuation_query",
     "valuation run": "valuation_query",
     "valuation complete": "valuation_complete",
@@ -70,8 +67,11 @@ BUSINESS = {
     "report daily": "daily_report",
 }
 
+# Read-only diagnostics kept for operators; the same data is also offered to agents as MCP tools.
+DIAGNOSTICS = {"security lookup": "security_lookup", "data bars": "history_bars", "data quote": "reference_quote"}
+
 MANAGEMENT = frozenset({
-    "setup", "db init", "db backup", "db restore",
+    "setup", "db init", "db backup", "db restore", *DIAGNOSTICS,
     "security import", "security sync", "security sync-status",
     "data configure", "data status", "data doctor", "data sync",
     "data history run", "data history backfill", "data history retry-cell", "data history fill-cell",
@@ -83,3 +83,9 @@ MANAGEMENT = frozenset({
     "remote serve", "remote agent grant", "remote agent list", "remote agent revoke", "remote agent grants",
     "schedule register", "schedule enable", "schedule disable", "schedule status",
 })
+
+
+def retired_table():
+    """Markdown table for the release notes, in CLI group order."""
+    rows = "\n".join(f"| `strathive {command}` | `{tool}` |" for command, tool in RETIRED.items())
+    return "| 已移除的命令 | MCP 工具 |\n| --- | --- |\n" + rows + "\n"

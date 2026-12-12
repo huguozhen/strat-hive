@@ -343,14 +343,14 @@ class Business(MarketTools):
 
     def reconciliation_compare(self, account_id: int, cash: Amount | None = None,
                                positions: list[BrokerPosition] | None = None, csv_text: str | None = None,
-                               cost_basis: Amount | None = None):
+                               cost_basis: Literal['moving_average_v1'] | None = None):
         """Compare broker cash and holdings with the ledger without saving anything."""
         self.principal.account(account_id)
         return self.app.reconcile(account_id, *self._broker(cash, positions, csv_text), cost_basis)
 
     def reconciliation_record(self, account_id: int, snapshot_at: str, source: str, request_id: str,
                               cash: Amount | None = None, positions: list[BrokerPosition] | None = None,
-                              csv_text: str | None = None, cost_basis: Amount | None = None):
+                              csv_text: str | None = None, cost_basis: Literal['moving_average_v1'] | None = None):
         """Save a timestamped broker snapshot as reconciliation evidence."""
         self.principal.account(account_id)
         cash, positions = self._broker(cash, positions, csv_text)
