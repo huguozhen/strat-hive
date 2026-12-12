@@ -14,7 +14,9 @@ from strathive.core.rules import LedgerError, require
 
 # Grant names are what deployers hand out; each expands to the business tools it allows.
 GRANTS = {
-    "market_read": frozenset(),  # market tools join in the market-data step
+    "market_read": frozenset({"security_lookup", "data_capabilities", "market_snapshot", "intraday_bars",
+                              "history_bars", "reference_quote"}),
+    "market_watch": frozenset({"market_watch_set", "market_watch_status"}),
     "run_read": frozenset({"run_query", "trade_query", "instruction_query", "valuation_query",
                            "run_performance", "review_query"}),
     "run_write": frozenset({"run_activity_add", "trade_record", "instruction_submit", "instruction_revise",

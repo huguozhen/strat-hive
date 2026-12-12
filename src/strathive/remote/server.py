@@ -15,6 +15,7 @@ from strathive.core.rules import LedgerError
 
 from . import access
 from .business import Business
+from .market import MARKET_TOOLS, Market
 
 log = logging.getLogger("strathive.remote")
 PRINCIPAL = "strathive.principal"
@@ -47,13 +48,16 @@ def principal_of(ctx_request):
 
 
 class BusinessMCP(FastMCP):
-    def __init__(self, app, registry, *, ledger_slots=4, **settings):
+    def __init__(self, app, registry, *, market=None, ledger_slots=4, market_slots=8, **settings):
         super().__init__("StratHive", instructions=(
             "StratHive business service. Write tools need a stable request_id; retry with the same "
             "request_id and inputs after a timeout. Amounts are decimal strings in CNY."), **settings)
         self.app = app
         self.registry = registry
+        self.market = market
         self.ledger_slots = anyio.CapacityLimiter(ledger_slots)
+        # Source calls can block for seconds; they get their own capacity so ledger writes are not starved.
+        self.market_slots = anyio.CapacityLimiter(market_slots)
         for name in sorted(access.TOOLS):
             self._register(name)
 
@@ -62,10 +66,12 @@ class BusinessMCP(FastMCP):
         return [tool for tool in await super().list_tools() if tool.name in principal.tools]
 
     async def invoke(self, principal, name, arguments):
-        business = Business(self.app, principal, self.registry.key)
-        target = arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
+        business = Business(self.app, principal, self.registry.key, self.market)
+        target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
+                  or arguments.get("watch_id"))
+        slots = self.market_slots if name in MARKET_TOOLS else self.ledger_slots
         try:
-            result = await anyio.to_thread.run_sync(business.call, name, arguments, limiter=self.ledger_slots)
+            result = await anyio.to_thread.run_sync(business.call, name, arguments, limiter=slots)
         except LedgerError as exc:
             log.info("tool=%s agent=%s target=%s outcome=%s", name, principal.name, target, exc.code)
             raise ToolError(json.dumps({"code": exc.code, "message": str(exc),
@@ -108,12 +114,13 @@ class Authenticate:
         await self.inner(scope, receive, send)
 
 
-def build_app(app, *, host="127.0.0.1", port=8765, allowed_hosts=(), registry=None, **settings):
+def build_app(app, *, host="127.0.0.1", port=8765, allowed_hosts=(), registry=None, market=None, **settings):
     registry = registry or Registry()
     hosts = sorted({f"{host}:{port}", *allowed_hosts})
     security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts,
                                          allowed_origins=[f"http://{h}" for h in hosts])
-    server = BusinessMCP(app, registry, host=host, port=port, transport_security=security, **settings)
+    server = BusinessMCP(app, registry, market=market, host=host, port=port, transport_security=security,
+                         **settings)
 
     @server.custom_route("/health", methods=["GET"])
     async def health(request: Request):
@@ -122,7 +129,32 @@ def build_app(app, *, host="127.0.0.1", port=8765, allowed_hosts=(), registry=No
     return Authenticate(server.streamable_http_app(), registry), server
 
 
+def market_service(data, limits=None):
+    """Intraday routing over the configured sources, plus the durable watch registry and its collector."""
+    from strathive import settings
+    from strathive.data.intraday.collector import Collector
+    from strathive.data.intraday.galaxy import GalaxyIntraday
+    from strathive.data.intraday.service import Intraday
+    from strathive.data.intraday.watch import WatchRegistry
+
+    def sessions():
+        return data.calendar("SH")
+    limits = limits or {}
+    adapters = [GalaxyIntraday(value.get("connection", {}), sessions=sessions)
+                for name, value in data.config.get("providers", {}).items() if name == "galaxy"]
+    intraday = Intraday(adapters, sessions=sessions)
+    watches = WatchRegistry(settings.data_dir() / "intraday" / "watch.sqlite3",
+                            per_agent=limits.get("per_agent", 100), capacity=limits.get("capacity"))
+    history = data.providers.get("cnequity")  # present only when configured and enabled
+    return Market(data, intraday, watches, Collector(intraday, watches), history)
+
+
 def serve(app, *, host, port, allowed_hosts=()):
     import uvicorn
-    asgi, _ = build_app(app, host=host, port=port, allowed_hosts=allowed_hosts)
-    uvicorn.run(asgi, host=host, port=port, log_level="info")
+    market = market_service(app.data, access.load().get("market"))
+    asgi, _ = build_app(app, host=host, port=port, allowed_hosts=allowed_hosts, market=market)
+    market.collector.start()
+    try:
+        uvicorn.run(asgi, host=host, port=port, log_level="info")
+    finally:
+        market.collector.stop()

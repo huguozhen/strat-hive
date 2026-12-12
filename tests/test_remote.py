@@ -164,14 +164,14 @@ def test_agent_tokens_are_managed_on_the_server():
 
 
 @pytest.fixture
-def service(ledger):
+def service(ledger, tmp_path):
     import uvicorn
     from strathive.remote.server import build_app
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    asgi, _ = build_app(ledger, port=port)
+    asgi, _ = build_app(ledger, port=port, market=market(ledger, tmp_path)[0])
     server = uvicorn.Server(uvicorn.Config(asgi, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -214,3 +214,86 @@ def test_mcp_client_sees_only_granted_tools(service):
     access.revoke(access.load(), "hermes")
     assert httpx.post(url, json=probe, headers={**headers, "Authorization": f"Bearer {token}"}).status_code == 401
     assert httpx.get(url.replace("/mcp", "/health")).json() == {"ok": True}
+
+
+# -- market tools ---------------------------------------------------------------
+from strathive.data.intraday.service import Intraday
+from strathive.data.intraday.watch import WatchRegistry
+from strathive.data.intraday.collector import Collector
+from strathive.data.service import Data
+from strathive.remote.market import Market
+from test_intraday import Clock, Source, SESSIONS
+
+
+def market(ledger, tmp_path):
+    clock = Clock("10:00:02")
+    source = Source(clock)
+    intraday = Intraday([source], clock_source=clock, sessions=lambda: SESSIONS)
+    watches = WatchRegistry(tmp_path / "watch.sqlite3")
+    data = Data(config={}, catalog=ledger.store.catalog, providers={})
+    return Market(data, intraday, watches, Collector(intraday, watches)), source
+
+
+def test_market_only_agent_reads_quotes_without_ledger_access(ledger, tmp_path):
+    service, source = market(ledger, tmp_path)
+    reader = Business(ledger, agent("market_read"), KEY, service)
+    assert reader.call("security_lookup", {"query": "159915"})["symbol"] == "SZ.159915"
+    cold = reader.call("market_snapshot", {"securities": ["159915", "浦发银行"], "depth": 1})
+    assert [r["symbol"] for r in cold["results"]] == ["SZ.159915", "SH.600000"]
+    assert all(r["cache"] == "refreshed" for r in cold["results"]) and len(source.calls) == 1
+    hot = reader.call("market_snapshot", {"securities": ["SZ.159915"]})
+    assert hot["results"][0]["cache"] == "hit" and len(source.calls) == 1
+    bars = reader.call("intraday_bars", {"securities": ["SZ.159915"], "last": 5})["results"][0]
+    assert len(bars["bars"]) == 5 and bars["coverage"]["availability"] == "complete"
+    assert code(lambda: reader.call("history_bars", {"securities": ["SZ.159915"], "start": "2026-12-01",
+                                                     "end": "2026-12-01"})) == "history_backend_unavailable"
+    assert code(lambda: reader.call("market_snapshot", {"securities": ["999999"]})) == "not_found"
+    assert code(lambda: reader.call("run_query", {})) == "forbidden"
+    assert code(lambda: reader.call("market_watch_set", {"watch_id": "w", "items": [], "request_id": "r"})) == "forbidden"
+    capabilities = reader.call("data_capabilities", {})
+    assert capabilities["intraday_sources"][0]["source"] == "fake" and capabilities["history"]["enabled"] is False
+    assert "cache" not in json.dumps(capabilities["history"])  # no server paths
+
+
+def test_watch_lists_are_per_agent_and_shared_upstream(ledger, tmp_path):
+    clock, account, strategy, run = setup_run(ledger)
+    service, source = market(ledger, tmp_path)
+    a = Business(ledger, agent("market_watch", runs=[run], name="A"), KEY, service)
+    b = Business(ledger, agent("market_watch", name="B"), KEY, service)
+    first = a.call("market_watch_set", {"watch_id": "day", "request_id": "a1", "run_id": run,
+                                        "items": [{"security": "159915", "kinds": ["snapshot", "1m"]}]})
+    b.call("market_watch_set", {"watch_id": "day", "request_id": "b1",
+                                "items": [{"security": "SZ.159915", "kinds": ["1m"]}]})
+    assert code(lambda: b.call("market_watch_set", {"watch_id": "x", "request_id": "b2", "run_id": run,
+                                                    "items": []})) == "forbidden"
+    assert first["expires_at"] == "2026-12-11T15:00:00+08:00"
+    service.collector.tick()
+    assert service.collector.upstream["poll"] == {"snapshot": ["SZ.159915"], "1m": ["SZ.159915"]}
+    status, = a.call("market_watch_status", {})
+    assert status["revision"] == first["revision"] and status["items"][0]["snapshot"]["state"] == "ready"
+    assert [w["watch_id"] for w in b.call("market_watch_status", {})] == ["day"]
+    assert code(lambda: b.call("market_watch_status", {"watch_id": "other"})) == "not_found"
+    a.call("market_watch_set", {"watch_id": "day", "request_id": "a2", "items": [], "expected_revision": 1})
+    assert a.call("market_watch_status", {}) == []
+    assert service.watches.demand(service.intraday.clock()) == {"snapshot": [], "1m": ["SZ.159915"]}
+
+
+def test_market_identity_over_mcp(service):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    ledger, url = service
+    token = access.grant(access.load(), "quant", ["market_read"])
+
+    async def session():
+        async with streamablehttp_client(url, headers={"Authorization": f"Bearer {token}"}) as (read, write, _):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                book = await client.call_tool("market_snapshot", {"securities": ["SZ.159915"], "depth": 1})
+                return names, book
+
+    names, book = asyncio.run(session())
+    assert names == access.GRANTS["market_read"]
+    result = book.structuredContent["result"]["results"][0]
+    assert not book.isError and result["snapshot"]["bids"][0] == {"price": "4.037", "volume": 82500}

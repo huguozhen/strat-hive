@@ -10,6 +10,7 @@ from strathive.core.requests import recoverable_write
 from strathive.core.rules import require
 
 from .access import Principal, TOOLS
+from .market import Market, MarketTools
 
 
 class _Preview(Exception):
@@ -28,9 +29,10 @@ class TransactionStore:
         return nullcontext(self.tx)
 
 
-class Business:
-    def __init__(self, app, principal: Principal, preview_key: bytes):
+class Business(MarketTools):
+    def __init__(self, app, principal: Principal, preview_key: bytes, market: Market | None = None):
         self.app = app
+        self.market = market
         self.principal = principal
         self.preview_key = preview_key
 
