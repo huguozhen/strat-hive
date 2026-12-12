@@ -44,7 +44,7 @@ def test_tools_and_objects_follow_the_grant(ledger):
     clock, account, strategy, run, other = two_runs(ledger)
     scoped = Business(ledger, agent("run_read", "run_write", runs=[run]), KEY)
     assert [r["id"] for r in scoped.call("run_query", {})] == [run]
-    assert "monitoring" not in scoped.call("run_query", {"run_id": run})
+    assert "ledger_trust" not in scoped.call("run_query", {"run_id": run})["monitoring"]
     # An agent cannot tell another strategy's run from a missing one.
     assert code(lambda: scoped.call("run_query", {"run_id": other})) == "forbidden"
     assert code(lambda: scoped.call("run_query", {"run_id": 999})) == "forbidden"

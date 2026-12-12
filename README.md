@@ -52,6 +52,34 @@ CLI 面向 Agent 和自动化调用。业务命令默认返回 JSON，命令参�
 - `strathive db backup --file backup.sqlite3` 创建一致性备份。`strathive --db recovered.sqlite3 db restore --file backup.sqlite3` 恢复到新账本。恢复后可通过 `strathive setup` 选用这个文件。打开旧版账本时，向导会在迁移前生成备份。
 - `strathive security sync` 手动刷新目录，`strathive security sync-status` 查看最后一次尝试和成功时间。`strathive security import --file securities.csv` 把 CSV 导入独立的证券目录库。
 
+## 远程业务服务（MCP）
+
+一台服务机持有账本、行情会话和可选历史组件，在内网提供 `http://<内网 IP>:<端口>/mcp`。策略机上的 Agent 只需这个地址和自己的访问令牌，不必安装 StratHive、银河 SDK 或挂载服务机目录。
+
+**服务机**为每个 Agent 签发令牌并启动服务。令牌只显示一次，服务机仅保存其哈希；`--rotate` 换发新令牌，`revoke` 立即生效，无需重启。
+
+```sh
+strathive remote agent grants                       # 查看授权组及其包含的工具
+strathive remote agent grant hermes-etf --grant market_read --grant market_watch \
+    --grant run_read --grant run_write --run 3
+strathive remote serve --host 192.168.1.20 --port 8765
+```
+
+授权组按任务划分：`market_read`、`market_watch` 只涉及行情，`run_read`、`run_write` 限于 `--run` 指定的实践，`instruction_approve` 和 `trade_change` 分别批准指令、作废或更正成交，`account_read`、`account_write`、`strategy`、`deployment` 面向账户和部署管理员。Agent 只能发现和调用获授权的工具，且只能访问授权范围内的对象。服务以 Host 头校验防 DNS 重绑定；通过域名访问时用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。
+
+常驻运行可写一个 systemd 用户单元，`ExecStart` 指向上面的 `remote serve` 命令，`Restart=on-failure`。盘中行情服务读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常使用。
+
+**策略机**把服务配置为 Streamable HTTP MCP，并在请求头携带令牌：
+
+```json
+{"mcpServers": {"strathive": {"type": "http", "url": "http://192.168.1.20:8765/mcp",
+  "headers": {"Authorization": "Bearer <令牌>"}}}}
+```
+
+业务写入都带 `request_id`，超时后用相同编号和参数重试，返回原结果且只入账一次。作废和改动账目的成交更正先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。盘中工作流见 [远程 MCP 用法](skills/strathive/references/remote.md)。
+
+**本机管理入口**继续是 CLI，不经过 MCP，服务停止时也可使用。`strathive schedule register|enable|disable|status <任务|all>` 管理证券目录和历史同步定时器：register 安装或更新定义并保留启停状态，disable 停止后续触发、让正在执行的同步正常结束。原有业务 CLI 在兼容期内照常可用，执行时在 stderr 提示对应的 MCP 工具。
+
 ## 可选历史数据组件
 
 历史数据能力可在 `strathive setup` 中选择安装，也可随时单独操作：

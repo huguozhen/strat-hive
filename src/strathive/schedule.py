@@ -44,32 +44,72 @@ def systemd_quote(value, *, command_arg=False):
     return json.dumps(value, ensure_ascii=False)
 
 
-def enable(task=TASK, *, options=None):
+def tasks():
+    """Every timer StratHive installs, by its short name for `strathive schedule`."""
+    return {"security-sync": TASK, **{f"history-{name}": f"strathive-history-{name}" for name in HISTORY_TASKS}}
+
+
+def unit_directory():
+    return user_config_path("systemd") / "user"
+
+
+def write_units(task, options=None):
+    """Install or update a task's service and timer definitions; does not change whether it is enabled."""
     if task.startswith('strathive-history-'):
         options = history_options(**(options or {}))
-    directory = user_config_path("systemd") / "user"
+    directory = unit_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    for extension in ("service", "timer"):
+        filename = f"{task}.{extension}"
+        content = (RESOURCES / filename).read_text(encoding="utf-8")
+        if options is not None:
+            name = task.removeprefix('strathive-history-')
+            content = (content.replace('@AT@', options[f'{name}_at'])
+                       .replace('@TIMEOUT@', str(options['timeout_hours'] * 3600))
+                       .replace('@MAX_BATCHES@', str(options['max_batches']))
+                       .replace('@RETAIN_DAYS@', str(options['retain_days'])))
+        if extension == "service":
+            content = content.replace("@COMMAND@", " ".join(systemd_quote(arg, command_arg=True) for arg in command()))
+            for name in XDG:
+                if name in os.environ:
+                    content += f"Environment={systemd_quote(f'{name}={os.environ[name]}')}\n"
+        (directory / filename).write_text(content, encoding="utf-8")
+
+
+def systemctl(*args, timeout=15):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, check=True, timeout=timeout)
+
+
+def enable(task=TASK, *, options=None):
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        for extension in ("service", "timer"):
-            filename = f"{task}.{extension}"
-            content = (RESOURCES / filename).read_text(encoding="utf-8")
-            if options is not None:
-                name = task.removeprefix('strathive-history-')
-                content = (content.replace('@AT@', options[f'{name}_at'])
-                           .replace('@TIMEOUT@', str(options['timeout_hours'] * 3600))
-                           .replace('@MAX_BATCHES@', str(options['max_batches']))
-                           .replace('@RETAIN_DAYS@', str(options['retain_days'])))
-            if extension == "service":
-                content = content.replace("@COMMAND@", " ".join(systemd_quote(arg, command_arg=True) for arg in command()))
-                for name in XDG:
-                    if name in os.environ:
-                        content += f"Environment={systemd_quote(f'{name}={os.environ[name]}')}\n"
-            (directory / filename).write_text(content, encoding="utf-8")
-        for args in (["daemon-reload"], ["enable", "--now", f"{task}.timer"]):
-            subprocess.run(["systemctl", "--user", *args], capture_output=True, check=True, timeout=15)
+        write_units(task, options)
+        systemctl("daemon-reload")
+        systemctl("enable", "--now", f"{task}.timer")
     except (OSError, subprocess.SubprocessError):
         return False
     return True
+
+
+def registered(task):
+    return all((unit_directory() / f"{task}.{ext}").exists() for ext in ("service", "timer"))
+
+
+def status(task):
+    """Timer and job state as systemd reports them; works whether or not the MCP service runs."""
+    result = {"task": task, "registered": registered(task)}
+    if not result["registered"]:
+        return result
+    fields = "UnitFileState,ActiveState,NextElapseUSecRealtime,LastTriggerUSec"
+    timer = dict(line.split("=", 1) for line in
+                 systemctl("show", f"{task}.timer", "-p", fields).stdout.splitlines() if "=" in line)
+    job = dict(line.split("=", 1) for line in
+               systemctl("show", f"{task}.service", "-p", "ActiveState,Result,ExecMainExitTimestamp").stdout.splitlines()
+               if "=" in line)
+    result.update(enabled=timer.get("UnitFileState") == "enabled", timer_state=timer.get("ActiveState"),
+                  next_run=timer.get("NextElapseUSecRealtime") or None, last_trigger=timer.get("LastTriggerUSec") or None,
+                  job_state=job.get("ActiveState"), last_result=job.get("Result"),
+                  last_finished=job.get("ExecMainExitTimestamp") or None)
+    return result
 
 
 def cron_command():

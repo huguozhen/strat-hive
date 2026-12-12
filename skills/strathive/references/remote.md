@@ -1,0 +1,35 @@
+# 远程 MCP 用法
+
+连接 StratHive 业务 MCP 后，只使用 `tools/list` 返回的工具；看不到的工具说明当前令牌未获授权，请用户联系部署人员，不要改用 CLI 绕过。证券可传 `510300`、`SH.510300` 或准确名称，结果统一为 `SH.510300` 形式。价格和金额是人民币元的十进制字符串，股票数量为股、ETF 为份，时间带时区。
+
+## 开始一个会话
+
+1. 用 `data_capabilities` 确认可用来源、盘口深度、周期、证券数上限和历史组件。`evidence` 标明各能力是实盘验证过，还是只有手册依据。
+2. 用 `run_query` 列出授权实践，再按 ID 取 `detail`、`activities`、`versions` 或 `monitoring`。
+3. 用 `security_lookup` 解析用户提到的证券；有歧义时请用户选定。
+
+## 读行情并判断数据质量
+
+- `market_snapshot` 返回盘口。`availability` 为 `current` 时可用于决策；`market_paused` 表示午休或收盘后的最后状态；`stale` 或 `unavailable` 时 `snapshot` 为空，只能引用 `last_observation` 及其时间，向用户说明数据不足，不要当作实时价。`empty_book` 表示该侧确实无挂单。
+- `intraday_bars` 默认返回最近 5 根已收完的 1m，可用 `period="5m"`、`last` 或 `start`/`end`（K 线起点 HH:MM）。`coverage.missing_starts` 列出缺失分钟，5m 的 `complete=false` 表示其中缺分钟；缺口如实报告，不要用相邻价格补齐。`outside_session_bars` 是部分 ETF 在 11:30、15:00 额外给出的边界 K 线。只有显式 `include_forming=true` 才返回形成中的 K 线（`is_closed=false`）。
+- `history_bars` 查已发布历史，含缺口、停牌证据和快照号。结果有 `next_cursor` 时只带该游标继续翻页，直到为 null；遇到 `snapshot_changed` 从头重新查询。
+- `reference_quote` 是估值用参考价，可能降级为旧价或收盘价，必须同时报告其时间和来源；`market_close` 给指定交易日收盘价，`market_calendar` 给交易日。
+
+## 持续关注
+
+需要连续看盘时，用 `market_watch_set` 登记一份自己的清单：`items` 每项给 `security` 和 `kinds`（`snapshot`、`1m`，5m 由 1m 聚合）。默认在当个交易日收盘到期；续期或修改要带 `expected_revision`，`items=[]` 释放。`quota_exceeded` 时旧清单保持有效，按返回的剩余名额缩减。用 `market_watch_status` 查看首帧时间和分钟覆盖。没登记的证券也能直接查询，只是首次会回源、较慢。
+
+## 记录判断与成交
+
+- 每次写入都生成新的 `request_id` 并保留；超时或断线后用同一编号和完全相同的参数重试。`request_conflict` 表示编号被不同参数用过，`revision_conflict` 表示对象已变化，需要重新读取。
+- 无信号或判断依据用 `run_activity_add` 记录，`evidence` 里写明所用行情的 `as_of`、来源和覆盖。提议交易用 `instruction_submit`；批准需要单独授权。
+- 只有拿到券商回单才调用 `trade_record`，录入实际成交价、量和时间，可关联 `instruction_id`。归属不明的回单交给有账户权限的人走待归属流程。
+- 作废成交先 `trade_void_preview`，改动证券、方向、数量、价格、费用、时间或指令关联先 `trade_correct_preview`。把返回的前后差异给用户确认，再携带 `preview_id` 调用 `trade_void` 或 `trade_correct`。只改备注可直接提交。
+
+## 剧本：盘中观察与收盘复盘
+
+1. 开盘前：`run_query` 确认实践状态与版本；`market_watch_set` 登记计划跟踪的证券。
+2. 盘中每轮：批量 `market_snapshot`（同一轮的证券放在一次请求里），在分钟边界后用 `intraday_bars` 取最近已收 K 线。数据为 `stale`、缺分钟或来源报错时记为"数据不足"，不据此下结论。
+3. 有判断就记录：`run_activity_add`（无信号或观察）或 `instruction_submit`（计划），附行情时点。
+4. 收到回单后：`trade_record`，再用 `trade_query` 和 `run_query(view="monitoring")` 核对持仓与问题项。
+5. 收盘后：`run_performance` 查看收益（`return_basis` 为自实践期初），`review_save` 保存复盘，`content.start` 设为本周起点，复盘会列出本周成交及其原计划与偏离。

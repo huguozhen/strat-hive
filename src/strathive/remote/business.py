@@ -61,19 +61,31 @@ class Business(MarketTools):
         with self.app.store.transaction() as tx:
             return self.principal.run(tx, run_id)
 
-    def run_query(self, run_id: int | None = None, view: Literal['detail','activities','versions']='detail'):
+    def run_query(self, run_id: int | None = None,
+                  view: Literal['detail', 'activities', 'versions', 'monitoring'] = 'detail',
+                  as_of: str | None = None, offline: bool = False):
+        """List granted runs, or one run's detail, activities, version timeline or supervision status.
+        as_of and offline apply to the monitoring view."""
         if run_id is None:
             return [r for r in self.app.runs() if self.principal.all_objects or
                     r['id'] in self.principal.runs or r['account_id'] in self.principal.accounts]
         run = self._run(run_id)
+        require(view == 'monitoring' or (as_of is None and not offline), "as_of and offline apply to the monitoring view")
         if view == 'activities':
             return self.app.activities(run_id)
         if view == 'versions':
             return self.app.run_versions(run_id)
+        if view == 'monitoring':
+            return self._monitoring_view(run, self.app.assess_run(run_id, as_of, offline=offline))
         result = self.app.runs(run_id)
-        if not self._account_view(run):
-            result.pop('monitoring', None)  # includes the account-wide reconciliation
-        return result
+        return {**result, 'monitoring': self._monitoring_view(run, result['monitoring'])}
+
+    def _monitoring_view(self, run, status):
+        """Reconciliation and unassigned broker fills are account-wide; run-only agents see their own issues."""
+        if self._account_view(run):
+            return status
+        issues = [i for i in status['issues'] if 'reconciliation_id' not in i and 'fact_id' not in i]
+        return {**{k: v for k, v in status.items() if k != 'ledger_trust'}, 'issues': issues}
 
     def run_activity_add(self, run_id: int, kind: str, request_id: str, summary: str = '',
                          evidence: dict | None = None, occurred_at: str | None = None,

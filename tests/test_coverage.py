@@ -1,0 +1,190 @@
+"""Every CLI command has a destination; MCP never exposes management; timers are managed locally."""
+
+import json
+import subprocess
+
+import pytest
+import typer.main
+from typer.testing import CliRunner
+
+from strathive import schedule
+from strathive.cli import app, deprecation_notice, invoked_leaf
+from strathive.core.rules import LedgerError
+from strathive.data.service import Data
+from strathive.remote import access
+from strathive.remote.business import Business
+from strathive.remote.coverage import BUSINESS, MANAGEMENT
+from strathive.remote.market import Market
+from strathive.data.intraday.service import Intraday
+from test_ledger import ledger, CUTOFF
+from test_remote import KEY, agent, code
+from test_strategy_management import setup_run
+
+
+def leaves(command=None, path=()):
+    command = command or typer.main.get_command(app)
+    if getattr(command, "commands", None):
+        for name, sub in command.commands.items():
+            yield from leaves(sub, path + (name,))
+    else:
+        yield " ".join(path)
+
+
+def test_every_command_has_one_destination():
+    commands = set(leaves())
+    assert commands == set(BUSINESS) | MANAGEMENT and not set(BUSINESS) & MANAGEMENT
+    assert len(BUSINESS) == 63 and len(MANAGEMENT - {c for c in MANAGEMENT if c.split()[0] in ("remote", "schedule")}) == 28
+    assert set(BUSINESS.values()) <= access.TOOLS
+
+
+def test_mcp_catalog_has_no_management_actions():
+    everything = agent(*access.GRANTS, all_objects=True)
+    assert everything.tools == access.TOOLS
+    words = {"backup", "restore", "sync", "schedule", "install", "init", "configure_source", "maintain", "serve",
+             "grant", "revoke", "migrate", "exec", "shell"}
+    assert not {tool for tool in access.TOOLS if set(tool.split("_")) & words}
+    assert not {c.replace(" ", "_") for c in MANAGEMENT} & access.TOOLS
+
+
+def test_business_commands_point_to_their_tool(capsys):
+    assert invoked_leaf(["--db", "x.sqlite3", "trade", "add", "--run-id", "1"]) == "trade add"
+    assert invoked_leaf(["data", "history"]) is None
+    deprecation_notice(["--db", "x", "run", "pause", "--run-id", "1"])
+    assert "run_set_state" in capsys.readouterr().err
+    deprecation_notice(["db", "backup", "-f", "x"])
+    deprecation_notice(["trade", "add", "--help"])
+    assert capsys.readouterr().err == ""
+
+
+def test_run_agents_see_their_supervision_without_account_reconciliation(ledger):
+    clock, account, strategy, run = setup_run(ledger)
+    ledger.receive_trade_fact(account, {"security": "159915", "side": "buy", "count": 1, "price": "4",
+                                        "effective_at": clock.advance()}, source="broker", reason="待归属")
+    clock.advance()
+    own = Business(ledger, agent("run_read", runs=[run]), KEY)
+    owner = Business(ledger, agent("run_read", accounts=[account]), KEY)
+    status = own.call("run_query", {"run_id": run, "view": "monitoring", "offline": True})
+    full = owner.call("run_query", {"run_id": run, "view": "monitoring", "offline": True})
+    assert "ledger_trust" not in status and full["ledger_trust"]["pending_facts"]
+    assert any("fact_id" in i for i in full["issues"]) and not any("fact_id" in i for i in status["issues"])
+    assert "ledger_trust" not in own.call("run_query", {"run_id": run})["monitoring"]
+    assert code(lambda: own.call("run_query", {"run_id": run, "offline": True})) == "invalid_input"
+
+
+class Calendar:
+    name = "fake"
+
+    def calendar(self, market):
+        return ["2026-12-10", "2026-12-11", "2026-12-14"]
+
+    def close_prices(self, symbols, session_date):
+        return [{"symbol": s, "price": "4.067", "kind": "close", "provider": "fake", "as_of": None,
+                 "session_date": session_date, "retrieved_at": "2026-12-11T08:00:00+00:00"} for s in symbols]
+
+
+def test_calendar_and_close_tools(ledger):
+    data = Data(config={"providers": {}, "selection": {"calendar": ["fake"], "close": ["fake"]}},
+                providers={"fake": Calendar()},
+                catalog=ledger.store.catalog)
+    reader = Business(ledger, agent("market_read"), KEY, Market(data, Intraday([])))
+    assert reader.call("market_calendar", {"start": "2026-12-11"}) == ["2026-12-11", "2026-12-14"]
+    close = reader.call("market_close", {"securities": ["159915"], "session_date": "2026-12-11"})
+    assert close["prices"]["SZ.159915"]["price"] == "4.067" and close["missing"] == []
+    assert code(lambda: reader.call("market_close", {"securities": ["159915"], "session_date": "12/11"})) == "invalid_input"
+
+
+@pytest.fixture
+def systemd(monkeypatch):
+    calls, enabled = [], set()
+
+    def fake(*args, timeout=15):
+        calls.append(args)
+        if args[0] == "enable":
+            enabled.add(args[-1].removesuffix(".timer"))
+        if args[0] == "disable":
+            enabled.discard(args[-1].removesuffix(".timer"))
+        out = ""
+        if args[0] == "show":
+            unit = args[1]
+            if unit.endswith(".timer"):
+                state = "enabled" if unit.removesuffix(".timer") in enabled else "disabled"
+                out = f"UnitFileState={state}\nActiveState={'active' if state == 'enabled' else 'inactive'}\n" \
+                      "NextElapseUSecRealtime=Mon 2026-12-14 09:15:00 CST\nLastTriggerUSec=\n"
+            else:
+                out = "ActiveState=inactive\nResult=success\nExecMainExitTimestamp=\n"
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(schedule, "systemctl", fake)
+    monkeypatch.setattr(schedule, "command", lambda: ["/test/strathive"])
+    return calls
+
+
+def test_schedule_register_enable_disable_status(systemd):
+    runner = CliRunner()
+
+    def run(*args):
+        result = runner.invoke(app, ["schedule", *args])
+        assert result.exception is None, result.output
+        return json.loads(result.stdout)["data"]
+
+    refused = runner.invoke(app, ["schedule", "enable", "security-sync"]).exception
+    assert isinstance(refused, LedgerError) and "register first" in str(refused)
+    registered, = run("register", "security-sync")
+    assert registered["registered"] and not registered["enabled"]
+    assert not any(call[0] == "enable" for call in systemd)  # register keeps the current enable state
+    assert run("enable", "security-sync")[0]["enabled"]
+    assert run("register", "security-sync")[0]["enabled"]
+    disabled, = run("disable", "security-sync")
+    assert not disabled["enabled"] and disabled["next_run"].startswith("Mon")
+    overview = run("status")
+    assert len(overview) == 9 and sum(t["registered"] for t in overview) == 1
+    assert isinstance(runner.invoke(app, ["schedule", "status", "nightly"]).exception, LedgerError)
+    service = (schedule.unit_directory() / "strathive-security-sync.service").read_text()
+    assert '"/test/strathive"' in service
+
+
+class History:
+    """Daily bars for every calendar day; a republish bumps the snapshot."""
+    def __init__(self, limit=10000):
+        self.snapshot, self.calls, self.limit = 7, [], limit
+
+    def status(self):
+        return {"enabled": True}
+
+    def bars(self, symbols, start, end, period, adjustment):
+        from datetime import date, timedelta
+        self.calls.append((tuple(symbols), start, end))
+        days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+        rows = [{"symbol": s, "session_date": (date.fromisoformat(start) + timedelta(n)).isoformat()}
+                for s in symbols for n in range(days)]
+        if len(rows) > self.limit:
+            raise LedgerError("history_export_required", "too many")
+        return {"rows": rows, "row_count": len(rows), "snapshot": self.snapshot, "coverage": {}, "complete": True}
+
+
+def test_history_pages_share_one_snapshot(ledger):
+    history = History(limit=50)
+    data = Data(config={"providers": {}}, providers={}, catalog=ledger.store.catalog)
+    market = Market(data, Intraday([]), history=history)
+    reader = Business(ledger, agent("market_read", name="A"), KEY, market)
+    small = reader.call("history_bars", {"securities": ["159915"], "start": "2026-12-01", "end": "2026-12-10"})
+    assert small["row_count"] == 10 and small["next_cursor"] is None and len(history.calls) == 1
+
+    query = {"securities": ["159915", "600000"], "start": "2026-11-01", "end": "2026-11-30", "page_size": 20}
+    page, rows = reader.call("history_bars", query), []
+    while True:
+        rows += page["rows"]
+        if page["next_cursor"] is None:
+            break
+        page = reader.call("history_bars", {"cursor": page["next_cursor"]})
+    assert len(rows) == 60 and len({(r["symbol"], r["session_date"]) for r in rows}) == 60
+    assert all(len(call[0]) == 1 and len(range(int(call[1][-2:]), int(call[2][-2:]) + 1)) <= 20
+               for call in history.calls[2:])
+
+    first = reader.call("history_bars", query)
+    other = Business(ledger, agent("market_read", name="B"), KEY, market)
+    assert code(lambda: other.call("history_bars", {"cursor": first["next_cursor"]})) == "forbidden"
+    tampered = first["next_cursor"][:-1] + ("0" if first["next_cursor"][-1] != "0" else "1")
+    assert code(lambda: reader.call("history_bars", {"cursor": tampered})) == "invalid_input"
+    history.snapshot = 8
+    assert code(lambda: reader.call("history_bars", {"cursor": first["next_cursor"]})) == "snapshot_changed"

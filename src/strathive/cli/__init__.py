@@ -401,12 +401,38 @@ install_management(app, groups, output)
 from .remote import install as install_remote
 install_remote(app, output)
 
+from .schedule import install as install_schedule
+install_schedule(app, output)
+
+def invoked_leaf(args):
+    """The command path an argument list selects, e.g. 'trade add'; None when it stops at a group."""
+    command, path = typer.main.get_command(app), []
+    for token in args:
+        commands = getattr(command, "commands", None)
+        if not commands:
+            break
+        if token.startswith("-") or token not in commands:
+            continue  # options and their values, e.g. --db PATH
+        command = commands[token]
+        path.append(token)
+    return " ".join(path) if path and not getattr(command, "commands", None) else None
+
+
+def deprecation_notice(args):
+    """Business commands still work during the compatibility window; stdout JSON is unchanged."""
+    from strathive.remote.coverage import BUSINESS
+    tool = BUSINESS.get(invoked_leaf(args) or "")
+    if tool and "--help" not in args:
+        typer.echo(f"提示：该业务命令已迁移到 StratHive 业务 MCP 工具 {tool}，兼容期内仍可使用。", err=True)
+
+
 def main():
     args = sys.argv[1:]
     # Machine mode applies to the full invocation, including parser errors.
     options_end = args.index("--") if "--" in args else len(args)
     if "--json" in args[:options_end]:
         args = ["--json", *(item for item in args[:options_end] if item != "--json"), *args[options_end:]]
+    deprecation_notice(args[:options_end])
     try:
         return app(args=args, standalone_mode=False) or 0
     except click.Abort:
