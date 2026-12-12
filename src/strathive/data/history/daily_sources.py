@@ -19,7 +19,7 @@ from .bars import day, normalize, number, symbol, vendor_symbol
 KINDS = ('stock', 'etf')
 METHODS = {'stock': 'query_daily_history_k_AStock', 'etf': 'query_daily_history_k_ETF',
            'events': 'query_daily_adjust_factor', 'status': 'query_history_k_data_plus',
-           'instruments': 'query_stock_basic'}
+           'instruments': 'query_stock_basic', 'index': 'query_history_k_data_plus'}
 BAO = 'baostock_daily'
 VALUE_FIELDS = ('open', 'high', 'low', 'close', 'volume', 'amount')
 QUOTE = re.compile(r'^var hq_str_(sh|sz)(\d{6})="([^"]*)";?$')
@@ -49,6 +49,9 @@ def _child(kind, session, response, security=None, end=None):
         if kind == 'status':
             result = method(security, 'date,tradestatus', start_date=session,
                             end_date=end, frequency='d', adjustflag='3')
+        elif kind == 'index':
+            result = method(security, 'date,code,open,high,low,close,preclose,volume,amount', start_date=session,
+                            end_date=end, frequency='d')
         elif kind == 'instruments':
             result = method()
         else:

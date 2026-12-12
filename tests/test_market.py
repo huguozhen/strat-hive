@@ -159,15 +159,6 @@ def test_future_facts_and_valuation_during_concurrent_change(tmp_path, monkeypat
     assert exc.value.code == 'state_not_current'
 
 
-def test_cli_valuation_options(tmp_path, monkeypatch):
-    from strathive import settings
-    ledger, store = make_ledger(tmp_path)
-    account = ledger.open_account('cash', '1000', '0.0003', CUTOFF)
-    result = CliRunner().invoke(app, ['--db', str(store.path), 'valuation', 'account', '--account-id', str(account['id']), '--offline'])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)['data']['total_assets'] == '1000.00'
-
-
 def test_galaxy_bounded_snapshot_worker_uses_exchange_timestamp(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import os

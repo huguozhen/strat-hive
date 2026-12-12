@@ -1,0 +1,290 @@
+"""Streamable HTTP MCP entry: authenticates agents and exposes only their business tools."""
+import hmac
+import inspect
+import ipaddress
+import json
+import logging
+from typing import Any
+
+import anyio
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
+
+from strathive.core.rules import LedgerError, require
+
+from . import access
+from .business import Business
+from .exports import Exports
+from .market import MARKET_TOOLS, Market
+from .runtime import Activity, networks as parse_networks, parse_listen, running
+
+log = logging.getLogger("strathive.remote")
+PRINCIPAL = "strathive.principal"
+RETRYABLE = {"busy"}
+
+
+class Registry:
+    """Agent table re-read when its file changes, so revocation needs no restart."""
+    def __init__(self):
+        self._stamp = None
+        self.config = access.load()
+        self.key = access.preview_key(self.config)
+
+    def authenticate(self, token):
+        try:
+            stamp = access.path().stat().st_mtime_ns
+        except FileNotFoundError:
+            stamp = None
+        if stamp != self._stamp:
+            self.config, self._stamp = access.load(), stamp
+        return access.authenticate(self.config, token)
+
+
+def principal_of(ctx_request):
+    principal = ctx_request.scope.get(PRINCIPAL) if ctx_request is not None else None
+    if principal is None:
+        raise ToolError(json.dumps({"code": "unauthenticated", "message": "missing agent identity",
+                                    "retryable": False}))
+    return principal
+
+
+class BusinessMCP(FastMCP):
+    def __init__(self, app, registry, *, market=None, ledger=True, ledger_slots=4, market_slots=8, **settings):
+        super().__init__("StratHive", instructions=(
+            "StratHive business service. Write tools need a stable request_id; retry with the same "
+            "request_id and inputs after a timeout. Amounts are decimal strings in CNY."), **settings)
+        self.app = app
+        self.registry = registry
+        self.market = market
+        self.ledger = ledger
+        self.activity = Activity()
+        self.ledger_slots = anyio.CapacityLimiter(ledger_slots)
+        # Source calls can block for seconds; they get their own capacity so ledger writes are not starved.
+        self.market_slots = anyio.CapacityLimiter(market_slots)
+        for name in sorted(access.TOOLS):
+            self._register(name)
+
+    async def list_tools(self):
+        principal = principal_of(self._mcp_server.request_context.request)
+        offered = principal.tools if self.ledger else principal.tools & MARKET_TOOLS
+        return [tool for tool in await super().list_tools() if tool.name in offered]
+
+    async def call_tool(self, name, arguments):
+        """Grant and argument checks answer in the service's error shape, ahead of the SDK's own validation."""
+        principal = principal_of(self._mcp_server.request_context.request)
+        try:
+            Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger).check(name, arguments)
+        except LedgerError as exc:
+            log.info("tool=%s agent=%s outcome=%s", name, principal.name, exc.code)
+            self.activity.note(principal.name, name, exc.code)
+            raise ToolError(json.dumps({"code": exc.code, "message": str(exc), "retryable": False},
+                                       ensure_ascii=False)) from exc
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            # The SDK prefixes tool errors with prose; agents get the service's JSON error alone.
+            if isinstance(exc.__cause__, ToolError):
+                raise exc.__cause__ from None
+            raise
+
+    async def invoke(self, principal, name, arguments):
+        business = Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger)
+        target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
+                  or arguments.get("watch_id"))
+        slots = self.market_slots if name in MARKET_TOOLS else self.ledger_slots
+        try:
+            result = await anyio.to_thread.run_sync(business.call, name, arguments, limiter=slots)
+        except LedgerError as exc:
+            log.info("tool=%s agent=%s target=%s outcome=%s", name, principal.name, target, exc.code)
+            self.activity.note(principal.name, name, exc.code)
+            raise ToolError(json.dumps({"code": exc.code, "message": str(exc),
+                                        "retryable": exc.code in RETRYABLE}, ensure_ascii=False)) from exc
+        log.info("tool=%s agent=%s target=%s outcome=ok", name, principal.name, target)
+        self.activity.note(principal.name, name, "ok")
+        return {"result": result}
+
+    def _register(self, name):
+        method = getattr(Business, name)
+        params = [p for p in inspect.signature(method).parameters.values() if p.name != "self"]
+        server = self
+
+        async def tool(ctx: Context, **arguments) -> dict[str, Any]:
+            return await server.invoke(principal_of(ctx.request_context.request), name, arguments)
+
+        context = inspect.Parameter("ctx", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Context)
+        tool.__signature__ = inspect.Signature([context, *params], return_annotation=dict[str, Any])
+        tool.__annotations__ = {"ctx": Context, **{p.name: p.annotation for p in params}, "return": dict[str, Any]}
+        tool.__name__ = name
+        self.add_tool(tool, name=name, description=inspect.getdoc(method) or name.replace("_", " "),
+                      structured_output=True)
+
+
+class Authenticate:
+    """Source-network and bearer-token gate in front of the MCP endpoint; tokens never reach logs.
+
+    /health is open; /admin/status answers only the admin secret from the service record (same machine user)."""
+    def __init__(self, inner, registry, *, networks=(), admin_secret=None):
+        self.inner = inner
+        self.registry = registry
+        self.networks = list(networks)
+        self.admin_secret = admin_secret
+
+    def _network_allowed(self, scope):
+        if not self.networks:
+            return True
+        client = (scope.get("client") or ("",))[0]
+        try:
+            address = ipaddress.ip_address(client)
+        except ValueError:
+            return False
+        return address.is_loopback or any(address in network for network in self.networks)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        if not self._network_allowed(scope):
+            response = JSONResponse({"error": {"code": "forbidden", "message": "source network not allowed"}},
+                                    status_code=403)
+            return await response(scope, receive, send)
+        headers = dict(scope["headers"])
+        if scope["path"] == "/admin/status":
+            offered = headers.get(b"x-strathive-admin", b"").decode("latin-1")
+            if not (self.admin_secret and hmac.compare_digest(offered, self.admin_secret)):
+                return await JSONResponse({"error": {"code": "forbidden"}}, status_code=403)(scope, receive, send)
+        elif scope["path"] != "/health":
+            scheme, _, token = headers.get(b"authorization", b"").decode("latin-1").partition(" ")
+            principal = self.registry.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+            if principal is None:
+                response = JSONResponse({"error": {"code": "unauthenticated", "message": "valid bearer token required"}},
+                                        status_code=401, headers={"WWW-Authenticate": "Bearer"})
+                return await response(scope, receive, send)
+            scope[PRINCIPAL] = principal
+        await self.inner(scope, receive, send)
+
+
+def allowed_host_headers(listen, extra=()):
+    """Host headers a client may send: each listen address, localhost for loopback, plus explicit names."""
+    hosts = set(extra)
+    for host, port in listen:
+        hosts.add(f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+        if ipaddress.ip_address(host).is_loopback:
+            hosts.add(f"localhost:{port}")
+    return sorted(hosts)
+
+
+def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=None, market=None,
+              networks=(), record=None, ledger=True, **settings):
+    registry = registry or Registry()
+    hosts = allowed_host_headers(listen, allowed_hosts)
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts,
+                                         allowed_origins=[f"http://{h}" for h in hosts])
+    server = BusinessMCP(app, registry, market=market, ledger=ledger, transport_security=security, **settings)
+
+    @server.custom_route("/health", methods=["GET"])
+    async def health(request: Request):
+        return JSONResponse({"ok": True})
+
+    @server.custom_route("/exports/{export_id}", methods=["GET"])
+    async def download(request: Request):
+        principal = request.scope.get(PRINCIPAL)
+        try:
+            require(principal is not None and "history_export" in principal.tools,
+                    "history_export is not granted to this agent", "forbidden")
+            require(market is not None and market.exports is not None, "exports are not available", "not_found")
+            path, meta = market.exports.file(principal.name, request.path_params["export_id"])
+        except LedgerError as exc:
+            status = {"forbidden": 403, "not_found": 404, "not_ready": 409}.get(exc.code, 400)
+            return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=status)
+        media = "text/csv" if meta["format"] == "csv" else "application/x-ndjson"
+        return FileResponse(path, media_type=media, filename=f"strathive-history-{meta['export_id']}.{meta['format']}",
+                            headers={"X-Content-SHA256": meta["sha256"], "X-Row-Count": str(meta["row_count"])})
+
+    @server.custom_route("/admin/status", methods=["GET"])
+    async def status(request: Request):
+        view = {key: value for key, value in (record or {}).items() if key != "admin_secret"}
+        view.update(server.activity.view(), agents_configured=len(registry.config.get("agents", {})))
+        if market is not None:
+            view["market"] = await anyio.to_thread.run_sync(market_status, market)
+        return JSONResponse(view)
+
+    secret = (record or {}).get("admin_secret")
+    return Authenticate(server.streamable_http_app(), registry, networks=networks, admin_secret=secret), server
+
+
+def market_status(market):
+    """Collector demand, cache size, source calls and session health; never credentials."""
+    view = {"collector": market.collector.status(), "source_stats": dict(market.intraday.stats),
+            "sources": {}}
+    for adapter in market.intraday.adapters:
+        if hasattr(adapter, "status"):
+            view["sources"][adapter.name] = adapter.status()
+    return view
+
+
+def market_service(data, limits=None):
+    """Intraday routing over the configured sources, plus the durable watch registry and its collector."""
+    from strathive import settings
+    from strathive.data.intraday.collector import Collector
+    from strathive.data.intraday.galaxy import GalaxyIntraday
+    from strathive.data.intraday.service import Intraday
+    from strathive.data.intraday.watch import WatchRegistry
+
+    def sessions():
+        return data.calendar("SH")
+    limits = limits or {}
+    adapters = [GalaxyIntraday(value.get("connection", {}), sessions=sessions)
+                for name, value in data.config.get("providers", {}).items() if name == "galaxy"]
+    intraday = Intraday(adapters, sessions=sessions)
+    watches = WatchRegistry(settings.data_dir() / "intraday" / "watch.sqlite3",
+                            per_agent=limits.get("per_agent", 100), capacity=limits.get("capacity"))
+    history = data.providers.get("cnequity")  # present only when configured and enabled
+    exports = Exports(settings.data_dir() / "remote" / "exports")
+    return Market(data, intraday, watches, Collector(intraday, watches), history, exports)
+
+
+def _uvicorn_server():
+    import uvicorn
+
+    class Server(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            super().handle_exit(sig, frame)
+            # uvicorn re-raises the stop signal after shutting down; ending normally lets cleanup run.
+            self._captured_signals.clear()
+    return Server
+
+
+def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
+    """Serve every listen address from one process: one ledger writer, one cache, one collector."""
+    import socket
+    import uvicorn
+
+    _Server = _uvicorn_server()
+    addresses = [parse_listen(value) for value in listen]
+    require(bool(addresses), "give at least one --listen HOST:PORT")
+    allowed = parse_networks(networks)
+    sockets = []
+    try:
+        for host, port in addresses:
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+            sockets.append(sock)
+    except OSError as exc:
+        for sock in sockets:
+            sock.close()
+        raise LedgerError("address_unavailable", f"cannot listen on {host}:{port}: {exc.strerror}") from None
+    with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
+        market = market_service(app.data, access.load().get("market"))
+        asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
+                            networks=allowed, record=record, ledger=ledger)
+        market.collector.start()
+        try:
+            # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
+            config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
+            _Server(config).run(sockets=sockets)
+        finally:
+            market.collector.stop()

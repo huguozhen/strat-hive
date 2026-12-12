@@ -1,4 +1,4 @@
-"""Market data commands with no ledger initialization requirement."""
+"""Data source administration and read-only market diagnostics; no ledger required."""
 import typer
 from strathive.data.service import Data, configuration
 from strathive import settings
@@ -7,11 +7,9 @@ from strathive.core.rules import require
 
 def install(app, output):
     data = typer.Typer(help='行情、来源及诊断。', no_args_is_help=True)
-    valuation = typer.Typer(help='账户和运行的参考市值。', no_args_is_help=True)
     app.add_typer(data, name='data')
     from .history import install as install_history
     install_history(data, output)
-    app.add_typer(valuation, name='valuation')
 
     @data.command('status')
     def status():
@@ -40,15 +38,3 @@ def install(app, output):
         service = Data()
         symbols = [service.instruments(s)['symbol'] for s in security]
         output(service.quotes(symbols, refresh, offline))
-
-    @valuation.command('account')
-    def account(ctx: typer.Context, account_id: int = typer.Option(...), refresh: bool = False, offline: bool = False):
-        output(ctx.obj.ledger.valuation(account_id=account_id, refresh=refresh, offline=offline))
-
-    @valuation.command('run')
-    def run(ctx: typer.Context, run_id: int = typer.Option(...), refresh: bool = False, offline: bool = False):
-        output(ctx.obj.ledger.valuation(run_id=run_id, refresh=refresh, offline=offline))
-
-    @valuation.command('complete')
-    def complete(ctx: typer.Context, run_id: int = typer.Option(...)):
-        output(ctx.obj.ledger.complete_valuation(run_id))

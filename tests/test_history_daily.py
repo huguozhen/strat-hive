@@ -209,7 +209,7 @@ def test_all_timer_overrides_and_each_manual_cli_entry(monkeypatch):
     monkeypatch.setattr(History, 'status', lambda self: {'initialized': True})
     monkeypatch.setattr(History, 'call', lambda self, action, **kwargs: calls.append((action, kwargs)) or {'complete': True})
     monkeypatch.setattr(schedule, 'enable', lambda name, options: calls.append((name, options)) or True)
-    expected = ['15:45','17:45','17:55','18:25','18:20','20:15','08:15','03:40']
+    expected = ['15:45','17:45','17:55','18:25','18:20','18:50','20:15','08:15','03:40']
     runner = CliRunner()
     tokens = ['data', 'history', 'schedule']
     for name, at in zip(schedule.HISTORY_TASKS, expected, strict=True):
@@ -219,7 +219,10 @@ def test_all_timer_overrides_and_each_manual_cli_entry(monkeypatch):
         options = next(result for task, result in calls if task == f'strathive-history-{name}')
         assert options[f'{name}_at'] == at
         assert runner.invoke(app, ['data','history','run',name]).exit_code == 0
-        assert calls[-1][1]['request']['job'] == name
+        if name == 'indices':
+            assert calls[-1] == ('index_sync', {'request': {'symbols': None, 'start': None, 'scheduled': False}})
+        else:
+            assert calls[-1][1]['request']['job'] == name
 
 
 def test_quote_uses_dated_closing_snapshot_without_waiting_for_realtime(tmp_path, monkeypatch):

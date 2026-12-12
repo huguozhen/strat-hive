@@ -1,6 +1,13 @@
 # 策略蜂巢（StratHive）
 
-在本机记录券商账户、策略运行、成交和资产交接，并与券商账面数据对账。一次策略运行归属一个策略和一个资金账户，独立记录资金、持仓和绩效。策略版本可以在运行内切换，资金归属由建账、启动、结束和交接操作管理。
+记录券商账户、策略实践、成交和资产交接，与券商账面对账，并为策略 Agent 提供盘中盘口和分钟行情。一次策略实践归属一个策略和一个资金账户，独立记录资金、持仓和绩效。策略版本可以在实践内切换，资金归属由建账、启动、结束和交接操作管理。
+
+StratHive 装在一台服务机上，提供两种入口：
+
+- **业务 MCP 服务**：策略 Agent 通过它记账、查询、复盘和看行情。Agent 可以在服务机本机，也可以在同一局域网的其他机器上，用法相同。
+- **运维 CLI**：在服务机上管理账本、数据源、历史组件、定时任务、MCP 服务和 Agent 令牌，通常由装了运维 Skill 的 Agent 代为执行。
+
+从 v0.3.0 起，业务操作只能通过 MCP 完成，原有的业务命令（`account`、`run`、`trade`、`instruction` 等）已移除，执行时会提示对应的 MCP 工具。旧命令与工具的对照见 [旧业务命令对照](docs/F003-remote-services/旧业务命令对照.md)。
 
 ## Ubuntu 24.04 x86-64 安装
 
@@ -12,13 +19,18 @@ sudo apt install ./strathive_<版本>_amd64.deb
 strathive setup
 ```
 
-向导可打开已有 StratHive 账本，或在默认目录 `~/.local/share/strathive/` 及自选目录新建账本。账本文件保存账户、成交和策略运行等业务记录，建议定期备份到另一块磁盘或其他存储介质。证券目录另存到 `~/.cache/strathive/reference/`，可以重新同步。
+向导可打开已有 StratHive 账本，或在默认目录 `~/.local/share/strathive/` 及自选目录新建账本。账本文件保存账户、成交和策略实践等业务记录，建议定期备份到另一块磁盘或其他存储介质。证券目录另存到 `~/.cache/strathive/reference/`，可以重新同步。
 
 推荐使用银河星耀数智。请先联系中国银河证券客户经理申请账号和密码，向导会安装 SDK 并测试连接。暂时没有账号时可选择公开证券目录。首次同步后，两种来源都按北京时间 09:15 每日刷新。没有 systemd 用户会话时，向导会给出手动启用和 cron 配置提示。
 
-向导完成后，把终端显示的提示词复制给你常用的本机 Agent，例如 Hermes、OpenClaw、Codex 或 WorkBuddy。提示词包含与当前安装版本匹配的 GitHub Skill 目录，也提供安装包内的备用路径 `/usr/share/strathive/skills/strathive`。
+向导完成后会给出两段说明：
 
-## 从源码运行与接入 Agent
+- 一段提示词，复制给服务机上负责运维的 Agent（例如 Hermes、OpenClaw、Codex 或 WorkBuddy），让它安装运维 Skill **`strathive-admin`**。
+- 策略 Agent 的接入方式：由运维 Agent 启动 MCP 服务并签发令牌，再为策略 Agent 安装策略 Skill **`strathive`**。
+
+两个 Skill 都提供与当前版本匹配的 GitHub 目录，安装包内也有备用副本，位于 `/usr/share/strathive/skills/`。
+
+## 从源码运行
 
 在仓库根目录使用 `uv` 安装锁定依赖。项目固定使用 CPython 3.14。
 
@@ -28,29 +40,73 @@ export PATH="$PWD/.venv/bin:$PATH"
 strathive --help
 ```
 
-将仓库中的 `skills/strathive` 复制到项目的 `.agents/skills/strathive`，并让 Codex 会话继承上述 `PATH`。启动新会话后，使用 `$strathive` 操作账本。
+把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive`，并按下文接入 MCP 服务。
 
-## 用 Agent 操作 StratHive
+## 业务 MCP 服务
 
-可以先用独立账本体验，告诉 Agent：
+服务机持有账本、行情会话和可选历史组件，在 `http://<地址>:<端口>/mcp` 提供服务。策略 Agent 只需要这个地址和自己的访问令牌，不必安装 StratHive 或银河 SDK，也不必挂载服务机目录。
 
-> 使用 $strathive，在 demo.sqlite3 建一个示例账本。建立一个只有 10,000 元现金的券商账户，佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动一次运行，分配 2,000 元期初现金。
+**服务机**为每个 Agent 签发令牌，并启动服务。令牌写入 `--token-file` 指定的文件（权限 600），不在终端显示；服务机只保存令牌的哈希。`--rotate` 换发新令牌；`revoke` 撤销令牌，立即生效，无需重启服务。
 
-随后可以让 Agent 记录实际成交、查询运行持仓、导入券商快照对账，或查询行情与管理可选历史组件。结束运行时，先告知 Agent 剩余证券是已经卖出，还是要交给同一账户的新运行。关键写入由 Agent 确认所需输入并依据 CLI 结果反馈。
+```sh
+strathive remote agent grants                       # 查看授权组及其包含的工具
+strathive remote agent grant hermes-etf --grant market_read --grant market_watch \
+    --grant run_read --grant run_write --run 3 --token-file ~/hermes-etf.token
+strathive remote serve --listen 127.0.0.1:8765                            # 只供本机 Agent
+strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
+    --allow-network 192.168.1.0/24                                        # 本机与局域网 Agent
+```
 
-建账或修改账户时可分别提供股票、ETF 佣金费率，例如股票 0.03%、ETF 0.01%。CLI 使用 `--stock-commission-rate 0.0003 --etf-commission-rate 0.0001`，也可在 `account edit` 中单独修改其中一类。
+只提供行情、不涉及账本的部署，用 `--no-ledger` 启动，不需要账本文件。一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
-## CLI 契约与排障
+授权组按任务划分：
 
-CLI 面向 Agent 和自动化调用。业务命令默认返回 JSON，命令参数用 `--help` 查看。CLI 默认使用向导选定的账本，全局 `--db PATH` 可覆盖单次操作。下列接口和 [结构化输入示例](skills/strathive/references/inputs.md) 描述本版设计，排障时以安装版本的帮助为准。
+- `market_read`、`market_watch`：只涉及行情。
+- `run_read`、`run_write`：限于 `--run` 指定的实践。
+- `instruction_approve`：批准指令。`trade_change`：作废或更正成交。
+- `strategy`：配合 `--strategy ID` 修改并发布指定策略的版本；新建策略需要 `--all-objects`。
+- `account_read`、`account_write`、`deployment`：面向账户和部署管理员。
 
-- `account open --opening FILE` 按券商快照建账。全部期初持仓归该账户的存量承接运行，现金默认留在未分配余额。建账后再为正式运行分配资金。
-- `strategy create` 创建无版本策略，可附 Markdown 正文或 JSON 定义。`strategy version enable` 发布首版，`strategy version create` 发布后续快照。`run version apply` 在同一运行中登记版本切换。
-- `instruction submit`、`instruction accept` 管理交易指令。`trade add` 可直接记成交，也可通过 `--instruction-id` 关联指令。用 `trade audit` 查询更正和撤销。
-- `reconciliation record` 保存指定时点的券商对账证据。`run monitoring status` 查看运行状态、执行健康和账本可信度。`run performance` 查询累计收益及版本时间线，`run review create` 保存复盘，`report daily` 提取日报数据。
-- `run show ID` 返回运行资产、版本历史和监督状态。关键写入可用同一个请求 ID 与原输入恢复已提交结果。
-- `strathive db backup --file backup.sqlite3` 创建一致性备份。`strathive --db recovered.sqlite3 db restore --file backup.sqlite3` 恢复到新账本。恢复后可通过 `strathive setup` 选用这个文件。打开旧版账本时，向导会在迁移前生成备份。
-- `strathive security sync` 手动刷新目录，`strathive security sync-status` 查看最后一次尝试和成功时间。`strathive security import --file securities.csv` 把 CSV 导入独立的证券目录库。
+行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史覆盖 ETF 跟踪的指数。
+
+Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。同机 Agent 也要携带令牌，以便按 Agent 授权和审计。`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
+
+**策略 Agent** 把服务配置为 Streamable HTTP MCP，地址为 `http://<服务地址>/mcp`，请求头带 `Authorization: Bearer <令牌>`。同机时地址用 `127.0.0.1:8765`，令牌直接取自 `--token-file` 写出的文件；跨机时，由用户把令牌文件转交到策略机。建议用环境变量传递令牌，不要把令牌写进可能提交到版本库的配置文件。
+
+```sh
+export STRATHIVE_TOKEN="$(cat ~/hermes-etf.token)"
+
+# Codex
+codex mcp add strathive --url http://192.168.1.20:8765/mcp --bearer-token-env-var STRATHIVE_TOKEN
+
+# Claude Code
+claude mcp add --transport http strathive http://192.168.1.20:8765/mcp \
+    --header "Authorization: Bearer $STRATHIVE_TOKEN"
+```
+
+Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后的令牌保存在本机用户配置中，换发令牌后需要重新添加。其他支持 Streamable HTTP 的客户端，按各自的配置格式填写同样的地址和请求头，例如：
+
+```json
+{"mcpServers": {"strathive": {"type": "http", "url": "http://192.168.1.20:8765/mcp",
+  "headers": {"Authorization": "Bearer <令牌>"}}}}
+```
+
+本期只提供 HTTP 传输。只支持 stdio 的客户端暂不能接入。
+
+可以先让策略 Agent 在测试账本上体验：
+
+> 使用 $strathive，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动一次实践，分配 2,000 元期初现金。
+
+业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive/references/mcp.md) 和 [结构化参数](skills/strathive/references/inputs.md)。
+
+## 运维 CLI
+
+运维 CLI 在服务机上运行，返回 JSON，不经过 MCP，服务停止时也能使用。默认使用向导选定的账本，全局 `--db PATH` 可以指定单次操作的账本。
+
+- `strathive db backup --file backup.sqlite3` 创建一致性备份。`strathive --db recovered.sqlite3 db restore --file backup.sqlite3` 恢复到新账本，恢复后可通过 `strathive setup` 选用这个文件。打开旧版账本时，向导会在迁移前生成备份。
+- `strathive security sync` 手动刷新证券目录，`security sync-status` 查看最近一次尝试和成功时间，`security import --file securities.csv` 把 CSV 导入独立的证券目录库。`security lookup` 用于核对证券。
+- `strathive schedule register|enable|disable|status <任务|all>` 管理证券目录和历史同步定时器。register 安装或更新定义，并保留原有的启停状态；disable 停止后续触发，正在执行的同步会正常结束。
+- `strathive data status|doctor|configure|quote|bars` 管理数据源并核对行情，历史组件命令见下节。
 
 ## 可选历史数据组件
 
@@ -62,7 +118,7 @@ strathive data history status
 strathive data history uninstall
 ```
 
-主包包含账本、CLI 和 Python 运行时。历史组件启用时再下载锁定的 CNEquity 0.25.0 及其依赖，安装到独立环境；用户无需另装 Python、uv、Git 或编译工具。首次安装需要网络，约数百 MB 下载及约 0.8GB 安装空间；DuckDB 扩展准备后复用缓存。主包不包含这些重依赖。
+主包包含账本、MCP 服务、运维 CLI 和 Python 运行时。历史组件启用时再下载锁定的 CNEquity 0.25.0 及其依赖，安装到独立环境；用户无需另装 Python、uv、Git 或编译工具。首次安装需要网络，约数百 MB 下载及约 0.8GB 安装空间；DuckDB 扩展准备后复用缓存。主包不包含这些重依赖。
 
 安装只准备软件、检查临时离线样本并初始化历史库，不自动采集全市场或启用历史定时器。需要行情时再指定证券、日期和周期：
 
@@ -75,9 +131,11 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 正式发布的 `.deb` 内含与该版本对应的制品地址和 SHA-256。离线时可从同一 Release 下载独立的 `strathive-history-*.tar.gz`，用 `data history install --bundle FILE` 安装；首次准备扩展仍需要网络或已有扩展缓存。源码开发或未发布构建须先生成制品及清单，并传入 `--manifest FILE --bundle FILE`，不会自动安装未经锁定的最新版。
 
-新版本 Skill 名为 **`strathive`**，包含账本、行情和组件管理三个流程；安装向导提供对应版本链接及本机副本。此前已安装的 `strathive-ledger` 仍可使用原账本命令，需要新能力时按向导更新为 `strathive`。
+从 v0.3.0 起 Skill 分为两个：运维 Agent 使用 **`strathive-admin`**，管理服务、令牌、数据源、历史组件和定时任务；策略 Agent 使用 **`strathive`**，只通过 MCP 工作。安装向导提供与版本对应的链接和本机副本。此前的 `strathive` Skill 描述的是已移除的业务命令，需要按向导更新。
 
 ## 升级与回滚
+
+v0.3.0 移除了业务 CLI。依赖 `strathive account …`、`trade …` 等命令的脚本需要在升级前改为 MCP 客户端；账本结构不变，回滚到 v0.2.9 后可继续使用同一账本。
 
 升级前执行 `systemctl --user stop strathive-security-sync.timer strathive-security-sync.service` 并备份账本。安装新版后运行 `strathive setup`，打开现有账本并重新启用每日同步。回滚时用 `sudo apt install --allow-downgrades ./strathive_<旧版本>_amd64.deb`，如需恢复迁移前状态，使用相应备份恢复到新文件。
 
@@ -95,20 +153,18 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 ## 盘中参考估值
 
-目录和行情可分别选择来源。已有银河连接可用以下命令选用银河行情；该命令保存选择，不代表已实连通过。`doctor --online` 验证日历，盘中 `quote --refresh` 验证实际报价。没有 SDK、账号或权限时，相关功能返回不可用或旧价降级，账本操作仍可使用。
+目录和行情可分别选择来源。已有银河连接时，可用以下命令选用银河行情；该命令只保存选择，不代表连接已验证。`doctor --online` 验证日历，盘中用 `quote --refresh` 验证实际报价。没有 SDK、账号或权限时，相关功能返回不可用或降级为旧价，账本操作仍可使用。策略 Agent 通过 MCP 的 `reference_quote` 和 `valuation_query` 获取同一套报价和参考市值。
 
 ```sh
 strathive data configure --provider galaxy
 strathive data status
 strathive data doctor --online
 strathive data quote --security SH.600000 --security SZ.159915 --refresh
-strathive valuation account --account-id 1
-strathive valuation run --run-id 1 --offline
 ```
 
 默认报价缓存约 60 秒，`--refresh` 跳过短缓存，`--offline` 禁止联网。结果保留价格时间、来源和降级说明；完整缺价的持仓不会按零值或成本计入总资产。行情 SDK 只在有界子进程中运行，不需要行情守护进程。
 
-带持仓建账、持仓交接会按生效日期自动获取收盘价并回显；行情不可用时事实仍可入账，市值标为待估值。配置恢复后可用 `strathive valuation complete --run-id 1` 补齐空缺计量，已保存价格保持原值。期初及交接价格随账本备份，不依赖行情缓存恢复。
+带持仓建账、持仓交接会按生效日期自动获取收盘价并回显；行情不可用时事实仍可入账，市值标为待估值。配置恢复后，可通过 MCP 的 `valuation_complete` 补齐空缺市值，已保存的价格保持原值。期初及交接价格随账本备份，不依赖行情缓存恢复。
 
 历史数据的范围、复权、聚合和资源约定见 [F001 阶段 D](docs/F001-data-service/D阶段历史数据.md)。
 
@@ -132,13 +188,16 @@ strathive data history doctor --probe
 
 ```sh
 strathive data history schedule --snapshot-at 15:35 --daily-at 17:40 \
-  --review-at 17:50 --factors-at 18:10 --minute-at 18:15 \
+  --review-at 17:50 --factors-at 18:10 --minute-at 18:15 --indices-at 18:40 \
   --retry-at 20:00 --preopen-at 08:45 --maintain-at 04:00
 strathive data history run snapshot
 strathive data history run minute
 strathive data history run factors
+strathive data history run indices
 strathive data history run maintain
 ```
+
+`run indices` 收集最新交易所基金目录中 ETF 跟踪的指数及主流指数的日线点位，首次从 2016 年起回补。交易所代码（如 `SH.000300`）取自 BaoStock，中证、国证独有的指数分别写作 `CSI.931151`、`CNI.980017`，取自两家指数公司官网。早年只有收盘点位的行开高低留空，标记 `close_only`。恒生、海外、债券和商品指数没有来源，在 `uncovered` 中列出。
 
 `data sync --period 1d` 运行增量和复查，可用 `--without-factors` 拆分。日线和因子按交易日采集，不再支持逐证券的定向同步；需要回刷某段日期时用 `data history backfill --start --end`（先预览，再加 `--apply`）。`--security`、起止日期和 `--completed-only` 只用于 `--period 1m` 的分钟线。使用 `data history status` 查看历史取数源、最新日线、因子与剩余缺口。
 

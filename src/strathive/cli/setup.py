@@ -94,16 +94,19 @@ def galaxy_config(previous):
 
 
 def show_agent_setup():
-    """用已安装的发行版版本生成与 CLI 匹配的 Skill 链接。"""
+    """运维 Skill 装在服务机的运维 Agent 上；策略 Agent 经 MCP 接入，Skill 与发行版版本匹配。"""
     tag = f"v{version('strathive')}"
-    url = f"{SKILL_REPO}/tree/{tag}/skills/{SKILL_NAME}"
-    local_path = f"/usr/share/strathive/skills/{SKILL_NAME}"
-    typer.echo("\n将下面这段提示词复制给本机常用的 Agent（如 Hermes、OpenClaw、Codex 或 WorkBuddy）。\n")
-    typer.echo(f"我已经安装并配置了 StratHive {tag}。请按你自己的 Skill 安装方式，将 {SKILL_NAME} 安装到本机。\n"
-               f"请使用与当前版本匹配的目录 {url}\n"
-               f"如果 GitHub 目录暂时无法访问，请使用本机安装包附带的目录 {local_path}\n"
+    admin, strategy = f"{SKILL_NAME}-admin", SKILL_NAME
+    typer.echo("\n将下面这段提示词复制给本机负责运维的 Agent（如 Hermes、OpenClaw、Codex 或 WorkBuddy）。\n")
+    typer.echo(f"我已经安装并配置了 StratHive {tag}。请按你自己的 Skill 安装方式，将 {admin} 安装到本机。\n"
+               f"请使用与当前版本匹配的目录 {SKILL_REPO}/tree/{tag}/skills/{admin}\n"
+               f"如果 GitHub 目录暂时无法访问，请使用本机安装包附带的目录 /usr/share/strathive/skills/{admin}\n"
                "请保留完整目录结构，包括 SKILL.md 和 references。安装后确认你能发现这个 Skill，"
                "运行 `strathive --help` 验证命令可用，并告诉我如何调用它。")
+    typer.echo("\n策略 Agent 不需要 StratHive 命令，通过业务 MCP 服务读写账本和行情，可在本机或同一局域网的其他机器上。"
+               "请让运维 Agent 启动服务并为策略 Agent 签发令牌，再为策略 Agent 安装 "
+               f"{strategy} Skill：{SKILL_REPO}/tree/{tag}/skills/{strategy}"
+               f"（本机备用目录 /usr/share/strathive/skills/{strategy}）。")
 
 
 def offer_history():

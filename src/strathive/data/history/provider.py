@@ -155,13 +155,23 @@ class History:
             require(process.returncode == 0, '历史进程异常退出。', 'history_backend_failed')
             return result['data']
 
-    def bars(self, symbols, start, end, period='1d', adjustment='none', output=None):
+    def bars(self, symbols, start, end, period='1d', adjustment='none', output=None, *, snapshot=None,
+             lease_seconds=None):
         window(start, end, utcnow())
         require(period in PERIODS, '不支持的 K 线周期。')
         require(adjustment in ('none', 'qfq', 'hfq'), '复权参数为 none、qfq 或 hfq。')
         require(bool(symbols), '历史查询须指定证券。')
         return self.call('bars', symbols=sorted({symbol(s) for s in symbols}), start=start, end=end,
-                         period=period, adjustment=adjustment, output=str(Path(output).resolve()) if output else None)
+                         period=period, adjustment=adjustment, output=str(Path(output).resolve()) if output else None,
+                         snapshot=snapshot, lease_seconds=lease_seconds)
+
+    def index_list(self):
+        """Indices the history library covers (with tracking ETFs and stored range) and the uncovered ones."""
+        return self.call('index_list')
+
+    def index_sync(self, *, symbols=None, start=None, scheduled=False):
+        return self.call('index_sync', request={'symbols': sorted({symbol(s) for s in symbols or ()}) or None,
+                                                'start': start, 'scheduled': scheduled})
 
     def calendar(self, market):
         require(market in ('SH', 'SZ'), '历史日历仅支持沪深。')

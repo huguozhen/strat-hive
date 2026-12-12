@@ -132,6 +132,7 @@ def install(data, output):
                  review_at: str | None = typer.Option(None, help='五日对账北京时间 HH:MM，首次默认 17:50。'),
                  minute_at: str | None = typer.Option(None, help='分钟北京时间 HH:MM，首次默认 18:15。'),
                  factors_at: str | None = typer.Option(None, help='因子北京时间 HH:MM，首次默认 18:10。'),
+                 indices_at: str | None = typer.Option(None, help='指数日线北京时间 HH:MM，首次默认 18:40。'),
                  retry_at: str | None = typer.Option(None, help='补跑北京时间 HH:MM，首次默认 20:00。'),
                  preopen_at: str | None = typer.Option(None, help='开盘前核验北京时间 HH:MM，首次默认 08:45。'),
                  maintain_at: str | None = typer.Option(None, help='维护北京时间 HH:MM，首次默认 04:00。'),
@@ -140,7 +141,7 @@ def install(data, output):
                  retain_days: int | None = typer.Option(None, min=1, help='维护任务保留最近 N 天旧快照，默认 7 天；最新历史数据始终保留。')):
         from strathive.schedule import HISTORY_TASKS, enable, history_options
         options = history_options(snapshot_at=snapshot_at, daily_at=daily_at, review_at=review_at,
-                                  minute_at=minute_at, factors_at=factors_at, retry_at=retry_at,
+                                  minute_at=minute_at, factors_at=factors_at, indices_at=indices_at, retry_at=retry_at,
                                   preopen_at=preopen_at, maintain_at=maintain_at, timeout_hours=timeout_hours,
                                   max_batches=max_batches, retain_days=retain_days)
         service = History()
@@ -155,7 +156,7 @@ def install(data, output):
             raise typer.Exit(1)
 
     @history.command('run')
-    def run_task(job: str = typer.Argument(help='snapshot|daily|review|minute|factors|retry|preopen|maintain'),
+    def run_task(job: str = typer.Argument(help='snapshot|daily|review|minute|factors|indices|retry|preopen|maintain'),
                  session: str | None = typer.Option(None, help='交易日 YYYY-MM-DD，默认由交易日历确定。'),
                  max_batches: int | None = typer.Option(None, min=1, help='最多处理的批次。手动 retry 默认 12，可提高至 100。'),
                  time_budget_minutes: int | None = typer.Option(None, min=1, max=MANUAL_RETRY_MAX_MINUTES,
@@ -169,6 +170,14 @@ def install(data, output):
         require(time_budget_minutes is None or job == 'retry' and not scheduled, '仅手动 retry 支持 --time-budget-minutes。')
         if session:
             window(session, session, utcnow())
+        if job == 'indices':
+            # Index levels: ETF-tracked exchange indices plus the realtime majors, appended to the last session.
+            require(not session and max_batches is None, '指数任务不接受 --session 或 --max-batches。')
+            result = History().index_sync(scheduled=scheduled)
+            output(result)
+            if not result['complete'] and not scheduled:
+                raise typer.Exit(1)
+            return
         result = History().call('run_daily', request={'job': job, 'session': session,
                                 'maximum': max_batches, 'scheduled': scheduled, 'deferred': include_deferred,
                                 'time_budget_minutes': time_budget_minutes})

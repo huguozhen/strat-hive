@@ -58,11 +58,25 @@ class Application(ReportUseCases, Ledger):
         if previous is not None:
             return previous
         require(not allocations, "opening holdings belong to the account's carryover run; omit allocations")
-        self.prepare_references()
-        symbols = [resolve(lambda **f: [r for r in self.references if all(r.get(k) == v for k,v in f.items())], p['security'])['symbol'] for p in positions]
-        prices = self.boundary_prices(as_of, symbols)
+        prices = self.opening_prices(as_of, positions)
         return recoverable_write(self.store, 'account.open', self._open_account_presented, request_id,
                                  context={'market_prices': prices}, **inputs)
+
+    def opening_prices(self, as_of, positions):
+        """Fetch boundary prices before the ledger write transaction opens."""
+        self.prepare_references()
+        symbols = [resolve(lambda **f: [r for r in self.references if all(r.get(k) == v for k,v in f.items())], p['security'])['symbol'] for p in positions]
+        return self.boundary_prices(as_of, symbols)
+
+    def handoff_context(self, run_id, effective_at, successor_run_id):
+        """Price a handoff outside the write transaction and pin the ledger revision it saw."""
+        self.prepare_references()
+        with self.store.transaction() as tx:
+            run = tx.get('run', run_id)
+            account = tx.get('account', run['account_id'])
+            holdings = account['current']['runs'][str(run_id)]['positions']
+        prices = self.boundary_prices(effective_at, [p['symbol'] for p in holdings]) if successor_run_id else {}
+        return {'market_prices': prices, 'account_revision': account['ledger_revision']}
 
     def _open_account_presented(self, tx, **inputs):
         result = self._open_account(tx, **inputs)
@@ -82,14 +96,8 @@ class Application(ReportUseCases, Ledger):
         previous = self._recover('run.close', inputs, request_id)
         if previous is not None:
             return previous
-        self.prepare_references()
-        with self.store.transaction() as tx:
-            run = tx.get('run', run_id)
-            account = tx.get('account', run['account_id'])
-            holdings = account['current']['runs'][str(run_id)]['positions']
-        prices = self.boundary_prices(effective_at, [p['symbol'] for p in holdings]) if successor_run_id else {}
         return recoverable_write(self.store, 'run.close', self._close_run, request_id,
-                                 context={'market_prices': prices, 'account_revision': account['ledger_revision']}, **inputs)
+                                 context=self.handoff_context(run_id, effective_at, successor_run_id), **inputs)
 
     def record_trade(self, *args, **kwargs):
         self.prepare_references()
@@ -164,6 +172,13 @@ class Application(ReportUseCases, Ledger):
             'incoming_valuations': [e['details']['valuations'] for e in incoming]}
 
     def complete_valuation(self, run_id):
+        plan = self.boundary_plan(run_id)
+        with self.store.transaction(write=True) as tx:
+            self._complete_boundaries(tx, plan)
+        return self.runs(run_id)
+
+    def boundary_plan(self, run_id):
+        """Read missing boundary marks and price them before any write transaction."""
         with self.store.transaction() as tx:
             run = tx.get('run', run_id)
             account = tx.get('account', run['account_id'])
@@ -180,25 +195,27 @@ class Application(ReportUseCases, Ledger):
             if at and symbols:
                 grouped.setdefault(at, set()).update(symbols)
         prices = {at: self.boundary_prices(at, symbols) for at, symbols in grouped.items()}
-        with self.store.transaction(write=True) as tx:
-            require(tx.get('account', account['id'])['ledger_revision'] == account['ledger_revision'],
-                    'ledger changed during boundary pricing; retry', 'busy')
-            changed = False
-            for row in opening:
-                price = prices.get(run['started_at'], {}).get(row['symbol'])
-                if row['valuation_price'] is None and price:
-                    tx.update('opening_position', row['id'], valuation_price=price['price'], valuation_meta=price)
-                    changed = True
-            for event in boundaries:
-                details = event['details']
-                marks = dict(details['valuations'])
-                for symbol, price in prices.get(event['effective_at'], {}).items():
-                    if symbol in event['missing_symbols']:
-                        marks.setdefault(symbol, {**price, 'source': price['provider']})
-                if marks != details['valuations']:
-                    tx.update('ledger_event', event['id'], details={**details, 'valuations': marks})
-                    changed = True
-            if changed:
-                self._touch_account(tx, account['id'])
-                rebuild(tx, account['id'])
-        return self.runs(run_id)
+        return dict(run=run, account=account, opening=opening, boundaries=boundaries, prices=prices)
+
+    def _complete_boundaries(self, tx, plan):
+        run, account, opening, boundaries, prices = (plan[k] for k in ('run', 'account', 'opening', 'boundaries', 'prices'))
+        require(tx.get('account', account['id'])['ledger_revision'] == account['ledger_revision'],
+                'ledger changed during boundary pricing; retry', 'busy')
+        changed = False
+        for row in opening:
+            price = prices.get(run['started_at'], {}).get(row['symbol'])
+            if row['valuation_price'] is None and price:
+                tx.update('opening_position', row['id'], valuation_price=price['price'], valuation_meta=price)
+                changed = True
+        for event in boundaries:
+            details = event['details']
+            marks = dict(details['valuations'])
+            for symbol, price in prices.get(event['effective_at'], {}).items():
+                if symbol in event['missing_symbols']:
+                    marks.setdefault(symbol, {**price, 'source': price['provider']})
+            if marks != details['valuations']:
+                tx.update('ledger_event', event['id'], details={**details, 'valuations': marks})
+                changed = True
+        if changed:
+            self._touch_account(tx, account['id'])
+            rebuild(tx, account['id'])
