@@ -2,6 +2,7 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+import fcntl
 import ipaddress
 import json
 import os
@@ -45,22 +46,36 @@ def refuse_maintenance(ledger_path, action):
 
 
 @contextmanager
+def exclusive(path):
+    """One service per installation: an exclusive lock held until the process exits, released by the kernel
+    even after a crash. Checking the record's PID alone would let two starting processes both pass."""
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            other = current()
+            raise LedgerError("service_running", "another StratHive MCP service is running"
+                              + (f" (process {other['pid']})" if other else "")) from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def running(store, listen):
     """Hold the ledger's shared lock for the service lifetime, so migration cannot start under it.
 
     store is None on a market-only deployment: no ledger is opened or locked."""
     require(store is None or store.path.is_file(), "initialize the ledger with db init", "not_initialized")
-    other = current()
-    require(other is None or other["pid"] == os.getpid(),
-            f"another StratHive MCP service is running (process {other and other['pid']})", "service_running")
-    with store.lock() if store is not None else nullcontext():
-        path = record_path()
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = record_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive(path.with_name("service.lock")), store.lock() if store is not None else nullcontext():
         record = {"pid": os.getpid(), "ledger": str(store.path.resolve()) if store is not None else None,
                   "listen": list(listen),
                   "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   "admin_secret": secrets.token_urlsafe(32)}
-        temporary = path.with_suffix(".tmp")
+        temporary = path.with_suffix(f".{os.getpid()}.tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(record, stream)

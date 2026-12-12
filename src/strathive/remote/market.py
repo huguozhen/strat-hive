@@ -277,10 +277,10 @@ class MarketTools:
             require(isinstance(item, dict) and "security" in item, "each item needs a security")
             resolved.append({"symbol": market.realtime([item["security"]])[0], "kinds": item.get("kinds")})
         now = market.intraday.clock()
-        if expires_at is None and (close := market.intraday.next_close(now)) is not None:
-            expires_at = close.isoformat()
+        close = market.intraday.next_close(now) if expires_at is None else None
         return market.watches.set(self.principal.name, watch_id, resolved, request_id=request_id,
                                   now=now, expires_at=expires_at,
+                                  default_expires_at=close.isoformat() if close is not None else None,
                                   expected_revision=expected_revision, run_id=run_id)
 
     def market_watch_status(self, watch_id: str | None = None):

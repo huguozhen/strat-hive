@@ -85,7 +85,7 @@ def merged(market, symbols, period, start, adjustment):
     if trading_today and live:
         # The book carries today's OHLC and pre_close, the exchange's ex-rights reference price.
         result = market.intraday.snapshot(live, depth=1, max_age_seconds=60 if period in DAILY else 3600)
-        books = {r["symbol"]: r["snapshot"] or r["last_observation"] for r in result["results"]}
+        books = {r["symbol"]: r for r in result["results"]}
         if period in MINUTE:
             result = market.intraday.bars(live, session_date=today, period=period, start="09:30",
                                           end="14:59" if period == "1m" else "14:55", include_forming=True)
@@ -95,11 +95,13 @@ def merged(market, symbols, period, start, adjustment):
         rows = [{**r, "layer": "history"} for r in history["rows"] if r["symbol"] == symbol]
         entry = {"symbol": symbol, "kind": "index" if is_index(symbol) else "security",
                  "history_coverage": history["coverage"].get(symbol), "today": None}
-        book = books.get(symbol)
+        book, missing = usable_book(books.get(symbol), today)
         if trading_today:
             step = adjustment_step(symbol, book, closes.get(symbol), factors.get(symbol), adjustment)
             if symbol not in live:
                 step = {**step, "reason": "index_not_in_realtime_coverage"}
+            elif missing is not None:
+                step = {**step, **missing}
             entry["today"] = step
             if step["usable"]:
                 if adjustment == "qfq" and step["ratio"] != 1:
@@ -126,6 +128,18 @@ def merged(market, symbols, period, start, adjustment):
             "session_date": today, "previous_session": previous, "trading_today": trading_today,
             "calendar_verified": verified, "history_snapshot": history.get("snapshot"),
             "history_complete": history.get("complete"), "securities": output}
+
+
+def usable_book(result, today):
+    """Today's book only when it is fresh enough and from today's session. A stale frame or yesterday's last
+    observation never becomes today's bar, and its pre_close is not used for the ex-rights check."""
+    if result is None:
+        return None, {"reason": "no_intraday_book"}
+    frame = result["snapshot"] or result["last_observation"]
+    if result["snapshot"] is None or frame is None or frame.get("session_date") != today:
+        return None, {"reason": "no_current_book", "availability": result.get("availability"),
+                      "last_observation_at": None if frame is None else frame.get("as_of")}
+    return frame, None
 
 
 def adjustment_step(symbol, book, previous, factor, adjustment):

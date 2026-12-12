@@ -175,7 +175,8 @@ class Live:
         book = lambda s: {"symbol": s, "open": "5.00", "high": "5.20", "low": "4.90", "last": "5.10", "volume": 300,
                           "amount": "1530", "pre_close": None if indices.is_index(s) else self.pre_close,
                           "source": "galaxy", "as_of": "2026-12-14T10:00:00+08:00", "phase": "continuous"}
-        return {"results": [{"symbol": s, "snapshot": book(s), "last_observation": None} for s in symbols]}
+        return {"results": [{"symbol": s, "availability": "current", "snapshot": {**book(s), "session_date": "2026-12-14"},
+                             "last_observation": None} for s in symbols]}
 
     def bars(self, symbols, *, session_date, period, start, end, include_forming):
         rows = [{"symbol": s, "session_date": session_date, "interval_start": "2026-12-14T09:30:00+08:00",
@@ -219,6 +220,9 @@ def test_merged_folds_today_into_the_current_week_and_appends_minutes():
         [("2026-12-07", "10", "history"), ("2026-12-14", "5.10", "intraday")]
     market = build()
     market.intraday.clock = lambda: datetime(2026, 12, 10, 10, 0, tzinfo=SHANGHAI)  # Thursday: the week is open
+    snapshot = market.intraday.snapshot
+    market.intraday.snapshot = lambda *a, **k: {"results": [{**r, "snapshot": {**r["snapshot"], "session_date": "2026-12-10"}}
+                                                            for r in snapshot(*a, **k)["results"]]}
     folded = merged.merged(market, ["SZ.159915"], "1w", "2026-12-07", "none")["securities"][0]["rows"]
     assert len(folded) == 1 and has(folded[0], **{"layer": "history+intraday", "close": "5.10", "volume": 400,
                                                   "high": "10", "low": "4.90", "interval_start": "2026-12-07"})

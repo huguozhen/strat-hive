@@ -148,11 +148,6 @@ class Business(MarketTools):
         def execute(app, tx):
             run = self._trade_scope(tx, trade_id)
             account = tx.get('account', run['account_id'])
-            material = [self.principal.name, account['id'], account['ledger_revision'], inputs]
-            marker = hmac.new(self.preview_key, json.dumps(material, sort_keys=True).encode(), 'sha256').hexdigest()
-            if request_id is not None and (changes is None or changes.keys() != {'note'}):
-                require(isinstance(preview_id, str) and hmac.compare_digest(marker, preview_id),
-                        'preview again before applying', 'revision_conflict')
             def state():
                 trades = tx.find('trade', id=trade_id)
                 revisions = [t['instruction_revision_id'] for t in trades if t['instruction_revision_id']]
@@ -161,6 +156,15 @@ class Business(MarketTools):
                             instructions=[app.instructions(i) for i in instructions],
                             fact_ids=[f['id'] for f in tx.find('trade_fact', resolved_trade_id=trade_id)])
             before = state()
+            # The preview covers everything the user saw: the account revision alone misses a pending fill
+            # claimed into this trade, or an instruction change, after the preview.
+            material = [self.principal.name, account['id'], account['ledger_revision'], inputs,
+                        tx.find('trade', id=trade_id), before]
+            marker = hmac.new(self.preview_key, json.dumps(material, sort_keys=True, default=str).encode(),
+                              'sha256').hexdigest()
+            if request_id is not None and (changes is None or changes.keys() != {'note'}):
+                require(isinstance(preview_id, str) and hmac.compare_digest(marker, preview_id),
+                        'preview again before applying', 'revision_conflict')
             result = (app.delete_trade(trade_id, reason=reason) if changes is None else
                       app.edit_trade(trade_id, changes, correction_reason=reason))
             return dict(run_id=run['id'], before=before, after=state(), result=result, preview_id=marker)
@@ -319,7 +323,8 @@ class Business(MarketTools):
 
     def instruction_transition(self, instruction_id: int, action: Literal['accept','reject','cancel','complete','reconfirm'],
                                expected_revision: int, request_id: str, reason: str):
-        if action in {'accept', 'reject'}:
+        # reconfirm restores execution authority after a pause, so it is an approval like accept.
+        if action in {'accept', 'reject', 'reconfirm'}:
             require('instruction_approve' in self.principal.grants, "approval is not granted to this agent", "forbidden")
         return self._instruction_change(instruction_id, action, expected_revision, request_id, reason)
 

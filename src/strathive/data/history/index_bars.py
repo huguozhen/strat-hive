@@ -50,24 +50,26 @@ def directory(backend):
 
 
 def stored(backend):
-    """{symbol: (first, last)} of stored index levels."""
+    """{symbol: (first, last, last_source)} of stored index levels."""
     try:
-        frame = backend.lake.load(DATASET, columns=('symbol', 'trade_date'))
+        frame = backend.lake.load(DATASET, columns=('symbol', 'trade_date', 'source'))
     except Exception as exc:  # no table before the first index write
         if 'does not exist' not in str(exc):
             raise
         return {}
     if frame.is_empty():
         return {}
-    spans = frame.group_by('symbol').agg(first=backend.pl.col('trade_date').min(), last=backend.pl.col('trade_date').max())
-    return {symbol(r['symbol']): (str(r['first']), str(r['last'])) for r in spans.iter_rows(named=True)}
+    pl = backend.pl
+    spans = frame.sort('trade_date').group_by('symbol').agg(
+        first=pl.col('trade_date').min(), last=pl.col('trade_date').max(), source=pl.col('source').last())
+    return {symbol(r['symbol']): (str(r['first']), str(r['last']), r['source']) for r in spans.iter_rows(named=True)}
 
 
 def listing(backend):
     found, uncovered = directory(backend)
     spans = stored(backend)
     rows = [{'symbol': s, 'name': e['name'], 'tracking_etfs': e['tracking_etfs'], 'source': SOURCES[s.split('.')[0]],
-             'first_date': spans.get(s, (None, None))[0], 'last_date': spans.get(s, (None, None))[1]}
+             'first_date': spans.get(s, (None, None, None))[0], 'last_date': spans.get(s, (None, None, None))[1]}
             for s, e in sorted(found.items())]
     return {'indices': rows,
             'uncovered': [{'code': c, **e, 'reason': 'no_supported_publisher'} for c, e in sorted(uncovered.items())]}
@@ -157,6 +159,47 @@ def from_cnindex(client, security, first, end, now):
     return result
 
 
+def source_order(security, last_source):
+    """Sources to try in order. The one that served this index before goes first on every run: BaoStock lacks
+    some exchange-coded indices (e.g. CSI-run 399xxx) that only their publisher has."""
+    market = security.split('.')[0]
+    if market not in ('SH', 'SZ'):
+        return [SOURCES[market]]
+    order = ['baostock_index', 'csindex', 'cnindex']
+    if last_source in order:
+        order.remove(last_source)
+        order.insert(0, last_source)
+    return order
+
+
+def fetch_levels(security, first, end, expected, order, fetchers, now):
+    """Rows of the first source with any rows on the expected sessions, and the errors met on the way."""
+    import httpx
+    sessions, errors = set(expected), []
+    for source in order:
+        try:
+            found = fetchers[source](security, first, end, now)
+        except LedgerError as exc:
+            errors.append(exc.code)
+            if exc.code in ('history_source_limited', 'history_source_busy'):
+                break
+            continue
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            errors.append('history_source_failed')
+            continue
+        found = [r for r in found if r['trade_date'].isoformat() in sessions]
+        if found:
+            return found, errors
+    return [], errors
+
+
+def missing_sessions(expected, rows, first, new):
+    """A new index starts at its first published day; after that every session must be present."""
+    got = {r['trade_date'].isoformat() for r in rows}
+    start = min(got) if new else first
+    return [d for d in expected if d >= start and d not in got]
+
+
 def sync(backend, request, now):
     """Append missing index levels through the last completed session; resumable by design."""
     import httpx
@@ -173,50 +216,40 @@ def sync(backend, request, now):
         end = recent[-1]
         spans = stored(backend)
         start_default = request.get('start') or FIRST
-        written, current, failed = [], [], {}
+        written, current, failed, incomplete = [], [], {}, {}
         with httpx.Client(verify=ssl.create_default_context(), timeout=30,
                           headers={'User-Agent': 'Mozilla/5.0'}) as client:
+            fetchers = {'baostock_index': from_baostock,
+                        'csindex': lambda *a: (from_csindex(client, *a), time.sleep(0.3))[0],
+                        'cnindex': lambda *a: (from_cnindex(client, *a), time.sleep(0.3))[0]}
             for security in targets:
                 first = (day(spans[security][1]) + timedelta(days=1)).isoformat() if security in spans else start_default
                 if first > end:
                     current.append(security)
                     continue
-                market = security.split('.')[0]
-                try:
-                    if market in ('SH', 'SZ'):
-                        rows = from_baostock(security, first, end, now)
-                        if not rows and security not in spans:
-                            # Some exchange-coded indices (e.g. CSI-run 399xxx) are only on their publisher's site.
-                            for fetch in (from_csindex, from_cnindex):
-                                rows = fetch(client, security, first, end, now)
-                                time.sleep(0.3)
-                                if rows:
-                                    break
-                    elif market == 'CSI':
-                        rows = from_csindex(client, security, first, end, now)
-                        time.sleep(0.3)
-                    else:
-                        rows = from_cnindex(client, security, first, end, now)
-                        time.sleep(0.3)
-                    sessions = set(backend.sessions(first, end))
-                    rows = [r for r in rows if r['trade_date'].isoformat() in sessions]
-                except LedgerError as exc:
-                    failed[security] = exc.code
-                    if exc.code in ('history_source_limited', 'history_source_busy'):
+                expected = backend.sessions(first, end)
+                if not expected:
+                    current.append(security)
+                    continue
+                rows, errors = fetch_levels(security, first, end, expected,
+                                            source_order(security, spans.get(security, (None,) * 3)[2]), fetchers, now)
+                if not rows:
+                    failed[security] = errors[-1] if errors else 'history_source_empty'
+                    if {'history_source_limited', 'history_source_busy'} & set(errors):
                         break
                     continue
-                except (httpx.HTTPError, ValueError, KeyError, TypeError):
-                    failed[security] = 'history_source_failed'
-                    continue
-                if not rows and security not in spans:
-                    failed[security] = 'history_source_empty'
-                    continue
-                if rows:
-                    frame = backend.pl.DataFrame(rows, schema=schema(backend.pl), orient='row')
-                    backend.put(DATASET, frame, message=f'index_bars {security} {first}..{end}')
-                written.append({'symbol': security, 'start': first, 'end': end, 'rows': len(rows)})
+                frame = backend.pl.DataFrame(rows, schema=schema(backend.pl), orient='row')
+                backend.put(DATASET, frame, message=f'index_bars {security} {first}..{end}')
+                missing = missing_sessions(expected, rows, first, security not in spans)
+                if missing:
+                    incomplete[security] = missing
+                written.append({'symbol': security, 'start': first, 'end': end, 'rows': len(rows),
+                                'source': rows[0]['source']})
+        # Missing sessions stay visible; the next run resumes after the last stored day, so a gap before it
+        # is reported here once and stays a gap in queries.
         return {'end': end, 'targets': len(targets), 'written': written, 'current': len(current), 'failed': failed,
-                'complete': not failed and len(written) + len(current) == len(targets),
+                'incomplete': incomplete,
+                'complete': not failed and not incomplete and len(written) + len(current) == len(targets),
                 'uncovered': sorted(uncovered)}
 
 

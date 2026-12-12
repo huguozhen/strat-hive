@@ -68,13 +68,13 @@ class WatchRegistry:
             merged.setdefault(item["symbol"], set()).update(kinds)
         return [{"symbol": s, "kinds": sorted(k)} for s, k in sorted(merged.items())]
 
-    def set(self, owner, watch_id, items, *, request_id, now, expires_at=None, expected_revision=None, run_id=None):
+    def set(self, owner, watch_id, items, *, request_id, now, expires_at=None, expected_revision=None, run_id=None,
+            default_expires_at=None):
+        """expires_at is what the caller sent; default_expires_at (e.g. the next close) applies when it is None.
+        A retry is matched on the caller's own input before any time-dependent check, so it can cross the close."""
         require(bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", watch_id)), "watch_id is 1-64 letters, digits, '.', '_' or '-'")
         require(isinstance(request_id, str) and 0 < len(request_id.strip()) <= 128, "invalid request ID")
         items = self._items(items)
-        expiry = datetime.fromisoformat(expires_at) if expires_at else default_expiry(now)
-        require(expiry.tzinfo is not None and now < expiry <= now + timedelta(days=7),
-                "expires_at must carry a timezone and fall within the next 7 days")
         inputs = [watch_id, items, expires_at, expected_revision, run_id]
         fingerprint = sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         with self._db(write=True) as db:
@@ -83,6 +83,13 @@ class WatchRegistry:
             if previous:
                 require(previous[0] == fingerprint, "request ID was already used for different input", "request_conflict")
                 return json.loads(previous[1])
+            chosen = expires_at or default_expires_at
+            try:
+                expiry = datetime.fromisoformat(chosen) if chosen else default_expiry(now)
+            except (TypeError, ValueError) as exc:
+                raise LedgerError("invalid_input", "expires_at must be an ISO 8601 time with timezone") from exc
+            require(expiry.tzinfo is not None and now < expiry <= now + timedelta(days=7),
+                    "expires_at must carry a timezone and fall within the next 7 days")
             current = db.execute("SELECT revision, expires_at FROM watch WHERE owner=? AND watch_id=?",
                                  (owner, watch_id)).fetchone()
             if current and datetime.fromisoformat(current[1]) > now:

@@ -4,6 +4,7 @@ The agent never sees a service path: it polls the status and downloads /exports/
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import re
 import secrets
 import threading
 
@@ -22,6 +23,8 @@ class Exports:
         self.running = {}
 
     def _meta(self, export_id):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", export_id or ""):
+            return None  # export IDs never contain '.', so a manifest or path can't be read as a record
         try:
             return json.loads((self.directory / f"{export_id}.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
@@ -37,8 +40,12 @@ class Exports:
         """Drop exports past their expiry; runs before each new export."""
         now = self.clock()
         for meta_file in self.directory.glob("*.json"):
+            # Task records are <id>.json; the history component's <id>.<format>.manifest.json sits beside them.
+            if "." in meta_file.stem:
+                continue
             meta = self._meta(meta_file.stem)
-            if meta and meta["state"] != "running" and datetime.fromisoformat(meta["expires_at"]) <= now:
+            if (isinstance(meta, dict) and meta.get("export_id") == meta_file.stem and meta.get("state") != "running"
+                    and datetime.fromisoformat(meta["expires_at"]) <= now):
                 for path in self.directory.glob(f"{meta_file.stem}.*"):
                     path.unlink(missing_ok=True)
 
@@ -87,7 +94,7 @@ class Exports:
     def find(self, owner, export_id):
         """The export's record; another agent's export is indistinguishable from a missing one."""
         meta = (self.running.get(export_id) or self._meta(export_id)) if isinstance(export_id, str) else None
-        require(meta is not None and meta["owner"] == owner and
+        require(isinstance(meta, dict) and meta.get("owner") == owner and
                 datetime.fromisoformat(meta["expires_at"]) > self.clock(), "unknown export", "not_found")
         return meta
 
