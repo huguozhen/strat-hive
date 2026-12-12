@@ -123,8 +123,10 @@ def authenticate(config, token):
     return found
 
 
-def grant(config, name, grants, *, runs=(), accounts=(), all_objects=False, rotate=False):
-    """Create or update an agent; a token is returned only when one is issued."""
+def grant(config, name, grants, *, runs=(), accounts=(), all_objects=False, rotate=False, deliver=None):
+    """Create or update an agent; a token is returned only when one is issued.
+
+    deliver(token) runs before the table is saved, so a token that could not be handed over never takes effect."""
     require(bool(NAME.fullmatch(name)), "agent name must be 1-64 letters, digits, '.', '_' or '-'")
     unknown = set(grants) - GRANTS.keys()
     require(not unknown, f"unknown grants: {', '.join(sorted(unknown))}")
@@ -138,6 +140,8 @@ def grant(config, name, grants, *, runs=(), accounts=(), all_objects=False, rota
     entry.update(grants=sorted(set(grants)), runs=sorted(set(runs)), accounts=sorted(set(accounts)),
                  all_objects=all_objects)
     agents[name] = entry
+    if token is not None and deliver is not None:
+        deliver(token)
     save(config)
     return token
 

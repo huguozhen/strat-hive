@@ -112,6 +112,38 @@ def status(task):
     return result
 
 
+SERVICE = "strathive-remote"
+
+
+def write_service(ledger, arguments):
+    """Install or update the MCP service unit; keeps whether it is enabled."""
+    directory = unit_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    content = (RESOURCES / f"{SERVICE}.service").read_text(encoding="utf-8")
+    content = (content.replace("@COMMAND@", " ".join(systemd_quote(arg, command_arg=True) for arg in command()))
+               .replace("@LEDGER@", systemd_quote(str(ledger), command_arg=True))
+               .replace("@ARGS@", " ".join(systemd_quote(arg, command_arg=True) for arg in arguments)))
+    for name in XDG:
+        if name in os.environ:
+            content = content.replace("[Install]", f"Environment={systemd_quote(f'{name}={os.environ[name]}')}\n\n[Install]")
+    (directory / f"{SERVICE}.service").write_text(content, encoding="utf-8")
+    systemctl("daemon-reload")
+
+
+def service_status():
+    unit = unit_directory() / f"{SERVICE}.service"
+    result = {"unit": SERVICE, "registered": unit.exists()}
+    if not result["registered"]:
+        return result
+    state = dict(line.split("=", 1) for line in systemctl(
+        "show", f"{SERVICE}.service", "-p", "UnitFileState,ActiveState,SubState,MainPID,NRestarts,Result"
+    ).stdout.splitlines() if "=" in line)
+    result.update(enabled=state.get("UnitFileState") == "enabled", active_state=state.get("ActiveState"),
+                  sub_state=state.get("SubState"), main_pid=int(state.get("MainPID") or 0) or None,
+                  restarts=int(state.get("NRestarts") or 0), last_result=state.get("Result"))
+    return result
+
+
 def cron_command():
     variables = [f"{key}={shlex.quote(os.environ[key])}" for key in XDG if key in os.environ]
     invocation = shlex.join([*command(), "security", "sync", "--if-stale"])

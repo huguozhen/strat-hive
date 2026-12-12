@@ -80,7 +80,9 @@ MANAGEMENT = frozenset({
     "data history inspect", "data history doctor", "data history report", "data history gaps",
     "data history maintain", "data history clean-staging",
     # Added by F003; server-side only.
-    "remote serve", "remote agent grant", "remote agent list", "remote agent revoke", "remote agent grants",
+    "remote serve", "remote status", "remote agent grant", "remote agent list", "remote agent revoke",
+    "remote agent grants", "remote service register", "remote service enable", "remote service disable",
+    "remote service status",
     "schedule register", "schedule enable", "schedule disable", "schedule status",
 })
 

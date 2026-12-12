@@ -147,20 +147,33 @@ def test_weekly_review_traces_fill_to_last_weeks_plan(ledger):
     assert reviewer.call("review_query", {"run_id": run, "review_id": review["id"]}) == {**review, "stale": False}
 
 
-def test_agent_tokens_are_managed_on_the_server():
+def test_agent_tokens_are_managed_on_the_server(tmp_path):
     runner = CliRunner()
-    issued = json.loads(runner.invoke(cli, ["remote", "agent", "grant", "bot", "--grant", "run_read",
-                                            "--run", "3"]).stdout)["data"]
-    assert issued["token"] and issued["runs"] == [3]
-    assert access.authenticate(access.load(), issued["token"]).runs == {3}
-    changed = json.loads(runner.invoke(cli, ["remote", "agent", "grant", "bot", "--grant", "run_write"]).stdout)["data"]
-    assert changed["token"] is None and access.authenticate(access.load(), issued["token"]).grants == {"run_write"}
+
+    def grant(*args):
+        result = runner.invoke(cli, ["remote", "agent", "grant", *args])
+        return result.exception or json.loads(result.stdout)["data"]
+
+    path = tmp_path / "bot.token"
+    refused = grant("bot", "--grant", "run_read")
+    assert isinstance(refused, LedgerError) and "--token-file" in str(refused) and "bot" not in access.load().get("agents", {})
+    missing = grant("bot", "--grant", "run_read", "--token-file", str(tmp_path / "no" / "t"))
+    assert isinstance(missing, LedgerError) and "bot" not in access.load().get("agents", {})
+    issued = grant("bot", "--grant", "run_read", "--run", "3", "--token-file", str(path))
+    token = path.read_text().strip()
+    assert issued["token_issued"] and issued["runs"] == [3] and "token" not in issued
+    assert path.stat().st_mode & 0o777 == 0o600 and access.authenticate(access.load(), token).runs == {3}
+    changed = grant("bot", "--grant", "run_write")
+    assert not changed["token_issued"] and access.authenticate(access.load(), token).grants == {"run_write"}
+    assert isinstance(grant("other", "--grant", "run_read", "--token-file", str(path)), LedgerError)
+    rotated = grant("bot", "--grant", "run_write", "--rotate", "--token-file", str(path))
+    assert rotated["token_issued"] and access.authenticate(access.load(), token) is None
+    token = path.read_text().strip()
     listed = runner.invoke(cli, ["remote", "agent", "list"]).stdout
-    assert issued["token"] not in listed and access.load()["agents"]["bot"]["token_sha256"] not in listed
-    refused = runner.invoke(cli, ["remote", "agent", "grant", "x", "--grant", "root"]).exception
-    assert isinstance(refused, LedgerError) and "unknown grants" in str(refused)
+    assert token not in listed and access.load()["agents"]["bot"]["token_sha256"] not in listed
+    assert isinstance(grant("x", "--grant", "root", "--token-file", str(tmp_path / "x")), LedgerError)
     runner.invoke(cli, ["remote", "agent", "revoke", "bot"])
-    assert access.authenticate(access.load(), issued["token"]) is None
+    assert access.authenticate(access.load(), token) is None
 
 
 @pytest.fixture
@@ -171,7 +184,7 @@ def service(ledger, tmp_path):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    asgi, _ = build_app(ledger, port=port, market=market(ledger, tmp_path)[0])
+    asgi, _ = build_app(ledger, listen=[("127.0.0.1", port)], market=market(ledger, tmp_path)[0])
     server = uvicorn.Server(uvicorn.Config(asgi, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

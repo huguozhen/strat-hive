@@ -46,15 +46,18 @@ strathive --help
 
 服务机持有账本、行情会话和可选历史组件，在 `http://<地址>:<端口>/mcp` 提供服务。策略 Agent 只需要这个地址和自己的访问令牌，不必安装 StratHive 或银河 SDK，也不必挂载服务机目录。
 
-**服务机**为每个 Agent 签发令牌并启动服务。令牌只显示一次，服务机只保存其哈希。`--rotate` 换发新令牌；`revoke` 撤销令牌，立即生效，无需重启服务。
+**服务机**为每个 Agent 签发令牌，并启动服务。令牌写入 `--token-file` 指定的文件（权限 600），不在终端显示；服务机只保存令牌的哈希。`--rotate` 换发新令牌；`revoke` 撤销令牌，立即生效，无需重启服务。
 
 ```sh
 strathive remote agent grants                       # 查看授权组及其包含的工具
 strathive remote agent grant hermes-etf --grant market_read --grant market_watch \
-    --grant run_read --grant run_write --run 3
-strathive remote serve --host 127.0.0.1 --port 8765          # 只供本机 Agent
-strathive remote serve --host 192.168.1.20 --port 8765       # 供局域网 Agent
+    --grant run_read --grant run_write --run 3 --token-file ~/hermes-etf.token
+strathive remote serve --listen 127.0.0.1:8765                            # 只供本机 Agent
+strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
+    --allow-network 192.168.1.0/24                                        # 本机与局域网 Agent
 ```
+
+一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
 授权组按任务划分：
 
@@ -63,9 +66,9 @@ strathive remote serve --host 192.168.1.20 --port 8765       # 供局域网 Agen
 - `instruction_approve`：批准指令。`trade_change`：作废或更正成交。
 - `account_read`、`account_write`、`strategy`、`deployment`：面向账户和部署管理员。
 
-Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
+Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。同机 Agent 也要携带令牌，以便按 Agent 授权和审计。`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
 
-**策略 Agent** 把服务配置为 Streamable HTTP MCP，并在请求头里携带令牌。同机时地址写 `127.0.0.1`：
+**策略 Agent** 把服务配置为 Streamable HTTP MCP，并在请求头里携带令牌文件中的令牌。同机时地址写 `127.0.0.1`；跨机时由人工把令牌转交给策略机：
 
 ```json
 {"mcpServers": {"strathive": {"type": "http", "url": "http://192.168.1.20:8765/mcp",

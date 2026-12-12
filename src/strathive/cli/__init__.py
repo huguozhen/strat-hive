@@ -62,13 +62,21 @@ def root(ctx: typer.Context, db: Path | None = typer.Option(None, help="指定�
 
 @app.command("setup", help="选择账本、配置数据源、可选组件和每日同步。")
 def setup(ctx: typer.Context):
+    from strathive.remote.runtime import current
     from .setup import run
+
+    record = current()
+    require(record is None, f"StratHive MCP 服务（进程 {record and record['pid']}）正在运行；先停止服务再运行向导。",
+            "service_running")
 
     run(ctx.obj.store.catalog)
 
 
 @groups["db"].command("init", help="初始化或升级本地账本。")
 def init(ctx: typer.Context):
+    from strathive.remote.runtime import refuse_maintenance
+
+    refuse_maintenance(ctx.obj.store.path, "初始化或升级")
     output(ctx.obj.store.initialize())
 
 
