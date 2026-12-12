@@ -62,7 +62,7 @@ def snapshot(raw):
     result = {"symbol": symbol(raw["symbol"]), "session_date": raw["session_date"], "phase": raw["phase"],
               "as_of": observed.isoformat(), "received_at": received.isoformat(), "source": str(raw["source"]),
               "volume_unit": raw.get("volume_unit", "shares"), "currency": "CNY",
-              "source_phase": raw.get("source_phase")}
+              "source_phase": raw.get("source_phase"), "kind": raw.get("kind", "security")}
     for key in ("last", "pre_close", "open", "high", "low", "high_limit", "low_limit"):
         result[key] = decimal_text(raw.get(key), positive=True, optional=True)
     result["volume"] = count(raw.get("volume", 0))

@@ -10,6 +10,7 @@ import threading
 import time
 
 from strathive.core.rules import SHANGHAI, LedgerError
+from strathive.data.indices import is_index
 from strathive.data.models import utcnow
 
 from . import session as clock
@@ -60,7 +61,9 @@ def frame(record, received_at, source="galaxy"):
             "last": record.get("last"), "pre_close": record.get("pre_close"), "open": record.get("open"),
             "high": record.get("high"), "low": record.get("low"), "high_limit": record.get("high_limited"),
             "low_limit": record.get("low_limited"), "volume": record.get("volume") or 0,
-            "amount": record.get("amount") or 0, **levels, "depth": 5, "volume_unit": "shares"}
+            "amount": record.get("amount") or 0, **levels, "depth": 5,
+            # Index snapshots carry no book and their volume is in each exchange's own unit.
+            **({"kind": "index", "volume_unit": "source_native"} if is_index(symbol) else {"volume_unit": "shares"})}
 
 
 def bar(record, received_at, source="galaxy"):
@@ -70,7 +73,7 @@ def bar(record, received_at, source="galaxy"):
             "interval_start": start.isoformat(), "interval_end": (start + timedelta(minutes=1)).isoformat(),
             "open": record["open"], "high": record["high"], "low": record["low"], "close": record["close"],
             "volume": record["volume"], "amount": record["amount"], "source": source, "received_at": received_at,
-            "volume_unit": "shares"}
+            "volume_unit": "source_native" if is_index(ours(record["code"])) else "shares"}
 
 
 class Session:

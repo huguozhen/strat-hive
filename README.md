@@ -67,6 +67,8 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 - `strategy`：配合 `--strategy ID` 修改并发布指定策略的版本；新建策略需要 `--all-objects`。
 - `account_read`、`account_write`、`deployment`：面向账户和部署管理员。
 
+行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史覆盖 ETF 跟踪的指数。
+
 Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。同机 Agent 也要携带令牌，以便按 Agent 授权和审计。`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
 
 **策略 Agent** 把服务配置为 Streamable HTTP MCP，地址为 `http://<服务地址>/mcp`，请求头带 `Authorization: Bearer <令牌>`。同机时地址用 `127.0.0.1:8765`，令牌直接取自 `--token-file` 写出的文件；跨机时，由用户把令牌文件转交到策略机。建议用环境变量传递令牌，不要把令牌写进可能提交到版本库的配置文件。
@@ -186,13 +188,16 @@ strathive data history doctor --probe
 
 ```sh
 strathive data history schedule --snapshot-at 15:35 --daily-at 17:40 \
-  --review-at 17:50 --factors-at 18:10 --minute-at 18:15 \
+  --review-at 17:50 --factors-at 18:10 --minute-at 18:15 --indices-at 18:40 \
   --retry-at 20:00 --preopen-at 08:45 --maintain-at 04:00
 strathive data history run snapshot
 strathive data history run minute
 strathive data history run factors
+strathive data history run indices
 strathive data history run maintain
 ```
+
+`run indices` 收集最新交易所基金目录中 ETF 跟踪的指数及主流指数的日线点位，首次从 2016 年起回补。交易所代码（如 `SH.000300`）取自 BaoStock，中证、国证独有的指数分别写作 `CSI.931151`、`CNI.980017`，取自两家指数公司官网。早年只有收盘点位的行开高低留空，标记 `close_only`。恒生、海外、债券和商品指数没有来源，在 `uncovered` 中列出。
 
 `data sync --period 1d` 运行增量和复查，可用 `--without-factors` 拆分。日线和因子按交易日采集，不再支持逐证券的定向同步；需要回刷某段日期时用 `data history backfill --start --end`（先预览，再加 `--apply`）。`--security`、起止日期和 `--completed-only` 只用于 `--period 1m` 的分钟线。使用 `data history status` 查看历史取数源、最新日线、因子与剩余缺口。
 

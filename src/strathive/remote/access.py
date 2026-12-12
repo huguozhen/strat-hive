@@ -16,7 +16,7 @@ from strathive.core.rules import LedgerError, require
 GRANTS = {
     "market_read": frozenset({"security_lookup", "data_capabilities", "market_snapshot", "intraday_bars",
                               "history_bars", "reference_quote", "market_calendar", "market_close",
-                              "history_export", "history_export_status"}),
+                              "history_export", "history_export_status", "market_bars"}),
     "market_watch": frozenset({"market_watch_set", "market_watch_status"}),
     "run_read": frozenset({"run_query", "trade_query", "instruction_query", "valuation_query",
                            "run_performance", "review_query"}),

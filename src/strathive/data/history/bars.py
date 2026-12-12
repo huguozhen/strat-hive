@@ -13,9 +13,10 @@ NUMBERS = ('open', 'high', 'low', 'close', 'amount')
 
 def symbol(value):
     value = value.upper().strip()
-    if re.fullmatch(r'\d{6}\.(SH|SZ)', value):
+    if re.fullmatch(r'\d{6}\.(SH|SZ|CNI)|[0-9A-Z]{6}\.CSI', value):
         value = '.'.join(reversed(value.split('.')))
-    require(bool(re.fullmatch(r'(SH|SZ)\.\d{6}', value)), '历史证券标识须带沪深市场，如 SH.600519。')
+    # CSI./CNI. name publisher-only indices; they exist only in index_bars.
+    require(bool(re.fullmatch(r'(SH|SZ|CNI)\.\d{6}|CSI\.[0-9A-Z]{6}', value)), '历史证券标识须带沪深市场，如 SH.600519。')
     return value
 
 

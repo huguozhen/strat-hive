@@ -165,7 +165,7 @@ class Intraday:
                                                "age_seconds": round((now - datetime.fromisoformat(frame["as_of"])).total_seconds(), 3)}
             usable = state in ("current", "market_paused")
             reasons = ([] if usable else ["no_source_frame"] if frame is None else ["older_than_max_age"])
-            if view is not None and usable and not view["bids"] and not view["asks"]:
+            if view is not None and usable and view.get("kind") != "index" and not view["bids"] and not view["asks"]:
                 reasons.append("empty_book")
             results.append({"symbol": s, "availability": state, "snapshot": view if usable else None,
                             "last_observation": None if usable else view,

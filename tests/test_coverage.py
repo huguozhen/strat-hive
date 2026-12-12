@@ -138,7 +138,7 @@ def test_schedule_register_enable_disable_status(systemd):
     disabled, = run("disable", "security-sync")
     assert not disabled["enabled"] and disabled["next_run"].startswith("Mon")
     overview = run("status")
-    assert len(overview) == 9 and sum(t["registered"] for t in overview) == 1
+    assert len(overview) == 10 and sum(t["registered"] for t in overview) == 1
     assert isinstance(runner.invoke(app, ["schedule", "status", "nightly"]).exception, LedgerError)
     service = (schedule.unit_directory() / "strathive-security-sync.service").read_text()
     assert '"/test/strathive"' in service

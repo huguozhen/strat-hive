@@ -13,14 +13,14 @@ from platformdirs import user_config_path
 TASK = "strathive-security-sync"
 RESOURCES = Path(__file__).with_name("resources")
 XDG = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME")
-HISTORY_TASKS = ('snapshot', 'daily', 'review', 'minute', 'factors', 'retry', 'preopen', 'maintain')
+HISTORY_TASKS = ('snapshot', 'daily', 'review', 'minute', 'factors', 'indices', 'retry', 'preopen', 'maintain')
 
 
 def history_options(**values):
     from strathive import settings
     from strathive.core.rules import require
     defaults = dict(snapshot_at='15:35', daily_at='17:40', review_at='17:50', minute_at='18:15',
-                    factors_at='18:10', retry_at='20:00', preopen_at='08:45', maintain_at='04:00',
+                    factors_at='18:10', indices_at='18:40', retry_at='20:00', preopen_at='08:45', maintain_at='04:00',
                     timeout_hours=24, max_batches=500, retain_days=7)
     result = {**defaults, **settings.settings().get('history', {}).get('schedule', {}),
               **{k: v for k, v in values.items() if v is not None}}

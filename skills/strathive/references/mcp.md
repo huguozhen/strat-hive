@@ -6,13 +6,22 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 
 1. 用 `data_capabilities` 确认可用来源、盘口深度、周期、证券数上限和历史组件。`evidence` 标明各能力是实盘验证过，还是只有手册依据。
 2. 用 `run_query` 列出授权实践，再按 ID 取 `detail`、`activities`、`versions` 或 `monitoring`。
-3. 用 `security_lookup` 解析用户提到的证券；有歧义时请用户选定。
+3. 用 `security_lookup` 解析用户提到的证券；有歧义时请用户选定。股票结果带 `board`（`main` 主板、`chinext` 创业板、`star` 科创板）、`risk_warning`（`ST`、`*ST`）和名义涨跌幅 `limit_ratio`；实际涨跌停价以 `market_snapshot` 的 `high_limit`/`low_limit` 为准。
+
+## 指数
+
+- 指数是参考行情，不能下单、持仓或估值；`reference_quote`、`market_close` 拒收指数。
+- 裸代码优先解析为股票或 ETF：`000001` 是平安银行。上证指数要写 `SH.000001` 或 `上证指数`。
+- 交易所发布的指数写作 `SH.000300`、`SZ.399006`。只有指数公司发布的写作 `CSI.931151`（中证）、`CNI.980017`（国证）。`security_lookup` 会给出 `realtime`、`history`、历史起止日期和跟踪该指数的 ETF。
+- 盘中盘口和分钟只覆盖主流指数（`data_capabilities.indices.realtime`）。指数盘口没有买卖档，成交量单位随交易所不同（`volume_unit=source_native`）。
+- 历史只有日线，以及由日线聚合的周、月、季线；点位不复权。早年部分指数只有收盘点位，这些行的 `close_only=true`，开高低为空，不要自行补齐。
 
 ## 读行情并判断数据质量
 
 - `market_snapshot` 返回盘口。`availability` 为 `current` 时可用于决策；`market_paused` 表示午休或收盘后的最后状态；`stale` 或 `unavailable` 时 `snapshot` 为空，只能引用 `last_observation` 及其时间，向用户说明数据不足，不要当作实时价。`empty_book` 表示该侧确实无挂单。
 - `intraday_bars` 默认返回最近 5 根已收完的 1m，可用 `period="5m"`、`last` 或 `start`/`end`（K 线起点 HH:MM）。`coverage.missing_starts` 列出缺失分钟，5m 的 `complete=false` 表示其中缺分钟；缺口如实报告，不要用相邻价格补齐。`outside_session_bars` 是部分 ETF 在 11:30、15:00 额外给出的边界 K 线。只有显式 `include_forming=true` 才返回形成中的 K 线（`is_closed=false`）。
 - `history_bars` 查已发布历史，含缺口、停牌证据和快照号。结果有 `next_cursor` 时只带该游标继续翻页，直到为 null；所有页读取同一快照。翻页中断超过一小时会返回 `snapshot_expired`，需从头重新查询。需要完整文件时用 `history_export`，再用 `history_export_status` 查看进度；完成后，用同一令牌 GET 本服务上的 `download_path`，并用返回的 `sha256` 和 `row_count` 核对。导出保留 24 小时。
+- `market_bars` 把历史与今日接成一条序列：截至上一交易日取自历史库，今日一根取自盘中数据，未收盘时 `forming=true`。周、月、季线把今日并入当前周期，标为 `layer="history+intraday"`；1m/5m 拼接历史分钟与今日分钟。复权时今日按交易所昨收（除权参考价）衔接：`qfq` 把整段历史重新锚定到今日价格，所以除权日历史行会整体变动；`hfq` 把因子延伸到今日。每只证券的 `today` 给出 `ex_rights`、`ratio`；缺少衔接依据时 `usable=false`，并在 `reason` 说明原因，今日行缺失，不会用猜测的价格补上。`history_coverage` 仍需检查。
 - `reference_quote` 是估值用参考价，可能降级为旧价或收盘价，必须同时报告其时间和来源；`market_close` 给指定交易日收盘价，`market_calendar` 给交易日。
 
 ## 持续关注

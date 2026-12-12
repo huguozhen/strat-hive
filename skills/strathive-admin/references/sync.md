@@ -27,6 +27,7 @@
 | 最近五个交易日对账 | `data history run review` |
 | 显式清单 1 分钟线 | `data history run minute` |
 | 缺失或事件触发的因子 | `data history run factors` |
+| 指数日线（ETF 跟踪的指数及主流指数） | `data history run indices` |
 | 补偿和重试 | `data history run retry` |
 | 核验上一交易日 | `data history run preopen` |
 | 历史库维护 | `data history run maintain` |
@@ -43,6 +44,14 @@
 
 证据请求默认每个历史进程最多 100 组，股票按证券日期段查询，深圳基金报表按日期共享。`history configure --evidence-requests N` 调整预算，`--no-evidence` 停止新增证据请求但保留已有证据，`--evidence` 恢复。未知／失败结果缓存 24 小时，`--refresh` 可跳过；有证据的日期不保证覆盖全部历史范围，不将查询无结果解释为停牌。状态观察和报文引用独立于行情保存，证据归档随历史库保留。
 
-`data history schedule` 保存北京时间排班。每个任务有同名时间选项 `--snapshot-at`、`--daily-at`、`--review-at`、`--minute-at`、`--factors-at`、`--retry-at`、`--preopen-at`、`--maintain-at`。允许只传用户指定的时刻，其余使用保存的配置。重跑 `schedule` 更新既有定时器。维护任务使用排班保留期，执行前告知旧快照查询过期，最新历史可继续查询。
+`data history schedule` 保存北京时间排班。每个任务有同名时间选项 `--snapshot-at`、`--daily-at`、`--review-at`、`--minute-at`、`--factors-at`、`--indices-at`、`--retry-at`、`--preopen-at`、`--maintain-at`。允许只传用户指定的时刻，其余使用保存的配置。重跑 `schedule` 更新既有定时器。维护任务使用排班保留期，执行前告知旧快照查询过期，最新历史可继续查询。
 
 用 `data history status` 查任务，`inspect` 查库中数据和修订。维护：`maintain --retain-days N` 回收过期快照及超过等待期的文件；不带该参数仅清理遗留 staging，`--compact` 显式合并小文件。快照回收暂时跳过正在查询的版本，空间释放可能延后；合并小文件可能先增加磁盘占用。卸载后可用 `clean-staging` 清理至少 24 小时未修改的暂存目录。启用定时器、变更分钟清单和维护策略均按用户要求执行；清空清单和卸载组件保留行情。
+
+## 指数日线
+
+`data history run indices` 按最新交易所基金目录收集 ETF 跟踪的指数，并加上主流指数，补齐到最近一个已收盘交易日。首次从 2016 年起回补，约 400 多个指数，耗时数分钟。来源如下：
+- 交易所代码（`SH.000xxx`、`SZ.399xxx`）走 BaoStock；BaoStock 没有的，改由中证或国证官网补。
+- 只有指数公司发布的指数：中证（`CSI.xxxxxx`）走 csindex.com.cn，国证（`CNI.xxxxxx`）走 cnindex.com.cn。
+
+恒生、海外、债券和商品等指数没有接入来源，结果在 `uncovered` 中列出。默认 18:40 由定时器运行，`--indices-at` 可调整。`failed` 列出本次失败的指数，下次运行会从各自最后一日续补。
