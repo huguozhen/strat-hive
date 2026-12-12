@@ -112,7 +112,7 @@ class ReportUseCases:
         points = ([{"kind": "opening", "at": run["started_at"], "assets": opening}] if assets else [])
         points.extend({"kind": "version", "at": e["effective_at"], "event": e} for e in versions)
         points.append({"kind": "ending" if closing else "valuation", "at": run["closed_at"] if closing else at, "assets": end_value, "profit": profit})
-        return {"run_id": run["id"], "as_of": at, "rule_version": 1, "opening_value": opening,
+        return {"run_id": run["id"], "as_of": at, "rule_version": 1, "return_basis": "since_run_opening", "opening_value": opening,
                 "ending_value" if closing else "current_value": end_value, "profit": profit, "return_rate": rate,
                 "status": completeness, "reason_codes": reasons, "missing_prices": missing, "prices": prices,
                 "assets": assets, "ledger_trust": trust, "version_timeline": versions,
@@ -125,6 +125,12 @@ class ReportUseCases:
         trades = self._trade_list(tx, run_id=run_id, start=start, end=at)
         instructions = [self._instruction_view(tx, row, at) for row in tx.find("instruction", run_id=run_id)
                         if (start is None or start <= row["created_at"]) and row["created_at"] <= at]
+        trade_ids = {row["id"] for row in trades}
+        plans = {row["id"]: row for row in instructions}
+        for trade in trades:
+            plan_id = trade.get("instruction_id")
+            if plan_id is not None and plan_id not in plans:
+                plans[plan_id] = self._instruction_view(tx, tx.get("instruction", plan_id), at)
         counts = {}
         for row in instructions:
             counts[row["status"]] = counts.get(row["status"], 0) + 1
@@ -135,7 +141,8 @@ class ReportUseCases:
                 "fees": money_text(fees), "instruction_counts": counts, "completed_count": completed,
                 "completion_denominator": decided,
                 "completion_rate": format(Decimal(completed) / decided, ".8f") if decided else None,
-                "deviations": [fill for row in instructions for fill in row["fills"] if fill["deviations"]],
+                "deviations": [fill for row in plans.values() for fill in row["fills"]
+                               if fill["trade_id"] in trade_ids and fill["deviations"]],
                 "activities": [row for row in tx.find("run_activity", run_id=run_id) if (start is None or start <= row["occurred_at"]) and row["occurred_at"] <= at]}
 
     def save_review(self, run_id, *, kind="review", as_of=None, content=None, offline=False,

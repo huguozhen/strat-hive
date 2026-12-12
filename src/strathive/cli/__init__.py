@@ -398,6 +398,9 @@ install(app, output)
 from .management import install as install_management
 install_management(app, groups, output)
 
+from .remote import install as install_remote
+install_remote(app, output)
+
 def main():
     args = sys.argv[1:]
     # Machine mode applies to the full invocation, including parser errors.

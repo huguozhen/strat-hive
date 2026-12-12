@@ -1,0 +1,376 @@
+"""Authorized ledger use cases shared by the HTTP adapter and local callers."""
+from contextlib import nullcontext
+import hashlib
+import hmac
+import json
+from typing import Literal
+
+from strathive.application import Application
+from strathive.core.requests import recoverable_write
+from strathive.core.rules import require
+
+from .access import Principal, TOOLS
+
+
+class _Preview(Exception):
+    """Carries a preview result out of the write transaction so that it rolls back."""
+    def __init__(self, result):
+        self.result = result
+
+
+class TransactionStore:
+    """Use the caller's transaction for Core methods which manage their own scope."""
+    def __init__(self, store, tx):
+        self.catalog = store.catalog
+        self.tx = tx
+
+    def transaction(self, *, write=False):
+        return nullcontext(self.tx)
+
+
+class Business:
+    def __init__(self, app, principal: Principal, preview_key: bytes):
+        self.app = app
+        self.principal = principal
+        self.preview_key = preview_key
+
+    def call(self, tool, arguments):
+        """Single entry for every adapter: check the action grant, then run the use case."""
+        require(tool in TOOLS, f"unknown tool {tool}", "not_found")
+        self.principal.allow(tool)
+        return getattr(self, tool)(**arguments)
+
+    def _scoped(self, tx):
+        app = Application(TransactionStore(self.app.store, tx), self.app.data)
+        app.clock = self.app.clock
+        return app
+
+    def _write(self, operation, request_id, inputs, apply):
+        require(isinstance(request_id, str) and 0 < len(request_id.strip()) <= 128, "invalid request ID")
+        def commit(tx, **kwargs):
+            app = self._scoped(tx)
+            return dict(actor=self.principal.name, request_id=request_id, operation=operation, result=apply(app, tx))
+        # Keep caller and request visible in the durable ledger receipt.
+        key = json.dumps([self.principal.name, request_id], ensure_ascii=False)
+        return recoverable_write(self.app.store, operation, commit, hashlib.sha256(key.encode()).hexdigest(),
+                                 actor=self.principal.name, business_request_id=request_id, **inputs)['result']
+
+    def _run(self, run_id):
+        with self.app.store.transaction() as tx:
+            return self.principal.run(tx, run_id)
+
+    def run_query(self, run_id: int | None = None, view: Literal['detail','activities','versions']='detail'):
+        if run_id is None:
+            return [r for r in self.app.runs() if self.principal.all_objects or
+                    r['id'] in self.principal.runs or r['account_id'] in self.principal.accounts]
+        run = self._run(run_id)
+        if view == 'activities':
+            return self.app.activities(run_id)
+        if view == 'versions':
+            return self.app.run_versions(run_id)
+        result = self.app.runs(run_id)
+        if not self._account_view(run):
+            result.pop('monitoring', None)  # includes the account-wide reconciliation
+        return result
+
+    def run_activity_add(self, run_id: int, kind: str, request_id: str, summary: str = '',
+                         evidence: dict | None = None, occurred_at: str | None = None,
+                         execution_id: str | None = None, external_event_id: str | None = None):
+        self._run(run_id)
+        args = dict(run_id=run_id, kind=kind, source=self.principal.name, summary=summary, evidence=evidence,
+                    occurred_at=occurred_at, execution_id=execution_id, external_event_id=external_event_id)
+        return self._write('run.activity.add', request_id, args, lambda app, tx: app.add_activity(**args))
+
+    def trade_record(self, run_id: int, security: str, side: Literal['buy','sell'], quantity: int,
+                     price: str, effective_at: str, request_id: str, overrides: dict | None = None,
+                     reason: str = '', note: str = '', instruction_id: int | None = None,
+                     instruction_revision_id: int | None = None, external_source: str | None = None,
+                     external_trade_id: str | None = None):
+        """Record a verified fill from a broker receipt."""
+        self._run(run_id)
+        args = dict(run_id=run_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
+                    overrides=overrides, reason=reason, note=note, instruction_id=instruction_id,
+                    instruction_revision_id=instruction_revision_id, external_source=external_source,
+                    external_trade_id=external_trade_id)
+        return self._write('trade.add', request_id, args, lambda app, tx: app.record_trade(**args))
+
+    def _trade_scope(self, tx, trade_id):
+        audit = tx.find('trade_audit', trade_id=trade_id)
+        row = audit[-1] if audit else self.principal.lookup(tx, 'trade', trade_id)
+        return self.principal.run(tx, row['run_id'])
+
+    def trade_query(self, run_id: int | None = None, trade_id: int | None = None,
+                    view: Literal['detail','audit']='detail'):
+        require((run_id is None) != (trade_id is None), "choose one target")
+        if trade_id is not None:
+            with self.app.store.transaction() as tx:
+                self._trade_scope(tx, trade_id)
+            return self.app.trade_audit(trade_id) if view == 'audit' else self.app.trade(trade_id)
+        require(view == 'detail', "audit requires trade_id")
+        self._run(run_id)
+        return self.app.trades(run_id)
+
+    def _change(self, trade_id, reason, changes, preview_id=None, request_id=None):
+        require(bool(reason.strip()), "change requires a reason")
+        if changes is not None:
+            require(bool(changes) and changes.keys() <= {'security','side','quantity','price','effective_at',
+                    'overrides','instruction_id','instruction_revision_id','reason','note'}, "invalid corrections")
+        with self.app.store.transaction() as tx:
+            self._trade_scope(tx, trade_id)
+        inputs = dict(trade_id=trade_id, reason=reason, changes=changes)
+        def execute(app, tx):
+            run = self._trade_scope(tx, trade_id)
+            account = tx.get('account', run['account_id'])
+            material = [self.principal.name, account['id'], account['ledger_revision'], inputs]
+            marker = hmac.new(self.preview_key, json.dumps(material, sort_keys=True).encode(), 'sha256').hexdigest()
+            if request_id is not None and (changes is None or changes.keys() != {'note'}):
+                require(isinstance(preview_id, str) and hmac.compare_digest(marker, preview_id),
+                        'preview again before applying', 'revision_conflict')
+            def state():
+                trades = tx.find('trade', id=trade_id)
+                revisions = [t['instruction_revision_id'] for t in trades if t['instruction_revision_id']]
+                instructions = [tx.get('instruction_revision', r)['instruction_id'] for r in revisions]
+                return dict(assets=tx.get('account', account['id'])['current']['runs'][str(run['id'])],
+                            instructions=[app.instructions(i) for i in instructions],
+                            fact_ids=[f['id'] for f in tx.find('trade_fact', resolved_trade_id=trade_id)])
+            before = state()
+            result = (app.delete_trade(trade_id, reason=reason) if changes is None else
+                      app.edit_trade(trade_id, changes, correction_reason=reason))
+            return dict(run_id=run['id'], before=before, after=state(), result=result, preview_id=marker)
+        if request_id is not None:
+            return self._write('trade.void' if changes is None else 'trade.edit', request_id,
+                               {**inputs, 'preview_id': preview_id}, execute)
+        try:
+            with self.app.store.transaction(write=True) as tx:
+                raise _Preview(execute(self._scoped(tx), tx))
+        except _Preview as preview:
+            return preview.result
+
+    def trade_void_preview(self, trade_id: int, reason: str):
+        return self._change(trade_id, reason, None)
+
+    def trade_void(self, trade_id: int, reason: str, preview_id: str, request_id: str):
+        """Apply a previously previewed and confirmed void."""
+        return self._change(trade_id, reason, None, preview_id, request_id)
+
+    def trade_correct_preview(self, trade_id: int, changes: dict, reason: str):
+        return self._change(trade_id, reason, changes)
+
+    def trade_correct(self, trade_id: int, changes: dict, reason: str, request_id: str, preview_id: str | None = None):
+        return self._change(trade_id, reason, changes, preview_id, request_id)
+
+    def _global(self):
+        require(self.principal.all_objects, "deployment-wide grant required", "forbidden")
+
+    def _command(self, method, request_id, **args):
+        return self._write(method, request_id, args, lambda app, tx: getattr(app, method)(**args))
+
+    def account_query(self, account_id: int | None = None):
+        if account_id is not None:
+            self.principal.account(account_id)
+            return self.app.accounts(account_id)
+        return [a for a in self.app.accounts() if self.principal.all_objects or a['id'] in self.principal.accounts]
+
+    def account_open(self, title: str, cash: str, stock_rate: str, request_id: str, as_of: str | None = None,
+                     positions: list[dict] | None = None, etf_rate: str | None = None):
+        """Open an account; existing holdings go to its carryover run."""
+        self._global()
+        args = dict(title=title, cash=cash, rate=None, as_of=as_of, positions=positions or [], allocations=[],
+                    stock_rate=stock_rate, etf_rate=etf_rate)
+        prices = self.app.opening_prices(as_of, args['positions'])
+        return self._write('account.open', request_id, args,
+                           lambda app, tx: app._open_account_presented(tx, **args, market_prices=prices))
+
+    def account_update(self, account_id: int, request_id: str, title: str | None = None,
+                       stock_rate: str | None = None, etf_rate: str | None = None):
+        self.principal.account(account_id)
+        return self._command('edit_account', request_id, account_id=account_id, title=title,
+                             stock_rate=stock_rate, etf_rate=etf_rate)
+
+    def account_cash_flow(self, account_id: int, kind: Literal['deposit','withdraw'], amount: str,
+                          effective_at: str, request_id: str):
+        self.principal.account(account_id)
+        return self._command('move', request_id, account_id=account_id, kind=kind, amount=amount, effective_at=effective_at)
+
+    def strategy_query(self, strategy_id: int | None = None, versions: bool = False, version: int | None = None):
+        self._global()
+        if versions:
+            require(strategy_id is not None, "choose a strategy")
+            return self.app.versions(strategy_id, version)
+        return self.app.strategies(strategy_id)
+
+    def strategy_create(self, title: str, request_id: str, description: str = '', definition: dict | None = None):
+        self._global()
+        return self._command('create_strategy', request_id, title=title, description=description, definition=definition)
+
+    def strategy_update(self, strategy_id: int, expected_revision: int, request_id: str,
+                        title: str | None = None, description: str | None = None, definition: dict | None = None):
+        self._global()
+        return self._command('edit_strategy', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
+                             title=title, description=description, definition=definition)
+
+    def strategy_publish(self, strategy_id: int, expected_revision: int, request_id: str, reason: str = '',
+                         first: bool = False, review_id: int | None = None):
+        self._global()
+        return self._command('create_version', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
+                             reason=reason, first=first, review_id=review_id)
+
+    def run_create(self, account_id: int, strategy_id: int, title: str, request_id: str, version: int | None = None):
+        self.principal.account(account_id)
+        return self._command('create_run', request_id, account_id=account_id, strategy_id=strategy_id,
+                             title=title, version=version)
+
+    def run_start(self, run_id: int, cash: str, effective_at: str, expected_revision: int, request_id: str):
+        self.principal.account(self._run(run_id)['account_id'])
+        return self._command('start_run', request_id, run_id=run_id, cash=cash, effective_at=effective_at,
+                             expected_revision=expected_revision)
+
+    def run_set_state(self, run_id: int, status: Literal['active','paused'], expected_revision: int,
+                      request_id: str, reason: str = ''):
+        self._run(run_id)
+        return self._command('transition', request_id, run_id=run_id, status=status, expected_revision=expected_revision,
+                             reason=reason)
+
+    def run_apply_version(self, run_id: int, version: int, expected_revision: int, request_id: str,
+                          effective_at: str | None = None, reason: str = '', review_id: int | None = None):
+        self._run(run_id)
+        return self._command('apply_run_version', request_id, run_id=run_id, version=version, reason=reason,
+                             expected_revision=expected_revision, effective_at=effective_at, review_id=review_id)
+
+    def run_close(self, run_id: int, effective_at: str, expected_revision: int, request_id: str,
+                  successor_run_id: int | None = None, successor_cash: str = '0', valuations: list[dict] | None = None,
+                  cancel_open_instructions: bool = False):
+        self.principal.account(self._run(run_id)['account_id'])
+        if successor_run_id is not None:
+            self._run(successor_run_id)
+        args = dict(run_id=run_id, effective_at=effective_at, successor_run_id=successor_run_id,
+                    successor_cash=successor_cash, valuations=valuations or [],
+                    cancel_open_instructions=cancel_open_instructions, expected_revision=expected_revision)
+        context = self.app.handoff_context(run_id, effective_at, successor_run_id)
+        return self._write('run.close', request_id, args, lambda app, tx: app._close_run(tx, **args, **context))
+
+    def run_monitoring_configure(self, run_id: int, configuration: dict, expected_revision: int, request_id: str):
+        self._run(run_id)
+        return self._command('configure_monitoring', request_id, run_id=run_id, configuration=configuration,
+                             expected_revision=expected_revision)
+
+    def instruction_submit(self, run_id: int, security: str, side: Literal['buy','sell'], terms: dict,
+                           request_id: str, reason: str = '', evidence: dict | None = None):
+        self._run(run_id)
+        return self._command('submit_instruction', request_id, run_id=run_id, security=security, side=side, terms=terms,
+                             reason=reason, source=self.principal.name, evidence=evidence)
+
+    def _instruction(self, instruction_id):
+        with self.app.store.transaction() as tx:
+            self.principal.run(tx, self.principal.lookup(tx, 'instruction', instruction_id)['run_id'])
+
+    def instruction_query(self, run_id: int | None = None, instruction_id: int | None = None):
+        require((run_id is None) != (instruction_id is None), "choose one target")
+        if run_id is not None:
+            self._run(run_id)
+        else:
+            self._instruction(instruction_id)
+        return self.app.instructions(instruction_id, run_id=run_id)
+
+    def _instruction_change(self, instruction_id, action, expected_revision, request_id, reason, terms=None):
+        self._instruction(instruction_id)
+        return self._command('change_instruction', request_id, instruction_id=instruction_id, action=action,
+                             expected_revision=expected_revision, reason=reason, terms=terms, source=self.principal.name)
+
+    def instruction_revise(self, instruction_id: int, terms: dict, expected_revision: int, request_id: str, reason: str):
+        return self._instruction_change(instruction_id, 'revise', expected_revision, request_id, reason, terms)
+
+    def instruction_note(self, instruction_id: int, expected_revision: int, request_id: str, reason: str):
+        return self._instruction_change(instruction_id, 'note', expected_revision, request_id, reason)
+
+    def instruction_transition(self, instruction_id: int, action: Literal['accept','reject','cancel','complete','reconfirm'],
+                               expected_revision: int, request_id: str, reason: str):
+        if action in {'accept', 'reject'}:
+            require('instruction_approve' in self.principal.grants, "approval is not granted to this agent", "forbidden")
+        return self._instruction_change(instruction_id, action, expected_revision, request_id, reason)
+
+    def pending_fill_receive(self, account_id: int, payload: dict, source: str, reason: str, request_id: str,
+                             candidate_run_id: int | None = None, external_trade_id: str | None = None):
+        self.principal.account(account_id)
+        return self._command('receive_trade_fact', request_id, account_id=account_id, payload=payload, source=source,
+                             reason=reason, candidate_run_id=candidate_run_id, external_trade_id=external_trade_id)
+
+    def pending_fill_query(self, account_id: int):
+        self.principal.account(account_id)
+        return self.app.trade_facts(account_id)
+
+    def pending_fill_resolve(self, fact_id: int, run_id: int, request_id: str, trade_id: int | None = None):
+        with self.app.store.transaction() as tx:
+            self.principal.account(self.principal.lookup(tx, 'trade_fact', fact_id)['account_id'])
+        self._run(run_id)
+        return self._command('resolve_trade_fact', request_id, fact_id=fact_id, run_id=run_id, trade_id=trade_id)
+
+    def reconciliation_compare(self, account_id: int, cash: str, positions: list[dict], cost_basis: str | None = None):
+        self.principal.account(account_id)
+        return self.app.reconcile(account_id, cash, positions, cost_basis)
+
+    def reconciliation_record(self, account_id: int, cash: str, positions: list[dict], snapshot_at: str,
+                              source: str, request_id: str, cost_basis: str | None = None):
+        self.principal.account(account_id)
+        return self._command('record_reconciliation', request_id, account_id=account_id, cash=cash, positions=positions,
+                             snapshot_at=snapshot_at, source=source, cost_basis=cost_basis)
+
+    def reconciliation_query(self, account_id: int, reconciliation_id: int | None = None):
+        self.principal.account(account_id)
+        rows = self.app.reconciliations(account_id)
+        if reconciliation_id is None:
+            return rows
+        return next((r for r in rows if r['id'] == reconciliation_id), None)
+
+    def valuation_query(self, account_id: int | None = None, run_id: int | None = None, offline: bool = False):
+        require((account_id is None) != (run_id is None), "choose one target")
+        if run_id is not None:
+            self._run(run_id)
+            return self.app.valuation(run_id=run_id, offline=offline)['current']
+        self.principal.account(account_id)
+        return self.app.valuation(account_id=account_id, offline=offline)
+
+    def valuation_complete(self, run_id: int, request_id: str):
+        self.principal.account(self._run(run_id)['account_id'])
+        plan = self.app.boundary_plan(run_id)
+        def apply(app, tx):
+            app._complete_boundaries(tx, plan)
+            return app.runs(run_id)
+        return self._write('run.valuation.complete', request_id, dict(run_id=run_id), apply)
+
+    def daily_report(self, day: str, offline: bool = False):
+        self._global()
+        return self.app.daily_report(day, offline=offline)
+
+    def run_performance(self, run_id: int, as_of: str | None = None, offline: bool = False):
+        run = self._run(run_id)
+        result = self.app.run_performance(run_id, as_of=as_of, offline=offline)
+        if not self._account_view(run):
+            result.pop('ledger_trust', None)
+        return result
+
+    def review_save(self, run_id: int, request_id: str, kind: Literal['review','performance']='review',
+                    as_of: str | None = None, content: dict | None = None, offline: bool = False,
+                    previous_id: int | None = None):
+        require(kind in {'review', 'performance'} and (content is None or isinstance(content, dict)),
+                "invalid review kind or content")
+        args = dict(run_id=run_id, kind=kind, as_of=as_of, content=content, offline=offline, previous_id=previous_id)
+        run = self._run(run_id)
+        performance, signature = self.app._performance(run_id, as_of, offline)
+        return self._review_view(run, self._write('run.review.save', request_id, args, lambda app, tx: app._save_review(
+            tx, **args, performance=performance, signature=signature)))
+
+    def _account_view(self, run):
+        return self.principal.all_objects or run['account_id'] in self.principal.accounts
+
+    def _review_view(self, run, row):
+        """Account-wide reconciliation trust stays with account-level agents."""
+        if row is None or self._account_view(run):
+            return row
+        performance = {k: v for k, v in row['snapshot']['performance'].items() if k != 'ledger_trust'}
+        return {**row, 'snapshot': {**row['snapshot'], 'performance': performance}}
+
+    def review_query(self, run_id: int, review_id: int | None = None):
+        run = self._run(run_id)
+        rows = [self._review_view(run, row) for row in self.app.reviews(run_id)]
+        return rows if review_id is None else next((r for r in rows if r['id'] == review_id), None)

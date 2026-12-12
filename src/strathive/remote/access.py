@@ -1,0 +1,146 @@
+"""Per-agent grants and token registry for the business service."""
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import tempfile
+
+from strathive import settings
+from strathive.core.rules import LedgerError, require
+
+# Grant names are what deployers hand out; each expands to the business tools it allows.
+GRANTS = {
+    "market_read": frozenset(),  # market tools join in the market-data step
+    "run_read": frozenset({"run_query", "trade_query", "instruction_query", "valuation_query",
+                           "run_performance", "review_query"}),
+    "run_write": frozenset({"run_activity_add", "trade_record", "instruction_submit", "instruction_revise",
+                            "instruction_note", "instruction_transition", "run_set_state", "review_save"}),
+    "instruction_approve": frozenset({"instruction_transition"}),
+    "trade_change": frozenset({"trade_correct_preview", "trade_correct", "trade_void_preview", "trade_void"}),
+    "account_read": frozenset({"account_query", "pending_fill_query", "reconciliation_query",
+                               "reconciliation_compare"}),
+    "account_write": frozenset({"account_update", "account_cash_flow", "run_create", "run_start", "run_close",
+                                "run_apply_version", "run_monitoring_configure", "pending_fill_receive",
+                                "pending_fill_resolve", "reconciliation_record", "valuation_complete"}),
+    "strategy": frozenset({"strategy_query", "strategy_create", "strategy_update", "strategy_publish"}),
+    "deployment": frozenset({"account_open", "daily_report"}),
+}
+TOOLS = frozenset().union(*GRANTS.values())
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+@dataclass(frozen=True)
+class Principal:
+    name: str
+    grants: frozenset[str]
+    runs: frozenset[int] = field(default_factory=frozenset)
+    accounts: frozenset[int] = field(default_factory=frozenset)
+    all_objects: bool = False
+
+    @property
+    def tools(self):
+        return frozenset().union(*(GRANTS[g] for g in self.grants))
+
+    def allow(self, tool):
+        require(tool in self.tools, f"{tool} is not granted to this agent", "forbidden")
+
+    def account(self, account_id):
+        require(self.all_objects or account_id in self.accounts, "account outside grant", "forbidden")
+
+    def lookup(self, tx, entity, identifier):
+        """Scoped agents cannot tell a missing object from one outside their grant."""
+        try:
+            return tx.get(entity, identifier)
+        except LedgerError as exc:
+            if exc.code == "not_found" and not self.all_objects:
+                raise LedgerError("forbidden", f"{entity} outside grant") from exc
+            raise
+
+    def run(self, tx, run_id):
+        run = self.lookup(tx, "run", run_id)
+        require(self.all_objects or run_id in self.runs or run["account_id"] in self.accounts,
+                "run outside grant", "forbidden")
+        return run
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def path():
+    return settings.config_dir() / "remote.json"
+
+
+def load():
+    try:
+        return json.loads(path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"agents": {}}
+
+
+def save(config):
+    directory = path().parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=directory, prefix=".remote-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(config, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path())
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def preview_key(config):
+    """Server-side secret binding previews to their inputs; created once and kept."""
+    if "preview_key" not in config:
+        config["preview_key"] = secrets.token_hex(32)
+        save(config)
+    return bytes.fromhex(config["preview_key"])
+
+
+def principal(name, entry):
+    return Principal(name, frozenset(entry["grants"]), frozenset(entry.get("runs", ())),
+                     frozenset(entry.get("accounts", ())), bool(entry.get("all_objects", False)))
+
+
+def authenticate(config, token):
+    """Return the agent for a bearer token, comparing digests in constant time."""
+    if not token:
+        return None
+    presented = digest(token)
+    found = None
+    for name, entry in config.get("agents", {}).items():
+        if hmac.compare_digest(presented, entry["token_sha256"]):
+            found = principal(name, entry)
+    return found
+
+
+def grant(config, name, grants, *, runs=(), accounts=(), all_objects=False, rotate=False):
+    """Create or update an agent; a token is returned only when one is issued."""
+    require(bool(NAME.fullmatch(name)), "agent name must be 1-64 letters, digits, '.', '_' or '-'")
+    unknown = set(grants) - GRANTS.keys()
+    require(not unknown, f"unknown grants: {', '.join(sorted(unknown))}")
+    require(bool(grants), "grant at least one permission")
+    agents = config.setdefault("agents", {})
+    entry = agents.get(name, {})
+    token = None
+    if rotate or "token_sha256" not in entry:
+        token = secrets.token_urlsafe(32)
+        entry["token_sha256"] = digest(token)
+    entry.update(grants=sorted(set(grants)), runs=sorted(set(runs)), accounts=sorted(set(accounts)),
+                 all_objects=all_objects)
+    agents[name] = entry
+    save(config)
+    return token
+
+
+def revoke(config, name):
+    require(name in config.get("agents", {}), "unknown agent", "not_found")
+    del config["agents"][name]
+    save(config)
