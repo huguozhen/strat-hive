@@ -68,12 +68,27 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。同机 Agent 也要携带令牌，以便按 Agent 授权和审计。`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
 
-**策略 Agent** 把服务配置为 Streamable HTTP MCP，并在请求头里携带令牌文件中的令牌。同机时地址写 `127.0.0.1`；跨机时由人工把令牌转交给策略机：
+**策略 Agent** 把服务配置为 Streamable HTTP MCP，地址为 `http://<服务地址>/mcp`，请求头带 `Authorization: Bearer <令牌>`。同机时地址用 `127.0.0.1:8765`，令牌直接取自 `--token-file` 写出的文件；跨机时，由用户把令牌文件转交到策略机。建议用环境变量传递令牌，不要把令牌写进可能提交到版本库的配置文件。
+
+```sh
+export STRATHIVE_TOKEN="$(cat ~/hermes-etf.token)"
+
+# Codex
+codex mcp add strathive --url http://192.168.1.20:8765/mcp --bearer-token-env-var STRATHIVE_TOKEN
+
+# Claude Code
+claude mcp add --transport http strathive http://192.168.1.20:8765/mcp \
+    --header "Authorization: Bearer $STRATHIVE_TOKEN"
+```
+
+Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后的令牌保存在本机用户配置中，换发令牌后需要重新添加。其他支持 Streamable HTTP 的客户端，按各自的配置格式填写同样的地址和请求头，例如：
 
 ```json
 {"mcpServers": {"strathive": {"type": "http", "url": "http://192.168.1.20:8765/mcp",
   "headers": {"Authorization": "Bearer <令牌>"}}}}
 ```
+
+本期只提供 HTTP 传输。只支持 stdio 的客户端暂不能接入。
 
 可以先让策略 Agent 在测试账本上体验：
 
