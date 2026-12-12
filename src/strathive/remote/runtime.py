@@ -1,6 +1,6 @@
 """The running service: one business writer per ledger, a record admin commands can find, and its activity."""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import ipaddress
 import json
@@ -39,22 +39,25 @@ def current():
 def refuse_maintenance(ledger_path, action):
     """Maintenance that rewrites a ledger waits until the service using it is stopped."""
     record = current()
-    if record and Path(record["ledger"]) == Path(ledger_path).resolve():
+    if record and record["ledger"] and Path(record["ledger"]) == Path(ledger_path).resolve():
         raise LedgerError("service_running", f"StratHive MCP 服务（进程 {record['pid']}，"
                                              f"{', '.join(record['listen'])}）正在使用该账本；先停止服务再{action}。")
 
 
 @contextmanager
 def running(store, listen):
-    """Hold the ledger's shared lock for the service lifetime, so migration cannot start under it."""
-    require(store.path.is_file(), "initialize the ledger with db init", "not_initialized")
+    """Hold the ledger's shared lock for the service lifetime, so migration cannot start under it.
+
+    store is None on a market-only deployment: no ledger is opened or locked."""
+    require(store is None or store.path.is_file(), "initialize the ledger with db init", "not_initialized")
     other = current()
     require(other is None or other["pid"] == os.getpid(),
             f"another StratHive MCP service is running (process {other and other['pid']})", "service_running")
-    with store.lock():
+    with store.lock() if store is not None else nullcontext():
         path = record_path()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        record = {"pid": os.getpid(), "ledger": str(store.path.resolve()), "listen": list(listen),
+        record = {"pid": os.getpid(), "ledger": str(store.path.resolve()) if store is not None else None,
+                  "listen": list(listen),
                   "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   "admin_secret": secrets.token_urlsafe(32)}
         temporary = path.with_suffix(".tmp")

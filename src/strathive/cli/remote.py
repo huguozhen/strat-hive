@@ -10,9 +10,10 @@ from strathive.core.rules import LedgerError, require
 Listen = typer.Option(..., "--listen", help="监听地址 IP:端口，可重复，如 127.0.0.1:8765 与 192.168.1.20:8765。")
 AllowHost = typer.Option([], help="额外允许的 Host 头，如 hive.lan:8765。")
 AllowNetwork = typer.Option([], help="只接受这些来源网段（本机回环始终允许），如 192.168.1.0/24，可重复。")
+NoLedger = typer.Option(False, "--no-ledger", help="只提供行情工具，不打开账本。")
 
 
-def serve_arguments(listen, allow_host, allow_network):
+def serve_arguments(listen, allow_host, allow_network, no_ledger=False):
     from strathive.remote.runtime import networks, parse_listen
 
     for value in listen:
@@ -20,7 +21,8 @@ def serve_arguments(listen, allow_host, allow_network):
     networks(allow_network)
     return ([arg for value in listen for arg in ("--listen", value)]
             + [arg for value in allow_host for arg in ("--allow-host", value)]
-            + [arg for value in allow_network for arg in ("--allow-network", value)])
+            + [arg for value in allow_network for arg in ("--allow-network", value)]
+            + (["--no-ledger"] if no_ledger else []))
 
 
 def write_token(path, token, *, replace):
@@ -46,12 +48,13 @@ def install(root, output):
 
     @remote.command("serve", help="在给定地址提供 http://<地址>/mcp；同一进程服务全部地址，是账本唯一的业务写入者。")
     def serve(ctx: typer.Context, listen: list[str] = Listen, allow_host: list[str] = AllowHost,
-              allow_network: list[str] = AllowNetwork):
+              allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger):
         from strathive.remote.server import serve as run
 
         serve_arguments(listen, allow_host, allow_network)
-        require(ctx.obj.store.path.is_file(), "initialize the ledger with db init", "not_initialized")
-        run(ctx.obj.ledger, listen=listen, allowed_hosts=allow_host, networks=allow_network)
+        require(no_ledger or ctx.obj.store.path.is_file(), "initialize the ledger with db init, or use --no-ledger",
+                "not_initialized")
+        run(ctx.obj.ledger, listen=listen, allowed_hosts=allow_host, networks=allow_network, ledger=not no_ledger)
 
     @remote.command("status", help="查看运行中服务的地址、Agent 调用、最近错误与行情会话；不显示令牌。")
     def status():
@@ -76,11 +79,12 @@ def install(root, output):
 
     @service.command("register", help="安装或更新服务单元，记录监听参数；保留原有的启用状态。")
     def register(ctx: typer.Context, listen: list[str] = Listen, allow_host: list[str] = AllowHost,
-                 allow_network: list[str] = AllowNetwork):
+                 allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger):
         from strathive import schedule
 
-        arguments = serve_arguments(listen, allow_host, allow_network)
-        require(ctx.obj.store.path.is_file(), "initialize the ledger with db init", "not_initialized")
+        arguments = serve_arguments(listen, allow_host, allow_network, no_ledger)
+        require(no_ledger or ctx.obj.store.path.is_file(), "initialize the ledger with db init, or use --no-ledger",
+                "not_initialized")
         _systemd(lambda: schedule.write_service(ctx.obj.store.path.resolve(), arguments))
         output(_systemd(schedule.service_status))
 
@@ -111,6 +115,7 @@ def install(root, output):
               grants: list[str] = typer.Option(..., "--grant", help="授权组，可重复。"),
               run: list[int] = typer.Option([], "--run", help="可访问的实践 ID，可重复。"),
               account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
+              strategy: list[int] = typer.Option([], "--strategy", help="可修改和发布版本的策略 ID，可重复。"),
               all_objects: bool = typer.Option(False, help="授权本部署全部账户和实践。"),
               rotate: bool = typer.Option(False, help="签发新令牌，旧令牌立即失效。"),
               token_file: Path | None = typer.Option(None, help="写入新令牌的文件，权限 600。")):
@@ -122,7 +127,8 @@ def install(root, output):
         written = {}
         deliver = (lambda token: written.update(token_file=write_token(token_file, token, replace=rotate))) \
             if issuing else None
-        access.grant(config, name, grants, runs=run, accounts=account, all_objects=all_objects, rotate=rotate,
+        access.grant(config, name, grants, runs=run, accounts=account, strategies=strategy, all_objects=all_objects,
+                     rotate=rotate,
                      deliver=deliver)
         output({"agent": name, **_public(config["agents"][name]), "token_issued": issuing, **written})
 
@@ -154,4 +160,5 @@ def _systemd(call):
 
 
 def _public(entry):
-    return {key: entry[key] for key in ("grants", "runs", "accounts", "all_objects")}
+    return {"strategies": [], **{key: entry[key] for key in ("grants", "runs", "accounts", "strategies", "all_objects")
+                                 if key in entry}}

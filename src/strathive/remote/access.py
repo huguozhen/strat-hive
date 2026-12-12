@@ -43,6 +43,7 @@ class Principal:
     runs: frozenset[int] = field(default_factory=frozenset)
     accounts: frozenset[int] = field(default_factory=frozenset)
     all_objects: bool = False
+    strategies: frozenset[int] = field(default_factory=frozenset)
 
     @property
     def tools(self):
@@ -62,6 +63,10 @@ class Principal:
             if exc.code == "not_found" and not self.all_objects:
                 raise LedgerError("forbidden", f"{entity} outside grant") from exc
             raise
+
+    def strategy(self, strategy_id):
+        """Strategies are deployment objects: an agent edits one only when it was named in the grant."""
+        require(self.all_objects or strategy_id in self.strategies, "strategy outside grant", "forbidden")
 
     def run(self, tx, run_id):
         run = self.lookup(tx, "run", run_id)
@@ -109,7 +114,8 @@ def preview_key(config):
 
 def principal(name, entry):
     return Principal(name, frozenset(entry["grants"]), frozenset(entry.get("runs", ())),
-                     frozenset(entry.get("accounts", ())), bool(entry.get("all_objects", False)))
+                     frozenset(entry.get("accounts", ())), bool(entry.get("all_objects", False)),
+                     frozenset(entry.get("strategies", ())))
 
 
 def authenticate(config, token):
@@ -124,7 +130,8 @@ def authenticate(config, token):
     return found
 
 
-def grant(config, name, grants, *, runs=(), accounts=(), all_objects=False, rotate=False, deliver=None):
+def grant(config, name, grants, *, runs=(), accounts=(), strategies=(), all_objects=False, rotate=False,
+          deliver=None):
     """Create or update an agent; a token is returned only when one is issued.
 
     deliver(token) runs before the table is saved, so a token that could not be handed over never takes effect."""
@@ -139,7 +146,7 @@ def grant(config, name, grants, *, runs=(), accounts=(), all_objects=False, rota
         token = secrets.token_urlsafe(32)
         entry["token_sha256"] = digest(token)
     entry.update(grants=sorted(set(grants)), runs=sorted(set(runs)), accounts=sorted(set(accounts)),
-                 all_objects=all_objects)
+                 strategies=sorted(set(strategies)), all_objects=all_objects)
     agents[name] = entry
     if token is not None and deliver is not None:
         deliver(token)

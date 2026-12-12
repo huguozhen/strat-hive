@@ -6,7 +6,7 @@
 
 ## 业务 MCP 服务
 
-`strathive remote serve` 是账本唯一的业务入口。策略 Agent 无论与服务同机还是在同一局域网，都通过它读写；运维 CLI 不代办业务记录。启动前需要已初始化的账本。
+`strathive remote serve` 是账本唯一的业务入口。策略 Agent 无论与服务同机还是在同一局域网，都通过它读写；运维 CLI 不代办业务记录。启动前需要已初始化的账本；只提供行情的部署用 `--no-ledger`，不打开账本，账本工具不会出现在工具目录中。
 
 - **选择监听地址**。只给同机 Agent 用时，用 `--listen 127.0.0.1:8765`；局域网 Agent 也要用时，再加 `--listen <服务机内网 IP>:8765`，并用 `--allow-network 192.168.1.0/24` 限定来源网段（本机回环始终允许）。只接受具体 IP，不监听 `0.0.0.0`。客户端通过域名访问时，用 `--allow-host hive.lan:8765` 追加允许的 Host 头。
 - **常驻运行**。`remote service register` 使用与 `serve` 相同的参数，安装或更新 systemd 用户服务，并保留原有的启用状态。`remote service enable` 启用并立即启动服务，`disable` 停止服务并取消自动运行，进行中的调用会先完成。修改监听参数后，重新执行 `register`，再 `disable` 和 `enable` 使其生效。没有图形登录的服务机，需要执行一次 `loginctl enable-linger`，用户服务才会开机运行。
@@ -15,9 +15,9 @@
 
 ## Agent 授权
 
-`strathive remote agent grants` 列出授权组及其包含的工具。按 Agent 的任务给最小授权：只看行情的给 `market_read`，需要关注清单的再加 `market_watch`；只管理指定实践的给 `run_read`、`run_write`，并用 `--run` 限定范围。批准指令（`instruction_approve`）、作废或更正成交（`trade_change`）、账户授权（`--account`、`account_*`）和部署级授权（`--all-objects`、`deployment`、`strategy`）都要用户明确同意。
+`strathive remote agent grants` 列出授权组及其包含的工具。按 Agent 的任务给最小授权：只看行情的给 `market_read`，需要关注清单的再加 `market_watch`；只管理指定实践的给 `run_read`、`run_write`，并用 `--run` 限定范围。为自己的策略发布版本的 Agent 给 `strategy` 并用 `--strategy` 指定策略。批准指令（`instruction_approve`）、作废或更正成交（`trade_change`）、账户授权（`--account`、`account_*`）和部署级授权（`--all-objects`、`deployment`）都要用户明确同意。
 
-- **签发**：`remote agent grant NAME --grant … [--run ID] [--account ID] --token-file PATH`。令牌只写入这个文件（权限 600），不在终端显示，也不要读出或复述到对话里。文件已存在时拒绝覆盖。同机的策略 Agent 可以直接从文件读取令牌，跨机时请用户自己把文件内容转交给策略机。
+- **签发**：`remote agent grant NAME --grant … [--run ID] [--account ID] [--strategy ID] --token-file PATH`。令牌只写入这个文件（权限 600），不在终端显示，也不要读出或复述到对话里。文件已存在时拒绝覆盖。同机的策略 Agent 可以直接从文件读取令牌，跨机时请用户自己把文件内容转交给策略机。
 - **调整授权**：用相同 NAME 重新执行 `grant`，可省略 `--token-file`，令牌保持不变。
 - **换发**：加 `--rotate --token-file PATH`，新令牌替换文件内容，旧令牌立即失效。**撤销**：`remote agent revoke NAME`，立即生效，无需重启服务。换发和撤销会让正在使用旧令牌的 Agent 立即断开，执行前要取得确认。
 - `remote agent list` 核对现有 Agent 和授权范围，结果不含令牌。

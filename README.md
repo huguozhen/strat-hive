@@ -57,14 +57,15 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
     --allow-network 192.168.1.0/24                                        # 本机与局域网 Agent
 ```
 
-一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
+只提供行情、不涉及账本的部署，用 `--no-ledger` 启动，不需要账本文件。一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
 授权组按任务划分：
 
 - `market_read`、`market_watch`：只涉及行情。
 - `run_read`、`run_write`：限于 `--run` 指定的实践。
 - `instruction_approve`：批准指令。`trade_change`：作废或更正成交。
-- `account_read`、`account_write`、`strategy`、`deployment`：面向账户和部署管理员。
+- `strategy`：配合 `--strategy ID` 修改并发布指定策略的版本；新建策略需要 `--all-objects`。
+- `account_read`、`account_write`、`deployment`：面向账户和部署管理员。
 
 Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。同机 Agent 也要携带令牌，以便按 Agent 授权和审计。`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
 

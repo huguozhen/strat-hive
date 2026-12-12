@@ -11,7 +11,7 @@ from strathive.core.requests import recoverable_write
 from strathive.core.rules import require
 
 from .access import Principal, TOOLS
-from .market import Market, MarketTools
+from .market import MARKET_TOOLS, Market, MarketTools
 from .schemas import (Amount, BrokerPosition, FillFact, Fees, HandoffValuation, InstructionTerms, MonitoringPolicy,
                       OpeningPosition, ReviewContent, StrategyDefinition, TradeChanges, arguments)
 
@@ -33,8 +33,10 @@ class TransactionStore:
 
 
 class Business(MarketTools):
-    def __init__(self, app, principal: Principal, preview_key: bytes, market: Market | None = None):
+    def __init__(self, app, principal: Principal, preview_key: bytes, market: Market | None = None, *,
+                 ledger: bool = True):
         self.app = app
+        self.ledger = ledger
         self.market = market
         self.principal = principal
         self.preview_key = preview_key
@@ -48,6 +50,7 @@ class Business(MarketTools):
         """Action grant first, then argument shape; returns the validated arguments."""
         require(tool in TOOLS, f"unknown tool {tool}", "not_found")
         self.principal.allow(tool)
+        require(self.ledger or tool in MARKET_TOOLS, "this deployment serves market data only", "ledger_unavailable")
         return arguments(getattr(type(self), tool), values)
 
     def _scoped(self, tx):
@@ -217,27 +220,31 @@ class Business(MarketTools):
         return self._command('move', request_id, account_id=account_id, kind=kind, amount=amount, effective_at=effective_at)
 
     def strategy_query(self, strategy_id: int | None = None, versions: bool = False, version: int | None = None):
-        self._global()
+        """Strategies named in the grant (all with a deployment-wide grant), or one strategy and its versions."""
+        if strategy_id is None:
+            require(not versions, "choose a strategy")
+            return [s for s in self.app.strategies() if self.principal.all_objects or s['id'] in self.principal.strategies]
+        self.principal.strategy(strategy_id)
         if versions:
-            require(strategy_id is not None, "choose a strategy")
             return self.app.versions(strategy_id, version)
         return self.app.strategies(strategy_id)
 
     def strategy_create(self, title: str, request_id: str, description: str = '',
                         definition: StrategyDefinition | None = None):
+        """New strategies are a deployment decision and need a deployment-wide grant."""
         self._global()
         return self._command('create_strategy', request_id, title=title, description=description, definition=definition)
 
     def strategy_update(self, strategy_id: int, expected_revision: int, request_id: str,
                         title: str | None = None, description: str | None = None,
                         definition: StrategyDefinition | None = None):
-        self._global()
+        self.principal.strategy(strategy_id)
         return self._command('edit_strategy', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
                              title=title, description=description, definition=definition)
 
     def strategy_publish(self, strategy_id: int, expected_revision: int, request_id: str, reason: str = '',
                          first: bool = False, review_id: int | None = None):
-        self._global()
+        self.principal.strategy(strategy_id)
         return self._command('create_version', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
                              reason=reason, first=first, review_id=review_id)
 

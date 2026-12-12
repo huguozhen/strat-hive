@@ -43,10 +43,10 @@ def call(url, token, tool, arguments):
     return result.structuredContent["result"]
 
 
-def start(db, listen):
+def start(db, listen, *extra):
     args = [arg for value in listen for arg in ("--listen", value)]
     process = subprocess.Popen([sys.executable, "-m", "strathive", "--db", str(db), "remote", "serve", *args,
-                                "--allow-network", "10.0.0.0/8"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                "--allow-network", "10.0.0.0/8", *extra], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True)
     deadline = time.time() + 30
     while time.time() < deadline:
@@ -155,3 +155,34 @@ def test_service_unit_is_registered_with_its_listen_options(tmp_path, monkeypatc
     assert "Restart=on-failure" in unit and "Environment=" in unit.split("[Install]")[0]
     assert run("enable")["enabled"] and ("enable", "--now", "strathive-remote.service") in calls
     assert not run("disable")["enabled"] and ("disable", "--now", "strathive-remote.service") in calls
+
+
+def test_market_only_deployment_needs_no_ledger(tmp_path):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    db = tmp_path / "absent.sqlite3"
+    token = access.grant(access.load(), "quant", ["market_read", "run_read"])
+    listen = [f"127.0.0.1:{free_port('127.0.0.1')}"]
+    assert json.loads(strathive("--db", str(db), "remote", "serve", "--listen", listen[0]).stdout)["error"]["code"] \
+        == "not_initialized"
+    service = start(db, listen, "--no-ledger")
+
+    async def session():
+        async with streamablehttp_client(f"http://{listen[0]}/mcp",
+                                         headers={"Authorization": f"Bearer {token}"}) as (read, write, _):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                capabilities = await client.call_tool("data_capabilities", {})
+                refused = await client.call_tool("run_query", {})
+                return names, capabilities, refused
+    try:
+        names, capabilities, refused = asyncio.run(session())
+        assert "run_query" not in names and "data_capabilities" in names
+        assert capabilities.structuredContent["result"]["ledger"] is False
+        assert json.loads(refused.content[0].text)["code"] == "ledger_unavailable"
+        assert json.loads(strathive("remote", "status").stdout)["data"]["ledger"] is None
+    finally:
+        stop(service)
+    assert not db.exists()

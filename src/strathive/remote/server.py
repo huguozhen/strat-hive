@@ -52,13 +52,14 @@ def principal_of(ctx_request):
 
 
 class BusinessMCP(FastMCP):
-    def __init__(self, app, registry, *, market=None, ledger_slots=4, market_slots=8, **settings):
+    def __init__(self, app, registry, *, market=None, ledger=True, ledger_slots=4, market_slots=8, **settings):
         super().__init__("StratHive", instructions=(
             "StratHive business service. Write tools need a stable request_id; retry with the same "
             "request_id and inputs after a timeout. Amounts are decimal strings in CNY."), **settings)
         self.app = app
         self.registry = registry
         self.market = market
+        self.ledger = ledger
         self.activity = Activity()
         self.ledger_slots = anyio.CapacityLimiter(ledger_slots)
         # Source calls can block for seconds; they get their own capacity so ledger writes are not starved.
@@ -68,13 +69,14 @@ class BusinessMCP(FastMCP):
 
     async def list_tools(self):
         principal = principal_of(self._mcp_server.request_context.request)
-        return [tool for tool in await super().list_tools() if tool.name in principal.tools]
+        offered = principal.tools if self.ledger else principal.tools & MARKET_TOOLS
+        return [tool for tool in await super().list_tools() if tool.name in offered]
 
     async def call_tool(self, name, arguments):
         """Grant and argument checks answer in the service's error shape, ahead of the SDK's own validation."""
         principal = principal_of(self._mcp_server.request_context.request)
         try:
-            Business(self.app, principal, self.registry.key, self.market).check(name, arguments)
+            Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger).check(name, arguments)
         except LedgerError as exc:
             log.info("tool=%s agent=%s outcome=%s", name, principal.name, exc.code)
             self.activity.note(principal.name, name, exc.code)
@@ -89,7 +91,7 @@ class BusinessMCP(FastMCP):
             raise
 
     async def invoke(self, principal, name, arguments):
-        business = Business(self.app, principal, self.registry.key, self.market)
+        business = Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger)
         target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
                   or arguments.get("watch_id"))
         slots = self.market_slots if name in MARKET_TOOLS else self.ledger_slots
@@ -174,12 +176,12 @@ def allowed_host_headers(listen, extra=()):
 
 
 def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=None, market=None,
-              networks=(), record=None, **settings):
+              networks=(), record=None, ledger=True, **settings):
     registry = registry or Registry()
     hosts = allowed_host_headers(listen, allowed_hosts)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts,
                                          allowed_origins=[f"http://{h}" for h in hosts])
-    server = BusinessMCP(app, registry, market=market, transport_security=security, **settings)
+    server = BusinessMCP(app, registry, market=market, ledger=ledger, transport_security=security, **settings)
 
     @server.custom_route("/health", methods=["GET"])
     async def health(request: Request):
@@ -254,7 +256,7 @@ def _uvicorn_server():
     return Server
 
 
-def serve(app, *, listen, allowed_hosts=(), networks=()):
+def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
     """Serve every listen address from one process: one ledger writer, one cache, one collector."""
     import socket
     import uvicorn
@@ -275,10 +277,10 @@ def serve(app, *, listen, allowed_hosts=(), networks=()):
         for sock in sockets:
             sock.close()
         raise LedgerError("address_unavailable", f"cannot listen on {host}:{port}: {exc.strerror}") from None
-    with running(app.store, [f"{h}:{p}" for h, p in addresses]) as record:
+    with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
         market = market_service(app.data, access.load().get("market"))
         asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
-                            networks=allowed, record=record)
+                            networks=allowed, record=record, ledger=ledger)
         market.collector.start()
         try:
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.

@@ -33,6 +33,8 @@ class Market:
 
 
 class MarketTools:
+    ledger = True  # False on a market-only deployment
+
     """Mixed into Business: every call has already passed the principal's tool grant."""
     market: Market | None
 
@@ -49,7 +51,7 @@ class MarketTools:
         """What this deployment can serve: sources, depth, periods, limits, freshness and watch load."""
         market = self._market()
         history = market.history.status() if market.history is not None else {"enabled": False}
-        result = {"intraday_sources": market.intraday.capabilities(),
+        result = {"ledger": self.ledger, "intraday_sources": market.intraday.capabilities(),
                   "intraday_limits": {"snapshot_symbols": 100, "bar_symbols": 20, "periods": ["1m", "5m"],
                                       "depth_max": 5},
                   "history": {k: history.get(k) for k in ("enabled", "installed", "initialized", "version")},
@@ -187,6 +189,7 @@ class MarketTools:
         market = self._market()
         require(market.watches is not None, "watches are not enabled on this service", "source_unavailable")
         if run_id is not None:
+            require(self.ledger, "this deployment serves market data only; omit run_id", "ledger_unavailable")
             with self.app.store.transaction() as tx:
                 self.principal.run(tx, run_id)
         require(isinstance(items, list), "items must be a list")

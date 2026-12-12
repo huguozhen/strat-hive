@@ -316,3 +316,25 @@ def test_market_identity_over_mcp(service):
     assert names == access.GRANTS["market_read"]
     result = book.structuredContent["result"]["results"][0]
     assert not book.isError and result["snapshot"]["bids"][0] == {"price": "4.037", "volume": 82500}
+
+
+def test_strategy_grants_name_their_strategies(ledger):
+    clock, account, strategy, run = setup_run(ledger)
+    other = ledger.create_strategy("另一策略")["id"]
+    author = Business(ledger, Principal("author", frozenset({"strategy"}), strategies=frozenset({strategy})), KEY)
+    assert [s["id"] for s in author.call("strategy_query", {})] == [strategy]
+    current = author.call("strategy_query", {"strategy_id": strategy})
+    edited = author.call("strategy_update", {"strategy_id": strategy, "expected_revision": current["revision"],
+                                             "description": "v2", "request_id": "e"})
+    published = author.call("strategy_publish", {"strategy_id": strategy, "expected_revision": edited["revision"],
+                                                 "first": True, "request_id": "p"})
+    assert published["number"] == 1
+    assert code(lambda: author.call("strategy_query", {"strategy_id": other})) == "forbidden"
+    assert code(lambda: author.call("strategy_publish", {"strategy_id": other, "expected_revision": 1,
+                                                         "request_id": "x"})) == "forbidden"
+    assert code(lambda: author.call("strategy_create", {"title": "新", "request_id": "c"})) == "forbidden"
+
+
+def test_market_only_business_refuses_ledger_tools(ledger):
+    reader = Business(ledger, agent("market_read", "run_read", runs=[1]), KEY, ledger=False)
+    assert code(lambda: reader.call("run_query", {})) == "ledger_unavailable"
