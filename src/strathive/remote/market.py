@@ -13,7 +13,8 @@ from strathive.data.intraday.watch import WatchRegistry, readiness
 
 MARKET_TOOLS = frozenset({"security_lookup", "data_capabilities", "market_snapshot", "intraday_bars", "history_bars",
                           "reference_quote", "market_calendar", "market_close", "market_watch_set",
-                          "market_watch_status"})
+                          "market_watch_status", "history_export", "history_export_status"})
+LEASE_SECONDS = 3600
 
 
 @dataclass
@@ -23,6 +24,7 @@ class Market:
     watches: WatchRegistry | None = None
     collector: object | None = None
     history: object | None = field(default=None)
+    exports: object | None = None    # strathive.remote.exports.Exports
 
     def resolve(self, securities):
         from strathive.core.ledger import resolve
@@ -79,8 +81,9 @@ class MarketTools:
                      adjustment: Literal["none", "qfq", "hfq"] = "none", page_size: int = 5000,
                      cursor: str | None = None):
         """Published history for whole trading days (YYYY-MM-DD, inclusive) with snapshot, coverage and gaps.
-        Large results come in pages of one history snapshot: repeat with next_cursor (alone) until it is null;
-        snapshot_changed means the history was republished, so query again."""
+        Large results come in pages that all read the first page's history snapshot: repeat with next_cursor
+        (alone) until it is null. snapshot_expired means paging paused for over an hour, so query again.
+        For a whole result in one file use history_export."""
         market = self._market()
         require(market.history is not None, "the history component is not installed on this service",
                 "history_backend_unavailable")
@@ -113,9 +116,9 @@ class MarketTools:
         else:
             span = max(query["page_size"] // per_day, 1)
             last = min((date.fromisoformat(first) + timedelta(days=span - 1)).isoformat(), query["end"])
-        page = market.history.bars([security], first, last, query["period"], query["adjustment"])
-        if state["snapshot"] is not None and page["snapshot"] != state["snapshot"]:
-            raise LedgerError("snapshot_changed", "history was republished while paging; query again")
+        # Every page reads the first page's snapshot and renews its lease against history maintenance.
+        page = market.history.bars([security], first, last, query["period"], query["adjustment"],
+                                   snapshot=state["snapshot"], lease_seconds=LEASE_SECONDS)
         following = None
         if last < query["end"]:
             following = {**state, "snapshot": page["snapshot"],
@@ -125,6 +128,26 @@ class MarketTools:
         return {**page, "page": {"security": security, "start": first, "end": last,
                                  "securities": query["symbols"], "index": state["symbol"]},
                 "next_cursor": self._seal_cursor(following) if following else None}
+
+    def history_export(self, securities: list[str], start: str, end: str,
+                       period: Literal["1d", "1w", "1mo", "1q", "1m", "5m", "15m", "30m", "60m"] = "1d",
+                       adjustment: Literal["none", "qfq", "hfq"] = "none", format: Literal["jsonl", "csv"] = "jsonl"):
+        """Export a whole history result on the service, one snapshot, with coverage. Poll history_export_status;
+        when done, GET its download_path on this server with your bearer token. Kept for 24 hours."""
+        market = self._market()
+        require(market.history is not None, "the history component is not installed on this service",
+                "history_backend_unavailable")
+        require(market.exports is not None, "exports are not available on this service", "source_unavailable")
+        symbols = market.resolve(securities)
+        query = dict(securities=symbols, start=start, end=end, period=period, adjustment=adjustment, format=format)
+        return market.exports.start(self.principal.name, query, lambda path: market.history.bars(
+            symbols, start, end, period, adjustment, output=str(path)))
+
+    def history_export_status(self, export_id: str):
+        """State of one of your exports: running, done (with row_count, bytes, sha256, download_path) or failed."""
+        market = self._market()
+        require(market.exports is not None, "exports are not available on this service", "source_unavailable")
+        return market.exports.view(market.exports.find(self.principal.name, export_id))
 
     def _seal_cursor(self, state):
         body = base64.urlsafe_b64encode(json.dumps({**state, "agent": self.principal.name},

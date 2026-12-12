@@ -145,22 +145,31 @@ def test_schedule_register_enable_disable_status(systemd):
 
 
 class History:
-    """Daily bars for every calendar day; a republish bumps the snapshot."""
+    """Daily bars for every calendar day; each row carries the snapshot it was read from."""
     def __init__(self, limit=10000):
-        self.snapshot, self.calls, self.limit = 7, [], limit
+        self.snapshot, self.calls, self.limit, self.expired, self.leases = 7, [], limit, set(), {}
 
     def status(self):
         return {"enabled": True}
 
-    def bars(self, symbols, start, end, period, adjustment):
+    def bars(self, symbols, start, end, period, adjustment, output=None, *, snapshot=None, lease_seconds=None):
         from datetime import date, timedelta
         self.calls.append((tuple(symbols), start, end))
+        if snapshot in self.expired:
+            raise LedgerError("snapshot_expired", "gone")
+        version = self.snapshot if snapshot is None else snapshot
+        if lease_seconds:
+            self.leases[version] = lease_seconds
         days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
-        rows = [{"symbol": s, "session_date": (date.fromisoformat(start) + timedelta(n)).isoformat()}
-                for s in symbols for n in range(days)]
-        if len(rows) > self.limit:
+        rows = [{"symbol": s, "session_date": (date.fromisoformat(start) + timedelta(n)).isoformat(),
+                 "snapshot": version} for s in symbols for n in range(days)]
+        if output:
+            with open(output, "w") as stream:
+                stream.writelines(json.dumps(row) + "\n" for row in rows)
+        elif len(rows) > self.limit:
             raise LedgerError("history_export_required", "too many")
-        return {"rows": rows, "row_count": len(rows), "snapshot": self.snapshot, "coverage": {}, "complete": True}
+        return {"rows": None if output else rows, "row_count": len(rows), "snapshot": version, "coverage": {},
+                "complete": True}
 
 
 def test_history_pages_share_one_snapshot(ledger):
@@ -181,14 +190,19 @@ def test_history_pages_share_one_snapshot(ledger):
     assert len(rows) == 60 and len({(r["symbol"], r["session_date"]) for r in rows}) == 60
     assert all(len(call[0]) == 1 and len(range(int(call[1][-2:]), int(call[2][-2:]) + 1)) <= 20
                for call in history.calls[2:])
+    assert {row["snapshot"] for row in rows} == {7}
 
     first = reader.call("history_bars", query)
     other = Business(ledger, agent("market_read", name="B"), KEY, market)
     assert code(lambda: other.call("history_bars", {"cursor": first["next_cursor"]})) == "forbidden"
     tampered = first["next_cursor"][:-1] + ("0" if first["next_cursor"][-1] != "0" else "1")
     assert code(lambda: reader.call("history_bars", {"cursor": tampered})) == "invalid_input"
+    # A republish while paging does not change what the remaining pages read.
     history.snapshot = 8
-    assert code(lambda: reader.call("history_bars", {"cursor": first["next_cursor"]})) == "snapshot_changed"
+    second = reader.call("history_bars", {"cursor": first["next_cursor"]})
+    assert {row["snapshot"] for row in first["rows"] + second["rows"]} == {7} and history.leases == {7: 3600}
+    history.expired.add(7)
+    assert code(lambda: reader.call("history_bars", {"cursor": second["next_cursor"]})) == "snapshot_expired"
 
 
 def test_release_table_matches_the_retired_commands():
@@ -196,3 +210,56 @@ def test_release_table_matches_the_retired_commands():
     from strathive.remote.coverage import retired_table
     document = Path(__file__).parents[1] / "docs" / "F003-remote-services" / "旧业务命令对照.md"
     assert document.read_text(encoding="utf-8").endswith(retired_table())
+
+
+def test_history_export_runs_in_the_background_and_downloads_with_the_token(ledger, tmp_path):
+    import time
+    from starlette.testclient import TestClient
+    from strathive.remote.exports import Exports
+    from strathive.remote.server import Registry, build_app
+
+    history = History(limit=10)
+    data = Data(config={"providers": {}}, providers={}, catalog=ledger.store.catalog)
+    market = Market(data, Intraday([]), history=history, exports=Exports(tmp_path / "exports", per_agent=1))
+    owner = Business(ledger, agent("market_read", name="A"), KEY, market)
+    started = owner.call("history_export", {"securities": ["159915"], "start": "2026-11-01", "end": "2026-11-30"})
+    assert started["state"] == "running" and "owner" not in started
+    for _ in range(100):
+        status = owner.call("history_export_status", {"export_id": started["export_id"]})
+        if status["state"] != "running":
+            break
+        time.sleep(0.02)
+    assert status["state"] == "done" and status["row_count"] == 30 and status["snapshot"] == 7
+    other = Business(ledger, agent("market_read", name="B"), KEY, market)
+    assert code(lambda: other.call("history_export_status", {"export_id": started["export_id"]})) == "not_found"
+
+    config = access.load()
+    tokens = {name: access.grant(config, name, ["market_read"]) for name in ("A", "B")}
+    tokens["C"] = access.grant(config, "C", ["run_read"])
+    asgi, _ = build_app(ledger, registry=Registry(), market=market)
+    with TestClient(asgi, base_url="http://127.0.0.1:8765") as client:
+        def get(name):
+            return client.get(status["download_path"], headers={"Authorization": f"Bearer {tokens[name]}"})
+        body = get("A")
+        assert body.status_code == 200 and len(body.text.splitlines()) == 30
+        import hashlib
+        assert hashlib.sha256(body.content).hexdigest() == status["sha256"] == body.headers["x-content-sha256"]
+        assert get("B").status_code == 404 and get("C").status_code == 403
+        assert client.get(status["download_path"]).status_code == 401
+
+
+def test_snapshot_leases_expire_and_extend(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from strathive.data.history import worker
+
+    backend = object.__new__(worker.Backend)
+    backend.root = tmp_path
+    backend.lease(7, 3600)
+    backend.lease(7, 60)                      # a shorter renewal never shortens the lease
+    backend.lease(9, 60)
+    held = backend.leases()
+    assert set(held) == {7, 9} and held[7] > held[9]
+    later = datetime.now(timezone.utc) + timedelta(minutes=5)
+    assert set(backend.leases(later)) == {7}
+    with pytest.raises(LedgerError):
+        backend.lease(7, 0)

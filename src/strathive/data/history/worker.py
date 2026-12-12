@@ -637,8 +637,37 @@ class Backend:
     def query(self, request):
         # Keep the same snapshot alive across all symbols, factors and export.
         # Snapshot expiry respects this lease, including between load calls.
-        with self.reader() as reader:
+        snapshot, lease = request.get('snapshot'), request.get('lease_seconds')
+        with ExitStack() as stack:
+            try:
+                reader = stack.enter_context(self.reader(snapshot))
+            except Exception as exc:
+                if snapshot is not None and 'expired or does not exist' in str(exc):
+                    raise LedgerError('snapshot_expired', f'历史快照 {snapshot} 已过期，请重新查询。') from exc
+                raise
+            if lease:
+                # Paged readers come back between calls; maintenance skips a leased snapshot until it lapses.
+                self.lease(reader.snapshot, lease)
             return self._query(request, reader)
+
+    def leases(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        try:
+            held = json.loads((self.root / 'snapshot-leases.json').read_text(encoding='utf-8'))
+        except (FileNotFoundError, ValueError):
+            return {}
+        return {int(k): v for k, v in held.items() if datetime.fromisoformat(v) > now}
+
+    def lease(self, snapshot, seconds):
+        require(type(seconds) is int and 0 < seconds <= 86400, '快照租约为 1-86400 秒。')
+        now = datetime.now(timezone.utc)
+        held = self.leases(now)
+        until = (now + timedelta(seconds=seconds)).isoformat()
+        held[int(snapshot)] = max(held.get(int(snapshot), until), until)
+        path = self.root / 'snapshot-leases.json'
+        temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        temporary.write_text(json.dumps({str(k): v for k, v in held.items()}), encoding='utf-8')
+        os.replace(temporary, path)
 
     def _query(self, request, reader):
         snapshot = reader.snapshot
@@ -748,11 +777,14 @@ class Backend:
                     # Exclude actual file scans during removal; pinned whole-query
                     # snapshots are independently protected from expiration.
                     with lake_files(self.lake.root, shared=False):
+                        leased = self.leases()
+                        versions = [v for v in versions if v not in leased]
                         expired, locked = catalog.expire_snapshots(versions)
                         deleted = catalog.cleanup_old_files(grace_hours=cleanup_grace_hours)
             staging = clean_staging(self.root, cleanup_grace_hours)
         return {'compacted': compact, 'retain_days': retain_days, 'cleanup_grace_hours': cleanup_grace_hours,
                 'expired_snapshots': expired, 'pinned_snapshots_skipped': locked,
+                'leased_snapshots_kept': sorted(self.leases()) if retain_days is not None else [],
                 'old_files_removed': deleted, 'old_revisions_expired': bool(expired),
                 'history_deleted': False, **staging, **space(self.root, self.config)}
 

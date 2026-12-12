@@ -11,12 +11,13 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 
 from strathive.core.rules import LedgerError, require
 
 from . import access
 from .business import Business
+from .exports import Exports
 from .market import MARKET_TOOLS, Market
 from .runtime import Activity, networks as parse_networks, parse_listen, running
 
@@ -184,6 +185,21 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
     async def health(request: Request):
         return JSONResponse({"ok": True})
 
+    @server.custom_route("/exports/{export_id}", methods=["GET"])
+    async def download(request: Request):
+        principal = request.scope.get(PRINCIPAL)
+        try:
+            require(principal is not None and "history_export" in principal.tools,
+                    "history_export is not granted to this agent", "forbidden")
+            require(market is not None and market.exports is not None, "exports are not available", "not_found")
+            path, meta = market.exports.file(principal.name, request.path_params["export_id"])
+        except LedgerError as exc:
+            status = {"forbidden": 403, "not_found": 404, "not_ready": 409}.get(exc.code, 400)
+            return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=status)
+        media = "text/csv" if meta["format"] == "csv" else "application/x-ndjson"
+        return FileResponse(path, media_type=media, filename=f"strathive-history-{meta['export_id']}.{meta['format']}",
+                            headers={"X-Content-SHA256": meta["sha256"], "X-Row-Count": str(meta["row_count"])})
+
     @server.custom_route("/admin/status", methods=["GET"])
     async def status(request: Request):
         view = {key: value for key, value in (record or {}).items() if key != "admin_secret"}
@@ -223,7 +239,8 @@ def market_service(data, limits=None):
     watches = WatchRegistry(settings.data_dir() / "intraday" / "watch.sqlite3",
                             per_agent=limits.get("per_agent", 100), capacity=limits.get("capacity"))
     history = data.providers.get("cnequity")  # present only when configured and enabled
-    return Market(data, intraday, watches, Collector(intraday, watches), history)
+    exports = Exports(settings.data_dir() / "remote" / "exports")
+    return Market(data, intraday, watches, Collector(intraday, watches), history, exports)
 
 
 def _uvicorn_server():
