@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from strathive.core.rules import SHANGHAI, LedgerError
@@ -15,6 +16,7 @@ from strathive.remote.business import Business
 from strathive.remote.market import Market
 from test_ledger import ledger
 from test_remote import KEY, agent, code
+from test_review_round2 import Store
 
 
 def has(row, **expected):
@@ -127,6 +129,88 @@ def test_publisher_sources_parse_units_and_reject_other_codes():
     wrong = Client({"code": "200", "data": [{"tradeDate": "20261211", "indexCode": "931152", "close": 1}]})
     with pytest.raises(LedgerError):
         index_bars.from_csindex(wrong, "CSI.931151", "2026-12-01", "2026-12-11", now)
+
+
+class Flaky:
+    """Answers each window from a script: an exception to raise or a payload to return."""
+    def __init__(self, *script):
+        self.script, self.seen = list(script), []
+
+    def get(self, url, params):
+        self.seen.append(params)
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        if isinstance(step, int):
+            request = httpx.Request("GET", url)
+            return httpx.Response(step, request=request)
+        return httpx.Response(200, json=step, request=httpx.Request("GET", url))
+
+
+def csi(*days):
+    return {"code": "200", "data": [{"tradeDate": d.replace("-", ""), "indexCode": "000688", "open": 1, "high": 2,
+                                     "low": 1, "close": 2, "tradingVol": 1, "tradingValue": 1} for d in days]}
+
+
+def test_publisher_history_is_fetched_in_windows_and_retried_after_a_timeout():
+    """#29: a full history in one request sat at the 30 s timeout; windows are short and a timeout is retried."""
+    assert index_bars.windows("2016-01-01", "2026-12-11") == [
+        ("2016-01-01", "2018-12-31"), ("2019-01-01", "2021-12-31"), ("2022-01-01", "2024-12-31"),
+        ("2025-01-01", "2026-12-11")]
+    assert index_bars.windows("2026-12-01", "2026-12-11") == [("2026-12-01", "2026-12-11")]
+    now, pauses = datetime(2026, 12, 12, tzinfo=timezone.utc), []
+    client = Flaky(csi("2016-01-04"), httpx.ReadTimeout("slow"), 503, csi("2019-01-02"), csi(), csi("2026-12-11"))
+    rows = index_bars.from_csindex(client, "SH.000688", "2016-01-01", "2026-12-11", now, sleep=pauses.append)
+    assert [r["trade_date"].isoformat() for r in rows] == ["2016-01-04", "2019-01-02", "2026-12-11"]
+    assert pauses == list(index_bars.PAUSES) and [p["startDate"] for p in client.seen] == [
+        "20160101", "20190101", "20190101", "20190101", "20220101", "20250101"]
+    # A 404 is the publisher's answer, not a hiccup: no retry.
+    with pytest.raises(httpx.HTTPStatusError):
+        index_bars.from_csindex(Flaky(404), "SH.000688", "2026-12-01", "2026-12-11", now, sleep=pauses.append)
+    assert len(pauses) == 2
+    with pytest.raises(httpx.ReadTimeout):
+        index_bars.from_csindex(Flaky(*[httpx.ReadTimeout("slow")] * 3), "SH.000688", "2026-12-01", "2026-12-11",
+                                now, sleep=pauses.append)
+
+
+def test_each_source_failure_is_kept_and_the_last_run_is_summarised():
+    def timeout(*a):
+        raise httpx.ReadTimeout("slow")
+
+    def broken(*a):
+        raise KeyError("tradeDate")
+
+    def limited(*a):
+        raise LedgerError("history_source_limited", "限流")
+
+    store = Store(["2026-12-10", "2026-12-11"])
+    store.directory = lambda: ({"SH.000688": {"name": "科创50", "tracking_etfs": []},
+                                "CSI.930955": {"name": "红利低波", "tracking_etfs": []}}, {"704843.MI": {}})
+    now = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
+    result = index_bars.run(store, {}, now, {"baostock_index": lambda *a: [], "csindex": timeout, "cnindex": broken})
+    assert result["failed"] == {"CSI.930955": "history_source_timeout", "SH.000688": "invalid_history_data"}
+    assert [(e["source"], e["code"]) for e in result["failure_details"]["SH.000688"]] == [
+        ("baostock_index", "history_source_empty"), ("csindex", "history_source_timeout"),
+        ("cnindex", "invalid_history_data")]
+    summary = index_bars.summary(result, now)
+    assert summary["failed"] == 2 and summary["failed_by_code"] == {"history_source_timeout": 1,
+                                                                     "invalid_history_data": 1}
+    assert summary["failed_symbols"] == ["CSI.930955", "SH.000688"] and not summary["complete"]
+    # One bad published row (low above open) leaves that session as a gap; the rest of the index is stored.
+    cni = Client({"code": 200, "data": {"indexCode": "980018", "item": ["timestamp", "current", "high", "open", "low"
+                  , "amount"], "data": [["2026-12-10", 3965.9, 3966.4, 3910.28, 3910.73, 1.0],
+                                         ["2026-12-11", 3970.0, 3980.0, 3960.0, 3950.0, 1.0]]}})
+    store = Store(["2026-12-10", "2026-12-11"])
+    store.directory = lambda: ({"CNI.980018": {"name": "国证", "tracking_etfs": []}}, {})
+    kept = index_bars.run(store, {}, now, {"cnindex": lambda *a: index_bars.from_cnindex(cni, *a)})
+    assert kept["invalid_rows"] == {"CNI.980018": {"2026-12-10": "指数 OHLC 区间无效。"}}
+    assert not kept["failed"] and store.rows["CNI.980018"] == {"2026-12-11"}
+    store = Store(["2026-12-10", "2026-12-11"])
+    store.directory = lambda: ({"SH.000688": {"name": "科创50", "tracking_etfs": []}}, {})
+    stopped = index_bars.run(store, {}, now, {"baostock_index": limited, "csindex": timeout, "cnindex": broken})
+    # A limited source stops the fallback for that index (and the run).
+    assert [e["source"] for e in stopped["failure_details"]["SH.000688"]] == ["baostock_index"]
+    assert stopped["failed"]["SH.000688"] == "history_source_limited"
 
 
 SESSIONS = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14"]

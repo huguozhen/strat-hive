@@ -175,7 +175,8 @@ def install(data, output):
             require(not session and max_batches is None, '指数任务不接受 --session 或 --max-batches。')
             result = History().index_sync(scheduled=scheduled)
             output(result)
-            if not result['complete'] and not scheduled:
+            # A fetch failure fails the timer too; sessions a publisher has not printed yet fail manual runs only.
+            if result.get('failed') or not result['complete'] and not scheduled:
                 raise typer.Exit(1)
             return
         result = History().call('run_daily', request={'job': job, 'session': session,
