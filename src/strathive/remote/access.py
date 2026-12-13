@@ -33,6 +33,10 @@ GRANTS = {
     "deployment": frozenset({"account_open", "daily_report"}),
 }
 TOOLS = frozenset().union(*GRANTS.values())
+# Tools also served as plain HTTP (POST /api/v1/tools/<name>) for scripts: market data, watch lists and ledger
+# reads. Same use case, validation, grants and errors as MCP. Ledger writes and administration stay MCP-only.
+HTTP_TOOLS = (GRANTS["market_read"] | GRANTS["market_watch"] | GRANTS["run_read"] | GRANTS["account_read"]
+              | {"strategy_query"})
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 

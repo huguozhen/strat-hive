@@ -124,20 +124,29 @@ class MarketTools:
             result["watch_load"] = market.collector.status()["demand"]
         return result
 
-    def market_snapshot(self, securities: list[str], depth: int = 1, max_age_seconds: int = 10):
+    def market_snapshot(self, securities: list[str], depth: int = 1, max_age_seconds: int = 10,
+                        changed_since: int | None = None, epoch: str | None = None):
         """Current order book per security, no older than max_age_seconds; stale books come back empty with the
-        last observation and reasons."""
+        last observation and reasons. Frames carry seq; the result carries epoch and the seq high-water mark.
+        For polling, pass the previous result's seq as changed_since with its epoch: only securities with a
+        newer frame or no usable one return, the rest are listed in unchanged. resync=true (the service
+        restarted) means everything was returned; a frame may repeat, compare seq per security."""
         market = self._market()
-        return market.intraday.snapshot(market.realtime(securities), depth=depth, max_age_seconds=max_age_seconds)
+        return market.intraday.snapshot(market.realtime(securities), depth=depth, max_age_seconds=max_age_seconds,
+                                        changed_since=changed_since, epoch=epoch)
 
     def intraday_bars(self, securities: list[str], period: Literal["1m", "5m"] = "1m", session_date: str | None = None,
                       last: int | None = None, start: str | None = None, end: str | None = None,
-                      include_forming: bool = False):
+                      include_forming: bool = False, after: str | None = None):
         """Closed unadjusted minute bars of one session (default today, last 5); start/end are HH:MM bar starts.
-        Coverage lists missing minutes; nothing is filled with earlier prices."""
+        Coverage lists missing minutes; nothing is filled with earlier prices. For polling, pass each security's
+        next_after as after to get only the bars closed since; with several securities pass the earliest of
+        their next_after and drop bars already seen by interval_end. An after from an earlier session returns
+        today from the open. next_after stops before a gap a late source may still fill and moves past gaps
+        older than two minutes, which are reported once in coverage."""
         market = self._market()
         return market.intraday.bars(market.realtime(securities), session_date=session_date, period=period, last=last,
-                                    start=start, end=end, include_forming=include_forming)
+                                    start=start, end=end, include_forming=include_forming, after=after)
 
     def history_bars(self, securities: list[str] | None = None, start: str | None = None, end: str | None = None,
                      period: Literal["1d", "1w", "1mo", "1q", "1m", "5m", "15m", "30m", "60m"] = "1d",

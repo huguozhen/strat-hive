@@ -10,6 +10,7 @@ import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic_core import to_jsonable_python
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 
@@ -23,7 +24,41 @@ from .runtime import Activity, networks as parse_networks, parse_listen, running
 
 log = logging.getLogger("strathive.remote")
 PRINCIPAL = "strathive.principal"
-RETRYABLE = {"busy"}
+RETRYABLE = {"busy", "rate_limited"}
+RATE_PER_MINUTE = 600
+MAX_BODY = 1 << 20
+STATUS = {"invalid_input": 400, "unauthenticated": 401, "forbidden": 403, "not_found": 404,
+          "request_conflict": 409, "revision_conflict": 409, "ledger_conflict": 409, "not_ready": 409,
+          "quota_exceeded": 429, "rate_limited": 429, "busy": 503, "source_unavailable": 503,
+          "ledger_unavailable": 503, "history_backend_unavailable": 503}
+
+
+def error_body(exc):
+    """The service's error shape, identical over MCP and HTTP."""
+    return {"code": exc.code, "message": str(exc), "retryable": exc.code in RETRYABLE}
+
+
+def http_status(code):
+    if code in STATUS:
+        return STATUS[code]
+    return 503 if code.endswith("_unavailable") else 409 if code.endswith("_conflict") else 422
+
+
+class RateLimit:
+    """Calls per agent in the last minute, MCP and HTTP together; stops a runaway script loop."""
+    def __init__(self, clock=None):
+        import time
+        self.clock = clock or time.monotonic
+        self.calls = {}
+
+    def take(self, agent, per_minute):
+        now = self.clock()
+        recent = [t for t in self.calls.get(agent, ()) if now - t < 60]
+        if len(recent) >= per_minute:
+            self.calls[agent] = recent
+            raise LedgerError("rate_limited", f"more than {per_minute} calls in a minute; slow down and retry")
+        recent.append(now)
+        self.calls[agent] = recent
 
 
 class Registry:
@@ -61,6 +96,7 @@ class BusinessMCP(FastMCP):
         self.market = market
         self.ledger = ledger
         self.activity = Activity()
+        self.rate = RateLimit()
         self.ledger_slots = anyio.CapacityLimiter(ledger_slots)
         # Source calls can block for seconds; they get their own capacity so ledger writes are not starved.
         self.market_slots = anyio.CapacityLimiter(market_slots)
@@ -80,8 +116,7 @@ class BusinessMCP(FastMCP):
         except LedgerError as exc:
             log.info("tool=%s agent=%s outcome=%s", name, principal.name, exc.code)
             self.activity.note(principal.name, name, exc.code)
-            raise ToolError(json.dumps({"code": exc.code, "message": str(exc), "retryable": False},
-                                       ensure_ascii=False)) from exc
+            raise ToolError(json.dumps(error_body(exc), ensure_ascii=False)) from exc
         try:
             return await super().call_tool(name, arguments)
         except ToolError as exc:
@@ -90,21 +125,37 @@ class BusinessMCP(FastMCP):
                 raise exc.__cause__ from None
             raise
 
-    async def invoke(self, principal, name, arguments):
+    async def run(self, principal, name, arguments, *, protocol="mcp"):
+        """One execution path for both protocols: rate, grant, validation, capacity, logging, activity."""
         business = Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger)
         target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
                   or arguments.get("watch_id"))
         slots = self.market_slots if name in MARKET_TOOLS else self.ledger_slots
         try:
+            self.rate.take(principal.name, self.registry.config.get("market", {}).get("rate_per_minute",
+                                                                                      RATE_PER_MINUTE))
             result = await anyio.to_thread.run_sync(business.call, name, arguments, limiter=slots)
         except LedgerError as exc:
-            log.info("tool=%s agent=%s target=%s outcome=%s", name, principal.name, target, exc.code)
+            log.info("tool=%s agent=%s via=%s target=%s outcome=%s", name, principal.name, protocol, target, exc.code)
             self.activity.note(principal.name, name, exc.code)
-            raise ToolError(json.dumps({"code": exc.code, "message": str(exc),
-                                        "retryable": exc.code in RETRYABLE}, ensure_ascii=False)) from exc
-        log.info("tool=%s agent=%s target=%s outcome=ok", name, principal.name, target)
+            raise
+        log.info("tool=%s agent=%s via=%s target=%s outcome=ok", name, principal.name, protocol, target)
         self.activity.note(principal.name, name, "ok")
         return {"result": result}
+
+    async def invoke(self, principal, name, arguments):
+        try:
+            return await self.run(principal, name, arguments)
+        except LedgerError as exc:
+            raise ToolError(json.dumps(error_body(exc), ensure_ascii=False)) from exc
+
+    def http_tools(self, principal):
+        """Tools this agent may call over HTTP, with the same descriptions and argument schemas as MCP."""
+        offered = principal.tools & access.HTTP_TOOLS
+        if not self.ledger:
+            offered &= MARKET_TOOLS
+        return [{"name": tool.name, "description": tool.description, "input_schema": tool.parameters}
+                for tool in self._tool_manager.list_tools() if tool.name in offered]
 
     def _register(self, name):
         method = getattr(Business, name)
@@ -201,6 +252,47 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
         media = "text/csv" if meta["format"] == "csv" else "application/x-ndjson"
         return FileResponse(path, media_type=media, filename=f"strathive-history-{meta['export_id']}.{meta['format']}",
                             headers={"X-Content-SHA256": meta["sha256"], "X-Row-Count": str(meta["row_count"])})
+
+    origins = {f"http://{h}" for h in hosts}
+
+    def http_error(exc, status=None):
+        return JSONResponse({"error": error_body(exc)}, status_code=status or http_status(exc.code))
+
+    def program_request(request):
+        """The HTTP API keeps MCP's DNS-rebinding defence: known Host only, no foreign browser origin."""
+        require(request.headers.get("host") in hosts, "host not allowed", "forbidden")
+        origin = request.headers.get("origin")
+        require(origin is None or origin in origins, "origin not allowed", "forbidden")
+        principal = request.scope.get(PRINCIPAL)
+        require(principal is not None, "valid bearer token required", "unauthenticated")
+        return principal
+
+    @server.custom_route("/api/v1/tools", methods=["GET"])
+    async def http_catalog(request: Request):
+        try:
+            principal = program_request(request)
+        except LedgerError as exc:
+            return http_error(exc)
+        return JSONResponse({"tools": server.http_tools(principal)})
+
+    @server.custom_route("/api/v1/tools/{name}", methods=["POST"])
+    async def http_call(request: Request):
+        name = request.path_params["name"]
+        try:
+            principal = program_request(request)
+            # Tools outside the HTTP set do not exist here, whatever the agent's MCP grants.
+            require(name in access.HTTP_TOOLS, f"no HTTP tool {name}", "not_found")
+            body = await request.body()
+            require(len(body) <= MAX_BODY, "request body is limited to 1 MiB")
+            try:
+                arguments = json.loads(body or b"{}")
+            except ValueError:
+                raise LedgerError("invalid_input", "body must be a JSON object of arguments") from None
+            require(isinstance(arguments, dict), "body must be a JSON object of arguments")
+            result = await server.run(principal, name, arguments, protocol="http")
+        except LedgerError as exc:
+            return http_error(exc)
+        return JSONResponse(to_jsonable_python(result))
 
     @server.custom_route("/admin/status", methods=["GET"])
     async def status(request: Request):

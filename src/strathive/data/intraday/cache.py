@@ -4,6 +4,11 @@ from datetime import datetime
 import threading
 
 
+def same_observation(old, new):
+    ignored = ("seq", "received_at")
+    return ({k: v for k, v in old.items() if k not in ignored} == {k: v for k, v in new.items() if k not in ignored})
+
+
 class IntradayCache:
     def __init__(self, max_symbols=3000, sessions_kept=3):
         self.lock = threading.Lock()
@@ -13,6 +18,8 @@ class IntradayCache:
         self.pinned = frozenset()
         self.max_symbols = max_symbols
         self.sessions_kept = sessions_kept
+        # Service-wide frame counter: each frame that changes what a reader would see gets the next number.
+        self.seq = 0
 
     def _touch(self, symbol):
         self.recent[symbol] = None
@@ -38,7 +45,10 @@ class IntradayCache:
             previous = sources.get(frame["source"])
             if previous and datetime.fromisoformat(previous["as_of"]) > datetime.fromisoformat(frame["as_of"]):
                 return False
-            sources[frame["source"]] = frame
+            if previous and same_observation(previous, frame):
+                return False  # a re-read of the frame already held is not a change
+            self.seq += 1
+            sources[frame["source"]] = {**frame, "seq": self.seq}
             self._touch(frame["symbol"])
             return True
 

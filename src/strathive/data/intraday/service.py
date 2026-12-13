@@ -3,6 +3,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal
 import logging
+import secrets
 import threading
 
 from strathive.core.rules import SHANGHAI, LedgerError, require
@@ -14,6 +15,10 @@ from .cache import IntradayCache
 log = logging.getLogger("strathive.intraday")
 MAX_SYMBOLS = 100
 MAX_BAR_SYMBOLS = 20
+
+
+# A minute bar still missing this long after its end is treated as final; incremental reads move past it.
+LATE_SECONDS = 120
 
 
 class Flights:
@@ -40,6 +45,8 @@ class Intraday:
     def __init__(self, adapters=(), *, cache=None, clock_source=utcnow, sessions=None, timeout=10):
         self.adapters = list(adapters)
         self.cache = cache or IntradayCache()
+        # Identifies this cache's life: frame numbers restart with the service, so a reader resyncs on change.
+        self.epoch = secrets.token_hex(8)
         self.clock = clock_source
         self._sessions = sessions
         self._calendar = (None, None)
@@ -124,10 +131,16 @@ class Intraday:
             best = best or frame
         return best, "stale" if best else "unavailable"
 
-    def snapshot(self, symbols, *, depth=1, max_age_seconds=10):
+    def snapshot(self, symbols, *, depth=1, max_age_seconds=10, changed_since=None, epoch=None):
+        """Latest usable frame per symbol. With changed_since (and the epoch it came from), only symbols with a
+        newer frame, or no usable one, are returned; the rest are listed as unchanged."""
         symbols = list(dict.fromkeys(symbols))
         require(0 < len(symbols) <= MAX_SYMBOLS, f"request 1-{MAX_SYMBOLS} symbols")
         require(1 <= depth <= 5 and 1 <= max_age_seconds <= 3600, "depth is 1-5 and max_age_seconds 1-3600")
+        require(changed_since is None or (type(changed_since) is int and changed_since >= 0 and bool(epoch)),
+                "changed_since is the seq of an earlier result and needs its epoch")
+        # Read before any frame is judged: a frame stored meanwhile is sent now and may be sent once more.
+        high_water = self.cache.seq
         now = self.clock()
         sessions, verified = self.sessions(now)
         since = clock.last_trading_moment(now, sessions)
@@ -173,9 +186,21 @@ class Intraday:
                             "last_observation": None if usable else view,
                             "cache": "hit" if s not in misses else "refreshed" if s in refreshed else "merged",
                             "reasons": reasons, "errors": errors.get(s, [])})
+        resync = changed_since is not None and epoch != self.epoch
+        unchanged = []
+        if changed_since is not None and not resync:
+            kept = []
+            for row in results:
+                frame = row["snapshot"]
+                if frame is not None and frame["seq"] <= changed_since:
+                    unchanged.append(row["symbol"])
+                else:
+                    kept.append(row)
+            results = kept
         return {"served_at": now.isoformat(), "session_date": clock.local(now).date().isoformat(),
                 "phase": clock.phase(now, clock.local(now).date().isoformat() in sessions),
                 "calendar_verified": verified, "depth": depth, "max_age_seconds": max_age_seconds,
+                "epoch": self.epoch, "seq": high_water, "resync": resync, "unchanged": unchanged,
                 "results": results}
 
     # -- minute bars --------------------------------------------------------
@@ -229,18 +254,31 @@ class Intraday:
         return errors
 
     def bars(self, symbols, *, session_date=None, period="1m", last=None, start=None, end=None,
-             include_forming=False):
+             include_forming=False, after=None):
+        """Closed bars of one session. after (a bar's interval_end, as next_after returned) gives the bars closed
+        since; an after from an earlier session gives the whole session."""
         symbols = list(dict.fromkeys(symbols))
         require(0 < len(symbols) <= MAX_BAR_SYMBOLS, f"request 1-{MAX_BAR_SYMBOLS} symbols")
         require(period in ("1m", "5m"), "intraday periods are 1m and 5m")
         require(last is None or 1 <= last <= 240, "last is 1-240")
         require(not (last and (start or end)), "use either last or start/end")
+        require(after is None or not (last or start or end), "use after alone, without last or start/end")
         for value in (start, end):
             require(value is None or (len(value) == 5 and value[2] == ":"), "times are HH:MM")
         now = self.clock()
         today = clock.local(now).date().isoformat()
         session = session_date or today
         require(session <= today, "session_date cannot be in the future")
+        if after is not None:
+            try:
+                mark = datetime.fromisoformat(after)
+            except (TypeError, ValueError):
+                raise LedgerError("invalid_input", "after is a bar's interval_end with timezone") from None
+            require(mark.tzinfo is not None, "after is a bar's interval_end with timezone")
+            marked = clock.local(mark)
+            require(marked.date().isoformat() <= session, "after is later than the session")
+            # The next bar starts where the given one ended.
+            start = marked.strftime("%H:%M") if marked.date().isoformat() == session else "00:00"
         sessions, verified = self.sessions(now)
         require(session in sessions or not verified, f"{session} is not a trading day", "not_trading_day")
         periods, minutes = self._expected(session, now, period, last if last or start or end else 5, start, end)
@@ -269,6 +307,7 @@ class Intraday:
                 if bar is not None:
                     output.append(bar)
             extra = [b for e, b in sorted(cached.items()) if not b["in_session"] and datetime.fromisoformat(e) <= now]
+            next_after = self._next_after(output, periods, now, after)
             self.stats["bar_hits" if not before[s] else "bar_partial" if len(before[s]) < len(wanted) else "bar_misses"] += 1
             results.append({"symbol": s, "bars": output, "outside_session_bars": extra,
                             "coverage": {"expected_minutes": len(minutes), "present_minutes": len(rows),
@@ -277,10 +316,24 @@ class Intraday:
                             "sources": sorted({r["source"] for r in rows}),
                             "cache": "hit" if not before[s] else "filled",
                             "forming_unavailable": include_forming and not any(not b["is_closed"] for b in output),
+                            "next_after": next_after,
                             "errors": errors.get(s, [])})
         return {"served_at": now.isoformat(), "session_date": session, "period": period,
                 "calendar_verified": verified, "phase": clock.phase(now, today in sessions),
                 "adjustment": "none", "results": results}
+
+    @staticmethod
+    def _next_after(output, periods, now, after):
+        """Where the next incremental read starts: past every bar received, and past gaps old enough to be final
+        (reported once in coverage), but never past a recent gap a late source may still fill."""
+        present = {b["interval_end"] for b in output if b["is_closed"] and b.get("complete", True)}
+        mark = after
+        for end in periods:
+            if end in present or (now - datetime.fromisoformat(end)).total_seconds() > LATE_SECONDS:
+                mark = end
+            else:
+                break
+        return mark
 
     def _forming(self, everything, cached, session, period, now, start, end):
         """The bar still forming at the requested period, only if it falls inside the requested window."""

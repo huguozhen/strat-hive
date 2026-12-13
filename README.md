@@ -46,6 +46,8 @@ strathive --help
 
 服务机持有账本、行情会话和可选历史组件，在 `http://<地址>:<端口>/mcp` 提供服务。策略 Agent 只需要这个地址和自己的访问令牌，不必安装 StratHive 或银河 SDK，也不必挂载服务机目录。
 
+供脚本调用的普通 HTTP 接口在同一地址上：`POST /api/v1/tools/<工具名>`，请求体为 JSON 参数，`GET /api/v1/tools` 列出可用工具。工具、参数、结果、授权和错误码与 MCP 完全一致。HTTP 只开放行情、观察清单和账本只读查询；账本写入和管理只走 MCP。轮询时，盘口用 `changed_since`/`epoch` 只取有变化的证券，分钟线用 `after`/`next_after` 只取新收的 K 线。每个 Agent 每分钟最多调用 600 次（MCP 与 HTTP 合计），可在 `agents.json` 的 `market.rate_per_minute` 调整。
+
 **服务机**为每个 Agent 签发令牌，并启动服务。令牌写入 `--token-file` 指定的文件（权限 600），不在终端显示；服务机只保存令牌的哈希。`--rotate` 换发新令牌；`revoke` 撤销令牌，立即生效，无需重启服务。
 
 ```sh
