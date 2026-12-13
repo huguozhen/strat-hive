@@ -69,7 +69,8 @@ def test_opening_to_broker_reconciliation(ledger):
     assert successor["version"]["number"] == 1
     assert service.call("run_query", {"run_id": carryover})["version"] is None
     sale = {"run_id": carryover, "security": "SH.600000", "side": "sell", "quantity": 10, "price": "10",
-            "effective_at": "2026-11-02T09:30:00", "overrides": {"commission": "0.20"}, "request_id": "sale"}
+            "effective_at": "2026-11-02T09:30:00", "overrides": {"commission": "0.20"}, "request_id": "sale",
+            "reason": "存量减仓"}
     recorded = service.call("trade_record", sale)
     assert service.call("trade_record", sale) == recorded
     changes = {"price": "11"}
@@ -109,7 +110,7 @@ def test_account_commission_rates_by_security_kind(ledger):
     for n, (security, fee) in enumerate((("SH.600000", "40.00"), ("SZ.159915", "20.00"))):
         trade = service.call("trade_record", {"run_id": run["id"], "security": security, "side": "buy",
                                               "quantity": 10000, "price": "10", "request_id": f"t{n}",
-                                              "effective_at": "2026-11-02T09:30:00"})
+                                              "effective_at": "2026-11-02T09:30:00", "reason": "测试"})
         assert trade["fees"]["commission"] == fee
 
 

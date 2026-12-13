@@ -82,7 +82,8 @@ def test_instruction_lifecycle_and_facts(ledger):
     clock.advance()
     instruction = ledger.submit_instruction(run, "159915", "buy", terms, source="agent")
     ident = instruction["id"]
-    ledger.change_instruction(ident, "accept")
+    # In force on submission: the person executing it needs no separate approval.
+    assert instruction["status"] == "pending" and instruction["authorized"]
     assert ledger.accounts(account)["current"] == assets
 
     clock.advance()
@@ -93,7 +94,7 @@ def test_instruction_lifecycle_and_facts(ledger):
                                 external_source="broker", external_trade_id="t-1")
     assert first["decision_version_id"] == v1["id"] and first["execution_version_id"] == v2["id"]
     view = ledger.instructions(ident)
-    assert view["authorized"] and view["remaining_quantity"] == 10
+    assert view["status"] == "executing" and view["authorized"] and view["remaining_quantity"] == 10
     assert view["fills"][0]["deviations"] == ["price_above_maximum"]
 
     clock.advance()
@@ -130,19 +131,19 @@ def test_instruction_lifecycle_and_facts(ledger):
                                   source="broker", reason="冲突", external_trade_id="t-1")
 
 
-def test_pause_reconfirmation_and_rollback_closing(ledger):
+def test_pause_suspends_resume_restores_and_rollback_closing(ledger):
     clock, account, _, run = setup_run(ledger)
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00",
              "quantity_min": 1, "quantity_max": 10}
     ident = ledger.submit_instruction(run, "159915", "buy", terms)["id"]
-    ledger.change_instruction(ident, "accept")
     clock.advance()
     ledger.transition(run, "paused")
+    assert not ledger.instructions(ident)["authorized"]
     clock.advance()
     ledger.transition(run, "active")
-    assert not ledger.instructions(ident)["authorized"]
-    ledger.change_instruction(ident, "reconfirm")
     assert ledger.instructions(ident)["authorized"]
+    names = [e["name"] for e in ledger.events(after=0)["events"]]
+    assert names == ["instruction.submitted", "instruction.suspended", "instruction.resumed"]
     clock.advance()
     ledger.record_trade(run, "159915", "buy", 1, "4", clock.at, instruction_id=ident)
     clock.advance()
@@ -150,7 +151,7 @@ def test_pause_reconfirmation_and_rollback_closing(ledger):
         ledger.close_run(run, clock.at)
     with pytest.raises(LedgerError, match="sell or hand off"):
         ledger.close_run(run, clock.at, cancel_open_instructions=True)
-    assert ledger.instructions(ident)["status"] == "accepted"
+    assert ledger.instructions(ident)["status"] == "executing"
     assert ledger.accounts(account)["current"]["positions"][0]["quantity"] == 1
 
 
@@ -175,7 +176,7 @@ def test_historical_reconciliation_and_supervision(ledger):
     assert ledger.assess_run(run)["execution_health"]["status"] == "healthy"
 
     clock.advance(1)
-    trade = ledger.record_trade(run, "159915", "buy", 10, "4.00", clock.at)
+    trade = ledger.record_trade(run, "159915", "buy", 10, "4.00", clock.at, reason="测试")
     broker = ledger.record_reconciliation(account, "10000", [], snapshot_at=at, source="broker")
     assert broker["result"]["status"] == "matched"
     assert ledger.accounts(account)["current"]["positions"][0]["quantity"] == 10
@@ -191,13 +192,13 @@ def test_performance_timeline_and_saved_review(ledger):
     v1 = ledger.create_version(strategy)
     ledger.apply_run_version(run, 1)
     clock.advance()
-    buy = ledger.record_trade(run, "159915", "buy", 10, "4", clock.at)
+    buy = ledger.record_trade(run, "159915", "buy", 10, "4", clock.at, reason="测试")
     clock.advance()
     v2 = ledger.create_version(strategy)
     ledger.apply_run_version(run, 2)
     assert ledger.run_performance(run, offline=True)["profit"] is None
     clock.advance()
-    sale = ledger.record_trade(run, "159915", "sell", 10, "6", clock.at)
+    sale = ledger.record_trade(run, "159915", "sell", 10, "6", clock.at, reason="测试")
     clock.advance()
     ledger.close_run(run, clock.at)
     saved = ledger.save_review(run, kind="performance", offline=True, request_id="report")

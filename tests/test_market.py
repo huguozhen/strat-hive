@@ -197,7 +197,7 @@ def test_performance_uses_canonical_prices_and_tracks_concentration(tmp_path):
     strategy = ledger.create_strategy('s')
     run = ledger.create_run(strategy['id'], account['id'], 'r')
     ledger.start_run(run['id'], '1000', FIRST)
-    ledger.record_trade(run['id'], '600000', 'buy', 10, '9', FIRST)
+    ledger.record_trade(run['id'], '600000', 'buy', 10, '9', FIRST, reason="测试")
     raw = ledger.valuation(run_id=run['id'])
     perf = ledger.run_performance(run['id'])
     assert perf['current_value'] == raw['current']['total_assets'] == '1025.00'

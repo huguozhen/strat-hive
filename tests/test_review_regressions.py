@@ -35,31 +35,38 @@ def test_1_yesterdays_book_never_becomes_todays_bar():
     assert series["today"]["last_observation_at"] == "2026-12-11T15:00:00+08:00"
 
 
-def test_2_reconfirm_after_a_pause_needs_approval(ledger):
+def test_2_a_strategy_withdraws_but_only_the_steward_records_the_persons_reply(ledger):
     clock, account, _, run = setup_run(ledger)
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1, "quantity_max": 10}
-    ident = ledger.submit_instruction(run, "159915", "buy", terms)["id"]
-    ledger.change_instruction(ident, "accept")
-    clock.advance()
-    ledger.transition(run, "paused")
-    clock.advance()
-    ledger.transition(run, "active")
-    request = {"instruction_id": ident, "action": "reconfirm", "expected_revision": ledger.instructions(ident)["revision"],
-               "request_id": "re-1", "reason": "恢复后继续"}
-    writer = Business(ledger, agent("run_write", runs=[run]), KEY)
-    assert code(lambda: writer.call("instruction_transition", request)) == "forbidden"
-    assert not ledger.instructions(ident)["authorized"]
-    approver = Business(ledger, agent("run_write", "instruction_approve", runs=[run]), KEY)
-    approver.call("instruction_transition", request)
-    assert ledger.instructions(ident)["authorized"]
+    strategy = Business(ledger, agent("run_decide", runs=[run]), KEY)
+    steward = Business(ledger, agent("run_record", runs=[run]), KEY)
+    first = strategy.call("instruction_submit", {"run_id": run, "security": "159915", "side": "buy", "terms": terms,
+                                                 "request_id": "s-1"})
+    reject = {"instruction_id": first["id"], "action": "reject", "expected_revision": first["revision"],
+              "request_id": "r-1", "reason": "用户：今天不追高"}
+    assert code(lambda: strategy.call("instruction_transition", reject)) == "forbidden"
+    assert code(lambda: steward.call("instruction_submit", {"run_id": run, "security": "159915", "side": "buy",
+                                                            "terms": terms, "request_id": "s-2"})) == "forbidden"
+    assert code(lambda: strategy.call("trade_record", {"run_id": run, "security": "159915", "side": "buy",
+                                                       "quantity": 1, "price": "4", "effective_at": clock.at,
+                                                       "request_id": "t-1", "instruction_id": first["id"]})) \
+        == "forbidden"
+    assert steward.call("instruction_transition", reject)["status"] == "rejected"
+    second = strategy.call("instruction_submit", {"run_id": run, "security": "159915", "side": "buy", "terms": terms,
+                                                  "request_id": "s-3"})
+    withdrawn = strategy.call("instruction_transition", {"instruction_id": second["id"], "action": "cancel",
+                                                         "expected_revision": second["revision"], "request_id": "c-1",
+                                                         "reason": "信号消失"})
+    assert withdrawn["status"] == "cancelled"
+    assert [e["source"] for e in ledger.events(after=0)["events"]] == ["agent", "agent", "agent", "agent"]
 
 
 def test_3_claiming_a_fill_after_the_preview_requires_a_new_preview(ledger):
     clock, account, _, run = setup_run(ledger)
-    writer = Business(ledger, agent("run_write", "trade_change", runs=[run]), KEY)
+    writer = Business(ledger, agent("run_decide", "run_record", "trade_change", runs=[run]), KEY)
     at = clock.advance()
     trade = writer.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
-                                         "price": "4", "effective_at": at, "request_id": "buy-1"})
+                                         "price": "4", "effective_at": at, "request_id": "buy-1", "reason": "测试"})
     request = {"trade_id": trade["id"], "reason": "券商撤单"}
     preview = writer.call("trade_void_preview", request)
     revision = ledger.accounts(account)["ledger_revision"]

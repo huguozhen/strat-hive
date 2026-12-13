@@ -64,7 +64,8 @@ class TradeFactUseCases:
                     "fact already resolved against a different trade", "ledger_conflict")
             return fact
         if trade_id is None:
-            body = {"overrides": None, "reason": "", "note": "", **fact["payload"]}
+            body = {"overrides": None, "note": "", **fact["payload"]}
+            body["reason"] = body.get("reason") or fact["reason"]
             posted = self._record_trade(tx, run_id=run_id, **body, external_source=fact["source"],
                                         external_trade_id=fact["external_trade_id"])
             trade_id = posted["id"]

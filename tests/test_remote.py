@@ -42,7 +42,7 @@ def two_runs(ledger):
 
 def test_tools_and_objects_follow_the_grant(ledger):
     clock, account, strategy, run, other = two_runs(ledger)
-    scoped = Business(ledger, agent("run_read", "run_write", runs=[run]), KEY)
+    scoped = Business(ledger, agent("run_read", "run_decide", runs=[run]), KEY)
     assert [r["id"] for r in scoped.call("run_query", {})] == [run]
     assert "ledger_trust" not in scoped.call("run_query", {"run_id": run})["monitoring"]
     # An agent cannot tell another strategy's run from a missing one.
@@ -55,11 +55,14 @@ def test_tools_and_objects_follow_the_grant(ledger):
              "quantity_min": 10, "quantity_max": 20, "price_max": "4.00"}
     plan = scoped.call("instruction_submit", {"run_id": run, "security": "159915", "side": "buy",
                                               "terms": terms, "request_id": "plan-1"})
-    accept = {"instruction_id": plan["id"], "action": "accept", "expected_revision": plan["revision"],
-              "request_id": "accept-1", "reason": "复核通过"}
-    assert code(lambda: scoped.call("instruction_transition", accept)) == "forbidden"
-    approver = Business(ledger, agent("run_write", "instruction_approve", runs=[run]), KEY)
-    assert approver.call("instruction_transition", accept)["status"] == "accepted"
+    reject = {"instruction_id": plan["id"], "action": "reject", "expected_revision": plan["revision"],
+              "request_id": "reject-1", "reason": "用户：不做"}
+    assert code(lambda: scoped.call("instruction_transition", reject)) == "forbidden"
+    steward = Business(ledger, agent("run_record", runs=[run]), KEY)
+    assert steward.call("instruction_transition", reject)["status"] == "rejected"
+    assert [e["name"] for e in scoped.call("event_feed", {"after": 0})["events"]] == \
+        ["instruction.submitted", "instruction.rejected"]
+    assert code(lambda: scoped.call("event_feed", {"after": 0, "run_id": other})) == "forbidden"
     account_agent = Business(ledger, agent("account_read", "run_read", accounts=[account]), KEY)
     assert {r["id"] for r in account_agent.call("run_query", {})} == {run, other}
     assert "monitoring" in account_agent.call("run_query", {"run_id": run})
@@ -67,15 +70,15 @@ def test_tools_and_objects_follow_the_grant(ledger):
 
 def test_fill_retry_is_recorded_once_and_stays_in_its_run(ledger):
     clock, account, strategy, a, b = two_runs(ledger)
-    ledger.record_trade(a, "159915", "buy", 300, "4", clock.advance())
-    ledger.record_trade(b, "159915", "buy", 200, "4", clock.advance())
-    writer = Business(ledger, agent("run_write", runs=[a]), KEY)
+    ledger.record_trade(a, "159915", "buy", 300, "4", clock.advance(), reason="测试")
+    ledger.record_trade(b, "159915", "buy", 200, "4", clock.advance(), reason="测试")
+    writer = Business(ledger, agent("run_decide", "run_record", runs=[a]), KEY)
     sell = {"run_id": a, "security": "159915", "side": "sell", "quantity": 100, "price": "4.1",
-            "effective_at": clock.advance(), "request_id": "sell-1"}
+            "effective_at": clock.advance(), "request_id": "sell-1", "reason": "止盈"}
     first = writer.call("trade_record", sell)
     assert writer.call("trade_record", sell) == first  # receipt lost, same request resent
-    assert code(lambda: writer.call("trade_record", {**sell, "quantity": 50})) == "request_conflict"
-    assert code(lambda: writer.call("trade_record", {**sell, "run_id": b, "request_id": "x"})) == "forbidden"
+    assert code(lambda: writer.call("trade_record", {**sell, "quantity": 50, "reason": "测试"})) == "request_conflict"
+    assert code(lambda: writer.call("trade_record", {**sell, "run_id": b, "request_id": "x", "reason": "测试"})) == "forbidden"
 
     current = ledger.accounts(account)["current"]
     held = {key: {p["symbol"]: p["quantity"] for p in run["positions"]} for key, run in current["runs"].items()}
@@ -87,9 +90,9 @@ def test_fill_retry_is_recorded_once_and_stays_in_its_run(ledger):
 
 def test_void_preview_apply_conflict_and_retry(ledger):
     clock, account, strategy, run = setup_run(ledger)
-    writer = Business(ledger, agent("run_write", "trade_change", runs=[run]), KEY)
+    writer = Business(ledger, agent("run_decide", "run_record", "trade_change", runs=[run]), KEY)
     trade = writer.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
-                                         "price": "4", "effective_at": clock.advance(), "request_id": "buy-1"})
+                                         "price": "4", "effective_at": clock.advance(), "request_id": "buy-1", "reason": "测试"})
     request = {"trade_id": trade["id"], "reason": "券商撤单"}
 
     # 1. Preview changes nothing.
@@ -109,7 +112,7 @@ def test_void_preview_apply_conflict_and_retry(ledger):
 
     # 3. Another caller's write invalidates an older preview.
     second = writer.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 10,
-                                          "price": "4", "effective_at": clock.advance(), "request_id": "buy-2"})
+                                          "price": "4", "effective_at": clock.advance(), "request_id": "buy-2", "reason": "测试"})
     stale = writer.call("trade_correct_preview", {"trade_id": second["id"], "changes": {"price": "4.01"},
                                                   "reason": "回单价格"})
     ledger.move(account, "deposit", "1", clock.advance())
@@ -121,7 +124,7 @@ def test_void_preview_apply_conflict_and_retry(ledger):
     # A note-only correction needs no preview.
     writer.call("trade_correct", {"trade_id": second["id"], "changes": {"note": "已核"}, "reason": "补注",
                                   "request_id": "note-1"})
-    assert code(lambda: Business(ledger, agent("run_write", runs=[run]), KEY).call("trade_void_preview", request)) \
+    assert code(lambda: Business(ledger, agent("run_decide", "run_record", runs=[run]), KEY).call("trade_void_preview", request)) \
         == "forbidden"
 
 
@@ -131,12 +134,11 @@ def test_weekly_review_traces_fill_to_last_weeks_plan(ledger):
     terms = {"valid_from": clock.at, "valid_until": "2026-11-09T15:00:00+08:00",
              "quantity_min": 10, "quantity_max": 20, "price_max": "4.00"}
     plan = ledger.submit_instruction(run, "159915", "buy", terms)
-    ledger.change_instruction(plan["id"], "accept")
     clock.time = datetime.fromisoformat("2026-11-09T10:00:00+08:00")  # Monday
     fill = ledger.record_trade(run, "159915", "buy", 10, "4.50", clock.at, instruction_id=plan["id"])
     clock.advance(3600)
 
-    reviewer = Business(ledger, agent("run_read", "run_write", runs=[run]), KEY)
+    reviewer = Business(ledger, agent("run_read", "run_record", runs=[run]), KEY)
     review = reviewer.call("review_save", {"run_id": run, "request_id": "week-46", "offline": True,
                                            "content": {"start": "2026-11-09T00:00:00+08:00"}})
     snapshot = review["snapshot"]
@@ -163,10 +165,13 @@ def test_agent_tokens_are_managed_on_the_server(tmp_path):
     token = path.read_text().strip()
     assert issued["token_issued"] and issued["runs"] == [3] and "token" not in issued
     assert path.stat().st_mode & 0o777 == 0o600 and access.authenticate(access.load(), token).runs == {3}
-    changed = grant("bot", "--grant", "run_write")
-    assert not changed["token_issued"] and access.authenticate(access.load(), token).grants == {"run_write"}
+    changed = grant("bot", "--grant", "run_decide")
+    assert not changed["token_issued"] and access.authenticate(access.load(), token).grants == {"run_decide"}
+    steward = grant("bot", "--role", "steward")
+    assert set(steward["grants"]) == set(access.ROLES["steward"])
+    assert isinstance(grant("bot", "--role", "admin"), LedgerError)
     assert isinstance(grant("other", "--grant", "run_read", "--token-file", str(path)), LedgerError)
-    rotated = grant("bot", "--grant", "run_write", "--rotate", "--token-file", str(path))
+    rotated = grant("bot", "--grant", "run_decide", "--rotate", "--token-file", str(path))
     assert rotated["token_issued"] and access.authenticate(access.load(), token) is None
     token = path.read_text().strip()
     listed = runner.invoke(cli, ["remote", "agent", "list"]).stdout
@@ -202,7 +207,7 @@ def test_mcp_client_sees_only_granted_tools(service):
     ledger, url = service
     clock, account, strategy, run = setup_run(ledger)
     config = access.load()
-    token = access.grant(config, "hermes", ["run_read", "run_write"], runs=[run])
+    token = access.grant(config, "hermes", ["run_read", "run_record"], runs=[run])
 
     async def session():
         async with streamablehttp_client(url, headers={"Authorization": f"Bearer {token}"}) as (read, write, _):
@@ -221,7 +226,7 @@ def test_mcp_client_sees_only_granted_tools(service):
     error = lambda result: result.isError and json.loads(result.content[0].text)
     assert error(typo)["code"] == "invalid_input" and "evidnce" in error(typo)["message"]
     assert error(hidden)["code"] == "forbidden"
-    assert names == access.GRANTS["run_read"] | access.GRANTS["run_write"]
+    assert names == access.GRANTS["run_read"] | access.GRANTS["run_record"]
     assert not added.isError and added.structuredContent["result"]["source"] == "hermes"
     assert error(denied)["code"] == "forbidden"
 

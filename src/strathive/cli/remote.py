@@ -112,7 +112,8 @@ def install(root, output):
 
     @agent.command("grant", help="创建 Agent 或替换其授权；签发令牌（新 Agent 或 --rotate）时写入 --token-file，不在终端显示。")
     def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
-              grants: list[str] = typer.Option(..., "--grant", help="授权组，可重复。"),
+              grants: list[str] = typer.Option([], "--grant", help="授权组，可重复。"),
+              role: list[str] = typer.Option([], "--role", help="角色预设：steward（管家）或 strategy（策略 Agent），展开为对应授权组，可与 --grant 叠加。"),
               run: list[int] = typer.Option([], "--run", help="可访问的实践 ID，可重复。"),
               account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
               strategy: list[int] = typer.Option([], "--strategy", help="可修改和发布版本的策略 ID，可重复。"),
@@ -128,7 +129,7 @@ def install(root, output):
         deliver = (lambda token: written.update(token_file=write_token(token_file, token, replace=rotate))) \
             if issuing else None
         access.grant(config, name, grants, runs=run, accounts=account, strategies=strategy, all_objects=all_objects,
-                     rotate=rotate,
+                     rotate=rotate, roles=role,
                      deliver=deliver)
         output({"agent": name, **_public(config["agents"][name]), "token_issued": issuing, **written})
 
@@ -147,9 +148,10 @@ def install(root, output):
 
     @agent.command("grants", help="列出授权组及其包含的业务工具。")
     def grants_help():
-        from strathive.remote.access import GRANTS
+        from strathive.remote.access import GRANTS, ROLES
 
-        output({name: sorted(tools) for name, tools in GRANTS.items()})
+        output({"grants": {name: sorted(tools) for name, tools in GRANTS.items()},
+                "roles": {name: list(grants) for name, grants in ROLES.items()}})
 
 
 def _systemd(call):

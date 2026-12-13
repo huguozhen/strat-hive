@@ -12,7 +12,7 @@ from test_ledger import ledger
 from test_remote import service
 from test_strategy_management import setup_run
 
-READS = ["market_read", "market_watch", "run_read", "account_read", "strategy"]
+READS = ["market_read", "market_watch", "run_read", "account_read", "strategy", "run_decide"]
 
 
 def mcp_calls(url, token, calls):
@@ -74,6 +74,17 @@ def every_http_tool(clock, account, strategy, run):
         ("reconciliation_query", {"account_id": account}),
         ("reconciliation_compare", {"account_id": account, "cash": "10000", "positions": []}),
         ("strategy_query", {"strategy_id": strategy}),
+        ("event_feed", {"after": 0}),
+        ("run_activity_add", {"run_id": run, "kind": "no_signal", "request_id": "a-1", "summary": "无信号"}),
+        ("instruction_submit", {"run_id": run, "security": "159915", "side": "buy", "request_id": "i-1",
+                                "terms": {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00",
+                                          "quantity_min": 10, "quantity_max": 20}}),
+        ("instruction_revise", {"instruction_id": 1, "expected_revision": 1, "request_id": "i-2", "reason": "收窄",
+                                "terms": {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00",
+                                          "quantity_min": 10, "quantity_max": 15}}),
+        ("instruction_note", {"instruction_id": 1, "expected_revision": 2, "request_id": "i-3", "reason": "等回落"}),
+        ("instruction_transition", {"instruction_id": 1, "action": "reject", "expected_revision": 3,
+                                    "request_id": "i-4", "reason": "策略无权拒绝"}),
     ]
     assert {tool for tool, _ in calls} == access.HTTP_TOOLS
     return calls
@@ -93,11 +104,11 @@ def test_http_and_mcp_return_identical_results_and_errors(service):
     assert sum("result" in r for r in over_http) >= 18  # most calls succeed, the rest are refusals
 
 
-def test_http_exposes_reads_only_and_keeps_mcp_defences(service):
+def test_http_serves_reads_and_strategy_decisions_and_keeps_mcp_defences(service):
     ledger, url = service
     base = url.removesuffix("/mcp")
     clock, account, strategy, run = setup_run(ledger)
-    token = access.grant(access.load(), "writer", ["run_read", "run_write"], runs=[run])
+    token = access.grant(access.load(), "writer", ["run_read", "run_record"], runs=[run])
     auth = {"Authorization": f"Bearer {token}"}
     catalog = httpx.get(f"{base}/api/v1/tools", headers=auth).json()["tools"]
     assert {t["name"] for t in catalog} == access.GRANTS["run_read"]
@@ -123,6 +134,24 @@ def test_http_exposes_reads_only_and_keeps_mcp_defences(service):
                       headers={**auth, "Origin": "http://attacker.example"}).status_code == 403
     ok = httpx.post(f"{base}/api/v1/tools/run_query", json={"run_id": run}, headers=auth)
     assert ok.status_code == 200 and ok.json()["result"]["id"] == run
+
+    # A strategy script proposes, revises and withdraws instructions over HTTP; recording fills stays MCP.
+    script = {"Authorization": "Bearer " + access.grant(access.load(), "grid", ["run_read", "run_decide"], runs=[run])}
+    names = {t["name"] for t in httpx.get(f"{base}/api/v1/tools", headers=script).json()["tools"]}
+    assert names == access.GRANTS["run_read"] | access.GRANTS["run_decide"]
+    terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 10, "quantity_max": 20}
+    cursor = httpx.post(f"{base}/api/v1/tools/event_feed", headers=script, json={}).json()["result"]["next_after"]
+    plan = httpx.post(f"{base}/api/v1/tools/instruction_submit", headers=script,
+                      json={"run_id": run, "security": "159915", "side": "buy", "terms": terms,
+                            "request_id": "grid-1", "reason": "跌破网格下沿"})
+    assert plan.status_code == 200 and plan.json()["result"]["status"] == "pending"
+    feed = httpx.post(f"{base}/api/v1/tools/event_feed", headers=script, json={"after": cursor}).json()["result"]
+    assert [e["name"] for e in feed["events"]] == ["instruction.submitted"]
+    assert feed["events"][0]["source"] == "grid" and "跌破网格下沿" in feed["events"][0]["data"]["text"]
+    fill = httpx.post(f"{base}/api/v1/tools/trade_record", headers=auth,
+                      json={"run_id": run, "security": "159915", "side": "buy", "quantity": 10, "price": "4",
+                            "effective_at": clock.at, "request_id": "f", "instruction_id": plan.json()["result"]["id"]})
+    assert fill.status_code == 404
 
 
 def test_rate_limit_counts_calls_per_agent():

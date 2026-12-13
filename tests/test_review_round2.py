@@ -15,18 +15,18 @@ from test_remote import KEY, agent, code, service
 from test_strategy_management import setup_run
 
 
-def test_1_approving_the_target_instruction_after_the_preview_requires_a_new_one(ledger):
+def test_1_changing_the_target_instruction_after_the_preview_requires_a_new_one(ledger):
     clock, account, _, run = setup_run(ledger)
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1,
              "quantity_max": 100}
     ident = ledger.submit_instruction(run, "159915", "buy", terms)["id"]
-    writer = Business(ledger, agent("run_write", "trade_change", runs=[run]), KEY)
+    writer = Business(ledger, agent("run_decide", "run_record", "trade_change", runs=[run]), KEY)
     trade = writer.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
-                                         "price": "4", "effective_at": clock.advance(), "request_id": "buy-1"})
+                                         "price": "4", "effective_at": clock.advance(), "request_id": "buy-1", "reason": "测试"})
     request = {"trade_id": trade["id"], "changes": {"instruction_id": ident}, "reason": "关联指令"}
     preview = writer.call("trade_correct_preview", request)
     assert [i["id"] for i in preview["before"]["instructions"]] == [ident]  # the target is shown before applying
-    ledger.change_instruction(ident, "accept")
+    ledger.change_instruction(ident, "note", reason="用户已挂单")
     apply = {**request, "preview_id": preview["preview_id"], "request_id": "link-1"}
     assert code(lambda: writer.call("trade_correct", apply)) == "revision_conflict"
     fresh = writer.call("trade_correct_preview", request)

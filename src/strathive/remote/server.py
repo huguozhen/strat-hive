@@ -156,7 +156,7 @@ class BusinessMCP(FastMCP):
 
     def http_tools(self, principal):
         """Tools this agent may call over HTTP, with the same descriptions and argument schemas as MCP."""
-        offered = principal.tools & access.HTTP_TOOLS
+        offered = principal.http_tools
         if not self.ledger:
             offered &= MARKET_TOOLS
         return [{"name": tool.name, "description": tool.description, "input_schema": tool.parameters}
@@ -212,7 +212,10 @@ class Authenticate:
                 return await JSONResponse({"error": {"code": "forbidden"}}, status_code=403)(scope, receive, send)
         elif scope["path"] != "/health":
             scheme, _, token = headers.get(b"authorization", b"").decode("latin-1").partition(" ")
-            principal = self.registry.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+            try:
+                principal = self.registry.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+            except LedgerError as exc:
+                return await JSONResponse({"error": error_body(exc)}, status_code=403)(scope, receive, send)
             if principal is None:
                 response = JSONResponse({"error": {"code": "unauthenticated", "message": "valid bearer token required"}},
                                         status_code=401, headers={"WWW-Authenticate": "Bearer"})
@@ -287,6 +290,8 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
             principal = program_request(request)
             # Tools outside the HTTP set do not exist here, whatever the agent's MCP grants.
             require(name in access.HTTP_TOOLS, f"no HTTP tool {name}", "not_found")
+            require(name not in principal.tools or name in principal.http_tools,
+                    f"{name} is served over MCP for this agent's grants", "not_found")
             # Rate first, then the body, counted as it streams: an oversized or chunked body never sits whole
             # in memory beside the ledger and market work of the same process.
             server.take_rate(principal)
