@@ -19,11 +19,16 @@ DATASET = 'index_bars'
 GAPS = 'index-gaps.json'   # {symbol: {session: misses}} for sessions a source skipped
 LAST_RUN = 'index-sync.json'   # summary of the last index run, read by `data history status`
 RETRIES = 3
-# Publisher requests: a full history in one request takes 5-30 s, so ask for a few years at a time, allow a
-# minute per request and try again after a pause when the publisher times out or answers 5xx/429.
-SPAN_YEARS = 3
+# Publisher requests. A full history in one request took 5-30 s, so ask for six years at a time (two requests
+# from 2016), allow a minute per request and try again after a pause on a timeout, 5xx or 429.
+# The publishers' sites block an address that asks too often (#29: about 1000 csindex requests at 0.3 s apart got
+# HTTP 403 for hours), so each publisher is paced and capped per run; indices left over wait for the next run.
+SPAN_YEARS = 6
 TIMEOUT = 60
 PAUSES = (2, 10)
+PACE = {'csindex': 3.0, 'cnindex': 1.0}        # seconds between requests to one publisher
+BUDGET = {'csindex': 300, 'cnindex': 300}      # requests to one publisher per run
+STOPPING = ('history_source_blocked', 'history_source_deferred')   # stop asking that source for the rest of the run
 FIRST = '2016-01-01'
 SOURCES = {'SH': 'baostock_index', 'SZ': 'baostock_index', 'CSI': 'csindex', 'CNI': 'cnindex'}
 CSI_URL = 'https://www.csindex.com.cn/csindex-home/perf/index-perf'
@@ -176,12 +181,42 @@ def windows(first, end):
     return result
 
 
+class Paced:
+    """A publisher's client: at least `interval` seconds from the end of one request to the next, and at most
+    `budget` requests per run."""
+    def __init__(self, client, name, interval, budget, sleep=time.sleep, clock=time.monotonic):
+        self.client, self.name, self.interval, self.left = client, name, interval, budget
+        self.sleep, self.clock, self.last = sleep, clock, None
+
+    def get(self, url, params):
+        if self.left <= 0:
+            raise LedgerError('history_source_deferred', f'{self.name} 本轮请求已达上限，留待下次运行。')
+        if self.last is not None:
+            wait = self.interval - (self.clock() - self.last)
+            if wait > 0:
+                self.sleep(wait)
+        self.left -= 1
+        try:
+            return self.client.get(url, params=params)
+        finally:
+            self.last = self.clock()
+
+
+def blocked(response):
+    """A refusal of this address (403/451, or an HTML page in place of JSON), not an answer about the index."""
+    status, kind = getattr(response, 'status_code', 200), getattr(response, 'headers', {}).get('content-type', '')
+    return status in (403, 451) or status == 200 and 'html' in kind
+
+
 def get(client, url, params, sleep=time.sleep):
     """One publisher request, tried again after PAUSES on a timeout, a dropped connection, 429 or 5xx."""
     import httpx
     for pause in (*PAUSES, None):
         try:
             response = client.get(url, params=params)
+            if blocked(response):
+                raise LedgerError('history_source_blocked',
+                                  f'{httpx.URL(url).host} 拒绝本机访问（HTTP {response.status_code}），本轮不再请求，下次运行再试。')
             response.raise_for_status()
             return response.json()
         except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
@@ -272,16 +307,22 @@ def failure(source, exc):
     return {'source': source, 'code': 'invalid_history_data', 'detail': f'{type(exc).__name__}: {exc}'[:200]}
 
 
-def fetch_levels(security, first, end, expected, order, fetchers, now):
+def fetch_levels(security, first, end, expected, order, fetchers, now, stopped=None):
     """Rows of the first source with any rows on the expected sessions (invalid ones as markers), and each
-    source's failure on the way."""
+    source's failure on the way. `stopped` maps a source that refused or ran out of budget this run to its
+    failure; it is not asked again."""
     import httpx
-    sessions, errors = set(expected), []
+    sessions, errors, stopped = set(expected), [], {} if stopped is None else stopped
     for source in order:
+        if source in stopped:
+            errors.append(stopped[source])
+            continue
         try:
             found = fetchers[source](security, first, end, now)
         except LedgerError as exc:
             errors.append(failure(source, exc))
+            if exc.code in STOPPING:
+                stopped[source] = errors[-1]
             if exc.code in ('history_source_limited', 'history_source_busy'):
                 break
             continue
@@ -349,6 +390,7 @@ def summary(result, finished_at):
             'failed_by_code': codes, 'failed_symbols': sorted(result['failed']),
             'incomplete': len(result['incomplete']), 'uncovered': len(result['uncovered']),
             'invalid_rows': {s: sorted(d) for s, d in result['invalid_rows'].items()},
+            'deferred': len(result['deferred']), 'stopped_sources': result['stopped_sources'],
             'complete': result['complete']}
 
 
@@ -360,9 +402,11 @@ def sync(backend, request, now):
 
     with writer(backend.root, wait=request.get('scheduled', False)), \
             httpx.Client(verify=ssl.create_default_context(), timeout=TIMEOUT, headers={'User-Agent': 'Mozilla/5.0'}) as client:
+        csi = Paced(client, '中证指数官网', PACE['csindex'], BUDGET['csindex'])
+        cni = Paced(client, '国证指数官网', PACE['cnindex'], BUDGET['cnindex'])
         fetchers = {'baostock_index': from_baostock,
-                    'csindex': lambda *a: (from_csindex(client, *a), time.sleep(0.3))[0],
-                    'cnindex': lambda *a: (from_cnindex(client, *a), time.sleep(0.3))[0]}
+                    'csindex': lambda *a: from_csindex(csi, *a),
+                    'cnindex': lambda *a: from_cnindex(cni, *a)}
         result = run(Lake(backend), request, now, fetchers)
         if not request.get('symbols'):  # a run over a chosen few does not stand for the whole directory
             save(backend.root / LAST_RUN, summary(result, datetime.now(timezone.utc)))
@@ -376,16 +420,20 @@ def run(store, request, now, fetchers):
     until it arrives or has been missed RETRIES times, after which it is final (it stays a gap in queries and
     no longer blocks completion). A source failure is not evidence and does not count as an attempt."""
     found, uncovered = store.directory()
-    targets = sorted({symbol(s) for s in request.get('symbols') or found})
+    spans = store.spans()
+    # Indices already stored first (one short request each keeps them current), then the rest by how many ETFs
+    # track them, the realtime majors ahead: a capped run fills the most used ones first.
+    targets = sorted({symbol(s) for s in request.get('symbols') or found},
+                     key=lambda s: (s not in spans, s not in MAJOR, -len(found.get(s, {}).get('tracking_etfs', ())), s))
     local = now.astimezone(SHANGHAI)
     end = local.date() - timedelta(days=0 if local.strftime('%H:%M') >= '15:30' else 1)
     recent = store.sessions((end - timedelta(days=30)).isoformat(), end.isoformat())
     require(bool(recent), '日历无法确定已完成交易日。', 'history_calendar_gap')
     end = recent[-1]
-    spans = store.spans()
     gaps = store.gaps()
     start_default = request.get('start') or FIRST
     written, current, failed, details, incomplete, finalized, invalid = [], [], {}, {}, {}, {}, {}
+    deferred, stopped = [], {}
     try:
         for security in targets:
             pending = gaps.get(security, {})
@@ -397,7 +445,8 @@ def run(store, request, now, fetchers):
                 current.append(security)
                 continue
             rows, errors = fetch_levels(security, first, end, expected,
-                                        source_order(security, spans.get(security, (None,) * 3)[2]), fetchers, now)
+                                        source_order(security, spans.get(security, (None,) * 3)[2]), fetchers, now,
+                                        stopped)
             bad = {r['trade_date'].isoformat(): r['invalid'] for r in rows if 'invalid' in r}
             rows = [r for r in rows if 'invalid' not in r]
             if bad:
@@ -408,7 +457,12 @@ def run(store, request, now, fetchers):
                 continue
             if not rows:
                 # Not final: the index keeps its last stored day, so the next run fetches the same range again.
-                failed[security] = errors[-1]['code'] if errors else 'history_source_empty'
+                codes = [e['code'] for e in errors]
+                if 'history_source_blocked' not in codes and 'history_source_deferred' in codes:
+                    deferred.append(security)  # planned: the run's budget for its source is spent
+                    continue
+                failed[security] = next((c for c in ('history_source_blocked', *reversed(codes))
+                                         if c in codes and c != 'history_source_empty'), 'history_source_empty')
                 details[security] = errors
                 if {'history_source_limited', 'history_source_busy'} & {e['code'] for e in errors}:
                     break
@@ -435,7 +489,9 @@ def run(store, request, now, fetchers):
     finally:
         store.save_gaps(gaps)
     return {'end': end, 'targets': len(targets), 'written': written, 'current': len(current), 'failed': failed,
-            'failure_details': details, 'invalid_rows': invalid, 'incomplete': incomplete, 'final_gaps': finalized,
+            'failure_details': details, 'invalid_rows': invalid, 'deferred': deferred,
+            'stopped_sources': {s: e['code'] for s, e in sorted(stopped.items())},
+            'incomplete': incomplete, 'final_gaps': finalized,
             'complete': not failed and not incomplete and len(written) + len(current) == len(targets),
             'uncovered': sorted(uncovered)}
 
