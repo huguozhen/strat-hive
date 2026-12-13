@@ -65,7 +65,7 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 Agent 分两种角色：
 
-- **管家**（`--role steward`）：用户的统一入口，录入成交和用户的答复，负责对账、复盘和服务管理；不提交指令，不修改策略。
+- **管家**（`--role steward`）：用户的统一入口，录入成交和用户的答复，负责对账、复盘和服务管理，新建策略档案和实践；不提交指令，不修改或发布策略。
 - **策略 Agent**（`--role strategy`）：每个策略一个令牌，负责开发和运行策略、提交和撤回指令；不录入成交。管家派生或委托的子 Agent 也用所属策略的令牌。
 
 指令提交即生效，不需要批准。服务把需要用户处理的指令事件（新指令、修改、即将到期、到期、撤回、实践暂停或恢复）签名推送给管家，由管家通知用户，用户发回单或说“不做”后再由管家记账；策略 Agent 用 `event_feed` 按游标读取结果。Hermes 的接收配置见运维 Skill 的[指令推送](skills/strathive-admin/references/service.md#指令推送)。[设计说明](docs/F004-instruction-notify/README.md)

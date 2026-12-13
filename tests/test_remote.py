@@ -22,8 +22,8 @@ from test_strategy_management import setup_run
 KEY = b"k" * 32
 
 
-def agent(*grants, runs=(), accounts=(), all_objects=False, name="agent"):
-    return Principal(name, frozenset(grants), frozenset(runs), frozenset(accounts), all_objects)
+def agent(*grants, runs=(), accounts=(), all_objects=False, name="agent", strategies=()):
+    return Principal(name, frozenset(grants), frozenset(runs), frozenset(accounts), all_objects, frozenset(strategies))
 
 
 def code(call):
@@ -169,6 +169,9 @@ def test_agent_tokens_are_managed_on_the_server(tmp_path):
     assert not changed["token_issued"] and access.authenticate(access.load(), token).grants == {"run_decide"}
     steward = grant("bot", "--role", "steward")
     assert set(steward["grants"]) == set(access.ROLES["steward"])
+    # The steward files new strategies; only a strategy's own agent edits and publishes it.
+    steward_tools = access.principal("bot", access.load()["agents"]["bot"]).tools
+    assert "strategy_create" in steward_tools and not steward_tools & {"strategy_update", "strategy_publish"}
     assert isinstance(grant("bot", "--role", "admin"), LedgerError)
     assert isinstance(grant("other", "--grant", "run_read", "--token-file", str(path)), LedgerError)
     rotated = grant("bot", "--grant", "run_decide", "--rotate", "--token-file", str(path))
@@ -343,3 +346,19 @@ def test_strategy_grants_name_their_strategies(ledger):
 def test_market_only_business_refuses_ledger_tools(ledger):
     reader = Business(ledger, agent("market_read", "run_read", runs=[1]), KEY, ledger=False)
     assert code(lambda: reader.call("run_query", {})) == "ledger_unavailable"
+
+
+def test_the_steward_files_a_strategy_and_its_agent_writes_it(ledger):
+    steward = Business(ledger, agent(*access.ROLES["steward"], all_objects=True), KEY)
+    filed = steward.call("strategy_create", {"title": "网格-ETF", "description": "510300 网格", "request_id": "s-1"})
+    assert code(lambda: steward.call("strategy_update", {"strategy_id": filed["id"], "expected_revision": filed["revision"],
+                                                         "definition": {"body": "x"}, "request_id": "u-0"})) == "forbidden"
+    owner = Business(ledger, agent(*access.ROLES["strategy"], strategies=[filed["id"]]), KEY)
+    assert code(lambda: owner.call("strategy_create", {"title": "另一个", "request_id": "s-2"})) == "forbidden"
+    written = owner.call("strategy_update", {
+        "strategy_id": filed["id"], "expected_revision": filed["revision"], "request_id": "u-1",
+        "definition": {"body": "跌破下沿买入，回到上沿卖出", "parameters": {"model": "example", "reasoning": "high"},
+                       "resources": [{"purpose": "信号脚本", "uri": "git:grid/signal.py", "revision": "abc123"}]}})
+    published = owner.call("strategy_publish", {"strategy_id": filed["id"], "expected_revision": written["revision"],
+                                                "first": True, "request_id": "p-1"})
+    assert published["number"] == 1

@@ -34,7 +34,9 @@ GRANTS = {
                                 "pending_fill_resolve", "reconciliation_record", "valuation_complete"}),
     "strategy_read": frozenset({"strategy_query"}),
     "strategy": frozenset({"strategy_query", "strategy_create", "strategy_update", "strategy_publish"}),
-    "deployment": frozenset({"account_open", "daily_report"}),
+    # Opening accounts and filing new strategies are deployment decisions: the steward files a strategy, its strategy
+    # agent then writes and publishes the definition.
+    "deployment": frozenset({"account_open", "daily_report", "strategy_create"}),
 }
 TOOLS = frozenset().union(*GRANTS.values())
 # Instruction actions each grant may take through instruction_transition.

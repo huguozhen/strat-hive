@@ -17,8 +17,8 @@
 
 `strathive remote agent grants` 列出授权组、包含的工具和角色预设。Agent 只有两种角色，用 `--role` 签发：
 
-- **管家**：`--role steward`，一般再加 `--all-objects`。管家与用户对话，录入成交和用户的答复，负责对账、复盘和服务管理；不能提交指令或修改策略。展开为 `market_read`、`run_read`、`run_record`、`trade_change`、`account_read`、`account_write`、`strategy_read`、`deployment`。
-- **策略 Agent**：`--role strategy --strategy ID --run ID`，每个策略单独签发一个令牌，它写的脚本也用这个令牌。策略 Agent 负责开发和运行策略、提交和撤回指令；不能录入成交，也不能记录用户不做。展开为 `market_read`、`market_watch`、`run_read`、`run_decide`，以及限定到指定策略的 `strategy`。
+- **管家**：`--role steward`，一般再加 `--all-objects`。管家与用户对话，录入成交和用户的答复，负责对账、复盘和服务管理，可以新建策略档案和实践；不能提交指令，也不能修改或发布策略。展开为 `market_read`、`run_read`、`run_record`、`trade_change`、`account_read`、`account_write`、`strategy_read`、`deployment`。
+- **策略 Agent**：`--role strategy --strategy ID [--run ID]`，每个策略单独签发一个令牌，它写的脚本也用这个令牌。新策略还在开发时可以只给 `--strategy`；建了实践后，用同一名称重新 `grant` 并带上原来的 `--strategy` 和新的 `--run`，令牌不变（重新授权会整体替换范围，原有的 `--strategy`、`--run` 都要再写一遍）。策略 Agent 负责开发和运行策略、提交和撤回指令；不能录入成交，也不能记录用户不做。展开为 `market_read`、`market_watch`、`run_read`、`run_decide`，以及限定到指定策略的 `strategy`。
 
 只看行情的脚本可以只给 `market_read`、`market_watch`。`--grant` 可以与 `--role` 叠加。作废或更正成交（`trade_change`）、账户授权（`--account`、`account_*`）和部署级授权（`--all-objects`、`deployment`）都要用户明确同意。v0.3.0 的 `run_write`、`instruction_approve` 已删除；带这些授权组的令牌会被拒绝（`invalid_config`），需要按角色重新签发。
 
