@@ -69,11 +69,26 @@ def present(row):
             "occurred_at": row["occurred_at"], "source": row["source"], "data": row["data"]}
 
 
-def envelope(row):
+def envelope(event):
     """The webhook body: one event, its id stable across retries."""
-    return {"eventId": f"strathive-{row['id']}", "name": row["name"], "timestamp": row["recorded_at"],
-            "cursor": row["id"], "data": {**row["data"], "source": row["source"], "run_id": row["run_id"],
-                                          "instruction_id": row["instruction_id"]}}
+    return {"eventId": f"strathive-{event['id']}", "name": event["name"], "timestamp": event["occurred_at"],
+            "cursor": event["id"], "data": {**event["data"], "source": event["source"], "run_id": event["run_id"],
+                                            "instruction_id": event["instruction_id"]}}
+
+
+def deliveries(tx, *, run_id=None, instruction_id=None, status=None):
+    """Delivery records of events, newest last, with the event's name and instruction."""
+    sql = ("SELECT d.subscriber, d.event_id, e.name, e.instruction_id, d.status, d.attempts, d.last_status, "
+           "d.last_error, d.first_attempt_at, d.delivered_at FROM notification_delivery d "
+           "JOIN event_log e ON e.id = d.event_id WHERE 1=1")
+    params = []
+    for column, value in (("e.run_id", run_id), ("e.instruction_id", instruction_id), ("d.status", status)):
+        if value is not None:
+            sql += f" AND {column} = ?"
+            params.append(value)
+    keys = ("subscriber", "event_id", "name", "instruction_id", "status", "attempts", "last_status", "last_error",
+            "first_attempt_at", "delivered_at")
+    return [dict(zip(keys, row)) for row in tx.connection.exec_driver_sql(sql + " ORDER BY d.id", tuple(params))]
 
 
 def latest(tx):

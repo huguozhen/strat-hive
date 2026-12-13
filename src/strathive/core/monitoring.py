@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, time, date
 
+from . import events
 from .replay import snapshot_at
 from .requests import recoverable_write
 from .rules import SHANGHAI, decimal, quantity, require, timestamp
@@ -183,12 +184,16 @@ class MonitoringUseCases:
         health, activity_issues = self._health(tx, run, at, config, policy)
         trust, ledger_issues = self._trust(tx, account, at, config.get("reconciliation_seconds"))
         instruction_issues = []
+        sent = events.deliveries(tx, run_id=run["id"])
         for row in tx.find("instruction", run_id=run["id"]):
             if row["created_at"] > at:
                 continue
             view = self._instruction_view(tx, row, at)
             if view["status"] == "pending":
-                instruction_issues.append(issue("instruction_pending", instruction_id=row["id"]))
+                told = [d["status"] for d in sent if d["instruction_id"] == row["id"]
+                        and d["name"] == "instruction.submitted"]
+                instruction_issues.append(issue("instruction_pending", instruction_id=row["id"],
+                                                delivery=told[-1] if told else "none"))
             elif view["status"] == "expired" and view["progress"] in {"none", "partial"}:
                 instruction_issues.append(issue("instruction_expired_unfilled", instruction_id=row["id"]))
             if view["completion_needs_review"]:
@@ -196,6 +201,11 @@ class MonitoringUseCases:
             for fill in view["fills"]:
                 for deviation in fill["deviations"]:
                     instruction_issues.append(issue(deviation, instruction_id=row["id"], trade_id=fill["trade_id"]))
+        for item in sent:
+            if item["status"] == "failed" and item["first_attempt_at"] <= at:
+                instruction_issues.append(issue("notification_failed", instruction_id=item["instruction_id"],
+                                                event_id=item["event_id"], event=item["name"],
+                                                subscriber=item["subscriber"], error=item["last_error"]))
         issues = activity_issues + ledger_issues + instruction_issues
         return {"run_id": run["id"], "account_id": account["id"], "as_of": at, "monitoring_policy": policy,
                 "business_status": state_at(tx, run, at) or (run["status"] if at >= self.now() else "unknown"),
@@ -203,8 +213,8 @@ class MonitoringUseCases:
 
     @staticmethod
     def _format_issues(issues, run, account, at):
-        urgent = {"pending_trade_fact", "reconciliation_difference", "execution_failed"}
-        keys = ("activity_id", "reconciliation_id", "fact_id", "instruction_id", "trade_id", "symbol")
+        urgent = {"pending_trade_fact", "reconciliation_difference", "execution_failed", "notification_failed"}
+        keys = ("activity_id", "reconciliation_id", "fact_id", "instruction_id", "trade_id", "event_id", "symbol")
         return [{**item, "key": ":".join([str(run["id"]), item["code"]] +
                                         [str(item[k]) for k in keys if k in item]),
                  "severity": "high" if item["code"] in urgent else "attention",

@@ -42,9 +42,52 @@ def install(root, output):
     remote = typer.Typer(help="运行业务 MCP 服务并管理 Agent 访问令牌。", no_args_is_help=True)
     agent = typer.Typer(help="签发、调整和撤销 Agent 授权。", no_args_is_help=True)
     service = typer.Typer(help="把 MCP 服务注册为 systemd 用户服务。", no_args_is_help=True)
+    notify = typer.Typer(help="把需要用户处理的指令事件推送给管家 Agent（webhook）。", no_args_is_help=True)
     root.add_typer(remote, name="remote")
     remote.add_typer(agent, name="agent")
     remote.add_typer(service, name="service")
+    remote.add_typer(notify, name="notify")
+
+    @notify.command("add", help="添加或替换推送订阅。--secret-file 不存在时生成 whsec_ 密钥写入该文件（权限 600），"
+                                "把同一密钥配置到接收方；服务运行中改动在下一轮生效。")
+    def notify_add(name: str = typer.Argument(..., help="订阅名称。"),
+                   agent_name: str = typer.Option(..., "--agent", help="接收推送的管家 Agent 名称；它自己的操作不会推回给它，"
+                                                                      "推送范围按它的授权过滤。"),
+                   url: str = typer.Option(..., "--url", help="接收地址，只允许本机或内网，例如 http://127.0.0.1:8644/webhooks/strathive。"),
+                   secret_file: Path = typer.Option(..., "--secret-file", help="签名密钥文件。"),
+                   events: list[str] = typer.Option([], "--events", help="推送的事件名，可重复；默认推送需要用户处理的事件。"),
+                   profile: str = typer.Option("standard-webhooks", "--profile", help="投递档位。")):
+        from strathive.remote import access, notify as push
+
+        config = access.load()
+        # Check what can be checked before a new secret file is written, so a refused call leaves nothing behind.
+        require(agent_name in config.get("agents", {}), f"unknown agent {agent_name}; grant it first", "not_found")
+        push.check_url(url)
+        created = not secret_file.exists()
+        if created:
+            write_token(secret_file, push.new_secret(), replace=False)
+        secret = secret_file.read_text(encoding="utf-8").strip()
+        result = push.add(config, name, agent=agent_name, url=url, secret=secret, events_=events, profile=profile)
+        output({**result, "secret_file": str(secret_file), "secret_created": created})
+
+    @notify.command("list", help="列出推送订阅，不显示密钥。")
+    def notify_list():
+        from strathive.remote import access, notify as push
+
+        output([push.public(name, entry) for name, entry in sorted(push.subscriptions(access.load()).items())])
+
+    @notify.command("remove", help="删除推送订阅。")
+    def notify_remove(name: str = typer.Argument(...)):
+        from strathive.remote import access, notify as push
+
+        push.remove(access.load(), name)
+        output({"name": name, "removed": True})
+
+    @notify.command("test", help="向订阅发送一条签名的测试消息，用于核对接收方的签名和投递配置。")
+    def notify_test(name: str = typer.Argument(...)):
+        from strathive.remote import access, notify as push
+
+        output(push.test(access.load(), name))
 
     @remote.command("serve", help="在给定地址提供 http://<地址>/mcp；同一进程服务全部地址，是账本唯一的业务写入者。")
     def serve(ctx: typer.Context, listen: list[str] = Listen, allow_host: list[str] = AllowHost,

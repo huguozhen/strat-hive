@@ -134,7 +134,8 @@ class InstructionUseCases:
             if instruction_id is not None:
                 instruction = tx.get("instruction", instruction_id)
                 return {**self._instruction_view(tx, instruction, self.now()),
-                        "revisions": tx.find("instruction_revision", instruction_id=instruction_id)}
+                        "revisions": tx.find("instruction_revision", instruction_id=instruction_id),
+                        "notifications": events.deliveries(tx, instruction_id=instruction_id)}
             if run_id is not None:
                 tx.get("run", run_id)
             rows = tx.find("instruction", **({"run_id": run_id} if run_id is not None else {}))

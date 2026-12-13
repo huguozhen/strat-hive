@@ -235,7 +235,7 @@ def allowed_host_headers(listen, extra=()):
 
 
 def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=None, market=None,
-              networks=(), record=None, ledger=True, **settings):
+              networks=(), record=None, ledger=True, notifier=None, **settings):
     registry = registry or Registry()
     hosts = allowed_host_headers(listen, allowed_hosts)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts,
@@ -320,6 +320,8 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
         view.update(server.activity.view(), agents_configured=len(registry.config.get("agents", {})))
         if market is not None:
             view["market"] = await anyio.to_thread.run_sync(market_status, market)
+        if notifier is not None:
+            view["notify"] = notifier.status()
         return JSONResponse(view)
 
     secret = (record or {}).get("admin_secret")
@@ -391,12 +393,20 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
         raise LedgerError("address_unavailable", f"cannot listen on {host}:{port}: {exc.strerror}") from None
     with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
         market = market_service(app.data, access.load().get("market"))
+        notifier = None
+        if ledger:
+            from .notify import Notifier
+            notifier = Notifier(app)
         asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
-                            networks=allowed, record=record, ledger=ledger)
+                            networks=allowed, record=record, ledger=ledger, notifier=notifier)
         market.collector.start()
+        if notifier is not None:
+            notifier.start()
         try:
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
             config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
             _Server(config).run(sockets=sockets)
         finally:
             market.collector.stop()
+            if notifier is not None:
+                notifier.stop()
