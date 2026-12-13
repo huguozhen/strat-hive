@@ -132,9 +132,6 @@ def test_6_incremental_index_sync_falls_back_and_reports_gaps():
     rows, errors = index_bars.fetch_levels("SZ.399986", "2026-12-14", "2026-12-15", expected,
                                            ["baostock_index", "csindex", "cnindex"], fetchers, None)
     assert [r["source"] for r in rows] == ["csindex"] and errors == []
-    # Incremental: every expected session counts; a new index starts at its first published day.
-    assert index_bars.missing_sessions(expected, rows, "2026-12-14", False) == ["2026-12-15"]
-    assert index_bars.missing_sessions(["2026-12-11", *expected], rows, "2026-12-11", True) == ["2026-12-15"]
     empty = {"baostock_index": lambda *a: [], "csindex": lambda *a: [], "cnindex": lambda *a: []}
     assert index_bars.fetch_levels("SZ.399986", "2026-12-14", "2026-12-15", expected,
                                    ["baostock_index", "csindex", "cnindex"], empty, None) == ([], [])

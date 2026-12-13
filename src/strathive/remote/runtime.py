@@ -46,20 +46,29 @@ def refuse_maintenance(ledger_path, action):
 
 
 @contextmanager
-def exclusive(path):
-    """One service per installation: an exclusive lock held until the process exits, released by the kernel
-    even after a crash. Checking the record's PID alone would let two starting processes both pass."""
+def exclusive(path, what="StratHive MCP service is running"):
+    """An exclusive lock held until the process exits, released by the kernel even after a crash. Checking the
+    record's PID alone would let two starting processes both pass."""
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             other = current()
-            raise LedgerError("service_running", "another StratHive MCP service is running"
+            raise LedgerError("service_running", f"another {what}"
                               + (f" (process {other['pid']})" if other else "")) from None
         yield
     finally:
         os.close(descriptor)
+
+
+def ledger_lock(store):
+    """One business service per ledger, whatever data directory each service runs from: the lock sits beside
+    the ledger's resolved path. Admin commands keep their shared ledger lock and still run."""
+    if store is None:
+        return nullcontext()
+    ledger = store.path.resolve()
+    return exclusive(ledger.with_name(ledger.name + ".service.lock"), "StratHive MCP service is using this ledger")
 
 
 @contextmanager
@@ -70,7 +79,8 @@ def running(store, listen):
     require(store is None or store.path.is_file(), "initialize the ledger with db init", "not_initialized")
     path = record_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with exclusive(path.with_name("service.lock")), store.lock() if store is not None else nullcontext():
+    with exclusive(path.with_name("service.lock")), ledger_lock(store), \
+            store.lock() if store is not None else nullcontext():
         record = {"pid": os.getpid(), "ledger": str(store.path.resolve()) if store is not None else None,
                   "listen": list(listen),
                   "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

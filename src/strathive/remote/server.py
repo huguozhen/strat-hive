@@ -29,7 +29,7 @@ RATE_PER_MINUTE = 600
 MAX_BODY = 1 << 20
 STATUS = {"invalid_input": 400, "unauthenticated": 401, "forbidden": 403, "not_found": 404,
           "request_conflict": 409, "revision_conflict": 409, "ledger_conflict": 409, "not_ready": 409,
-          "quota_exceeded": 429, "rate_limited": 429, "busy": 503, "source_unavailable": 503,
+          "quota_exceeded": 429, "rate_limited": 429, "request_too_large": 413, "busy": 503, "source_unavailable": 503,
           "ledger_unavailable": 503, "history_backend_unavailable": 503}
 
 
@@ -125,15 +125,20 @@ class BusinessMCP(FastMCP):
                 raise exc.__cause__ from None
             raise
 
-    async def run(self, principal, name, arguments, *, protocol="mcp"):
-        """One execution path for both protocols: rate, grant, validation, capacity, logging, activity."""
+    def take_rate(self, principal):
+        self.rate.take(principal.name, self.registry.config.get("market", {}).get("rate_per_minute",
+                                                                                  RATE_PER_MINUTE))
+
+    async def run(self, principal, name, arguments, *, protocol="mcp", rated=False):
+        """One execution path for both protocols: rate, grant, validation, capacity, logging, activity.
+        rated: the HTTP entry already counted this call before reading its body."""
         business = Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger)
         target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
                   or arguments.get("watch_id"))
         slots = self.market_slots if name in MARKET_TOOLS else self.ledger_slots
         try:
-            self.rate.take(principal.name, self.registry.config.get("market", {}).get("rate_per_minute",
-                                                                                      RATE_PER_MINUTE))
+            if not rated:
+                self.take_rate(principal)
             result = await anyio.to_thread.run_sync(business.call, name, arguments, limiter=slots)
         except LedgerError as exc:
             log.info("tool=%s agent=%s via=%s target=%s outcome=%s", name, principal.name, protocol, target, exc.code)
@@ -282,14 +287,24 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
             principal = program_request(request)
             # Tools outside the HTTP set do not exist here, whatever the agent's MCP grants.
             require(name in access.HTTP_TOOLS, f"no HTTP tool {name}", "not_found")
-            body = await request.body()
-            require(len(body) <= MAX_BODY, "request body is limited to 1 MiB")
+            # Rate first, then the body, counted as it streams: an oversized or chunked body never sits whole
+            # in memory beside the ledger and market work of the same process.
+            server.take_rate(principal)
+            declared = request.headers.get("content-length")
+            require(declared is None or (declared.isdigit() and int(declared) <= MAX_BODY),
+                    "request body is limited to 1 MiB", "request_too_large")
+            chunks, size = [], 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                require(size <= MAX_BODY, "request body is limited to 1 MiB", "request_too_large")
+                chunks.append(chunk)
+            body = b"".join(chunks)
             try:
                 arguments = json.loads(body or b"{}")
             except ValueError:
                 raise LedgerError("invalid_input", "body must be a JSON object of arguments") from None
             require(isinstance(arguments, dict), "body must be a JSON object of arguments")
-            result = await server.run(principal, name, arguments, protocol="http")
+            result = await server.run(principal, name, arguments, protocol="http", rated=True)
         except LedgerError as exc:
             return http_error(exc)
         return JSONResponse(to_jsonable_python(result))

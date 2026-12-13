@@ -307,7 +307,7 @@ class Intraday:
                 if bar is not None:
                     output.append(bar)
             extra = [b for e, b in sorted(cached.items()) if not b["in_session"] and datetime.fromisoformat(e) <= now]
-            next_after = self._next_after(output, periods, now, after)
+            next_after = self._next_after(output, periods, now, after, settled=not errors.get(s))
             self.stats["bar_hits" if not before[s] else "bar_partial" if len(before[s]) < len(wanted) else "bar_misses"] += 1
             results.append({"symbol": s, "bars": output, "outside_session_bars": extra,
                             "coverage": {"expected_minutes": len(minutes), "present_minutes": len(rows),
@@ -323,13 +323,15 @@ class Intraday:
                 "adjustment": "none", "results": results}
 
     @staticmethod
-    def _next_after(output, periods, now, after):
+    def _next_after(output, periods, now, after, *, settled):
         """Where the next incremental read starts: past every bar received, and past gaps old enough to be final
-        (reported once in coverage), but never past a recent gap a late source may still fill."""
+        (reported once in coverage), but never past a recent gap a late source may still fill. A gap counts as
+        final only when this call's source read succeeded: after a failure the cursor stops at the first gap."""
         present = {b["interval_end"] for b in output if b["is_closed"] and b.get("complete", True)}
         mark = after
         for end in periods:
-            if end in present or (now - datetime.fromisoformat(end)).total_seconds() > LATE_SECONDS:
+            final = settled and (now - datetime.fromisoformat(end)).total_seconds() > LATE_SECONDS
+            if end in present or final:
                 mark = end
             else:
                 break
@@ -338,16 +340,21 @@ class Intraday:
     def _forming(self, everything, cached, session, period, now, start, end):
         """The bar still forming at the requested period, only if it falls inside the requested window."""
         minute = next((b for e, b in sorted(everything.items()) if datetime.fromisoformat(e) > now), None)
-        if minute is None:
+        # An extra print outside the 240 regular minutes (e.g. an ETF's 11:30 label) forms no regular bar;
+        # once closed it is listed in outside_session_bars.
+        if minute is None or not minute.get("in_session", True):
             return None
         if period == "5m":
             closes = datetime.fromisoformat(minute["interval_end"])
             last = next((e for e in clock.five_minute_ends(session) if datetime.fromisoformat(e) >= closes), None)
-            if last is None:
+            if last is None or not datetime.fromisoformat(last) - timedelta(minutes=5) < closes:
                 return None
             members = [b for e, b in cached.items()
                        if datetime.fromisoformat(last) - timedelta(minutes=5) < datetime.fromisoformat(e) <= closes]
-            bar = {**self._five([*members, minute], [last])[0], "complete": False}
+            built = self._five([*members, minute], [last])
+            if not built:
+                return None
+            bar = {**built[0], "complete": False}
         else:
             bar = dict(minute)
         label = datetime.fromisoformat(bar["interval_start"]).astimezone(SHANGHAI).strftime("%H:%M")

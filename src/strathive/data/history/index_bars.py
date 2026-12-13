@@ -6,6 +6,8 @@ disseminates come from the publisher: CSI.xxxxxx from China Securities Index, CN
 and other foreign publishers stay uncovered. Levels are index points and never adjusted. Publishers' older
 rows can carry a close only: those rows keep open/high/low empty and say close_only, nothing is filled in."""
 from datetime import timedelta
+import json
+import os
 from decimal import Decimal, localcontext
 import time
 
@@ -14,6 +16,8 @@ from strathive.data.indices import MAJOR, index_symbol
 from .bars import day, number, period_bounds, symbol, vendor_symbol
 
 DATASET = 'index_bars'
+GAPS = 'index-gaps.json'   # {symbol: {session: misses}} for sessions a source skipped
+RETRIES = 3
 FIRST = '2016-01-01'
 SOURCES = {'SH': 'baostock_index', 'SZ': 'baostock_index', 'CSI': 'csindex', 'CNI': 'cnindex'}
 CSI_URL = 'https://www.csindex.com.cn/csindex-home/perf/index-perf'
@@ -68,8 +72,11 @@ def stored(backend):
 def listing(backend):
     found, uncovered = directory(backend)
     spans = stored(backend)
+    gaps = Lake(backend).gaps()
     rows = [{'symbol': s, 'name': e['name'], 'tracking_etfs': e['tracking_etfs'], 'source': SOURCES[s.split('.')[0]],
-             'first_date': spans.get(s, (None, None, None))[0], 'last_date': spans.get(s, (None, None, None))[1]}
+             'first_date': spans.get(s, (None, None, None))[0], 'last_date': spans.get(s, (None, None, None))[1],
+             'pending_gaps': sorted(d for d, a in gaps.get(s, {}).items() if a < RETRIES),
+             'final_gaps': sorted(d for d, a in gaps.get(s, {}).items() if a >= RETRIES)}
             for s, e in sorted(found.items())]
     return {'indices': rows,
             'uncovered': [{'code': c, **e, 'reason': 'no_supported_publisher'} for c, e in sorted(uncovered.items())]}
@@ -193,11 +200,45 @@ def fetch_levels(security, first, end, expected, order, fetchers, now):
     return [], errors
 
 
-def missing_sessions(expected, rows, first, new):
-    """A new index starts at its first published day; after that every session must be present."""
-    got = {r['trade_date'].isoformat() for r in rows}
-    start = min(got) if new else first
-    return [d for d in expected if d >= start and d not in got]
+class Lake:
+    """The history library as index sync needs it; tests substitute an in-memory one."""
+    def __init__(self, backend):
+        self.backend = backend
+
+    def directory(self):
+        return directory(self.backend)
+
+    def spans(self):
+        return stored(self.backend)
+
+    def sessions(self, first, end):
+        return self.backend.sessions(first, end)
+
+    def dates(self, security, first, end):
+        try:
+            frame = self.backend.lake.load(DATASET, where=self.backend.pl.col('symbol') == vendor_symbol(security),
+                                           start=day(first), end=day(end))
+        except Exception as exc:  # no table before the first index write
+            if 'does not exist' not in str(exc):
+                raise
+            return set()
+        return {str(d) for d in frame['trade_date']}
+
+    def write(self, security, rows, message):
+        pl = self.backend.pl
+        self.backend.put(DATASET, pl.DataFrame(rows, schema=schema(pl), orient='row'), message=message)
+
+    def gaps(self):
+        try:
+            return json.loads((self.backend.root / GAPS).read_text(encoding='utf-8'))
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def save_gaps(self, gaps):
+        path = self.backend.root / GAPS
+        temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        temporary.write_text(json.dumps(gaps, sort_keys=True), encoding='utf-8')
+        os.replace(temporary, path)
 
 
 def sync(backend, request, now):
@@ -206,51 +247,73 @@ def sync(backend, request, now):
     import ssl
     from .sync import writer
 
-    with writer(backend.root, wait=request.get('scheduled', False)):
-        found, uncovered = directory(backend)
-        targets = sorted({symbol(s) for s in request.get('symbols') or found})
-        local = now.astimezone(SHANGHAI)
-        end = local.date() - timedelta(days=0 if local.strftime('%H:%M') >= '15:30' else 1)
-        recent = backend.sessions((end - timedelta(days=30)).isoformat(), end.isoformat())
-        require(bool(recent), '日历无法确定已完成交易日。', 'history_calendar_gap')
-        end = recent[-1]
-        spans = stored(backend)
-        start_default = request.get('start') or FIRST
-        written, current, failed, incomplete = [], [], {}, {}
-        with httpx.Client(verify=ssl.create_default_context(), timeout=30,
-                          headers={'User-Agent': 'Mozilla/5.0'}) as client:
-            fetchers = {'baostock_index': from_baostock,
-                        'csindex': lambda *a: (from_csindex(client, *a), time.sleep(0.3))[0],
-                        'cnindex': lambda *a: (from_cnindex(client, *a), time.sleep(0.3))[0]}
-            for security in targets:
-                first = (day(spans[security][1]) + timedelta(days=1)).isoformat() if security in spans else start_default
-                if first > end:
-                    current.append(security)
-                    continue
-                expected = backend.sessions(first, end)
-                if not expected:
-                    current.append(security)
-                    continue
-                rows, errors = fetch_levels(security, first, end, expected,
-                                            source_order(security, spans.get(security, (None,) * 3)[2]), fetchers, now)
-                if not rows:
-                    failed[security] = errors[-1] if errors else 'history_source_empty'
-                    if {'history_source_limited', 'history_source_busy'} & set(errors):
-                        break
-                    continue
-                frame = backend.pl.DataFrame(rows, schema=schema(backend.pl), orient='row')
-                backend.put(DATASET, frame, message=f'index_bars {security} {first}..{end}')
-                missing = missing_sessions(expected, rows, first, security not in spans)
-                if missing:
-                    incomplete[security] = missing
-                written.append({'symbol': security, 'start': first, 'end': end, 'rows': len(rows),
-                                'source': rows[0]['source']})
-        # Missing sessions stay visible; the next run resumes after the last stored day, so a gap before it
-        # is reported here once and stays a gap in queries.
-        return {'end': end, 'targets': len(targets), 'written': written, 'current': len(current), 'failed': failed,
-                'incomplete': incomplete,
-                'complete': not failed and not incomplete and len(written) + len(current) == len(targets),
-                'uncovered': sorted(uncovered)}
+    with writer(backend.root, wait=request.get('scheduled', False)), \
+            httpx.Client(verify=ssl.create_default_context(), timeout=30, headers={'User-Agent': 'Mozilla/5.0'}) as client:
+        fetchers = {'baostock_index': from_baostock,
+                    'csindex': lambda *a: (from_csindex(client, *a), time.sleep(0.3))[0],
+                    'cnindex': lambda *a: (from_cnindex(client, *a), time.sleep(0.3))[0]}
+        return run(Lake(backend), request, now, fetchers)
+
+
+def run(store, request, now, fetchers):
+    """Fetch from the earliest pending gap or the day after the last stored one, whichever is earlier.
+
+    A session missing while the source answered for the range is pending: it is fetched again on later runs
+    until it arrives or has been missed RETRIES times, after which it is final (it stays a gap in queries and
+    no longer blocks completion). A source failure is not evidence and does not count as an attempt."""
+    found, uncovered = store.directory()
+    targets = sorted({symbol(s) for s in request.get('symbols') or found})
+    local = now.astimezone(SHANGHAI)
+    end = local.date() - timedelta(days=0 if local.strftime('%H:%M') >= '15:30' else 1)
+    recent = store.sessions((end - timedelta(days=30)).isoformat(), end.isoformat())
+    require(bool(recent), '日历无法确定已完成交易日。', 'history_calendar_gap')
+    end = recent[-1]
+    spans = store.spans()
+    gaps = store.gaps()
+    start_default = request.get('start') or FIRST
+    written, current, failed, incomplete, finalized = [], [], {}, {}, {}
+    try:
+        for security in targets:
+            pending = gaps.get(security, {})
+            open_gaps = sorted(d for d, attempts in pending.items() if attempts < RETRIES)
+            resume = (day(spans[security][1]) + timedelta(days=1)).isoformat() if security in spans else start_default
+            first = min([resume, *open_gaps])
+            expected = store.sessions(first, end) if first <= end else []
+            if not expected:
+                current.append(security)
+                continue
+            rows, errors = fetch_levels(security, first, end, expected,
+                                        source_order(security, spans.get(security, (None,) * 3)[2]), fetchers, now)
+            if not rows:
+                failed[security] = errors[-1] if errors else 'history_source_empty'
+                if {'history_source_limited', 'history_source_busy'} & set(errors):
+                    break
+                continue
+            store.write(security, rows, f'index_bars {security} {first}..{end}')
+            have = store.dates(security, first, end) | {r['trade_date'].isoformat() for r in rows}
+            begin = first if security in spans else min(r['trade_date'].isoformat() for r in rows)
+            missing = [d for d in expected if d >= begin and d not in have]
+            kept = {d: a for d, a in pending.items() if a >= RETRIES}  # final gaps stay on record
+            for d in missing:
+                attempts = pending.get(d, 0) + 1
+                kept[d] = attempts
+                if attempts == RETRIES:
+                    finalized.setdefault(security, []).append(d)
+            gaps[security] = kept
+            if not kept:
+                gaps.pop(security, None)
+            still_open = [d for d in missing if kept[d] < RETRIES]
+            if still_open:
+                incomplete[security] = still_open
+            written.append({'symbol': security, 'start': first, 'end': end, 'rows': len(rows),
+                            'source': rows[0]['source'],
+                            'filled_gaps': sorted(d for d in open_gaps if d in have)})
+    finally:
+        store.save_gaps(gaps)
+    return {'end': end, 'targets': len(targets), 'written': written, 'current': len(current), 'failed': failed,
+            'incomplete': incomplete, 'final_gaps': finalized,
+            'complete': not failed and not incomplete and len(written) + len(current) == len(targets),
+            'uncovered': sorted(uncovered)}
 
 
 def schema(pl):

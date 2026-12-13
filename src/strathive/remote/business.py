@@ -148,12 +148,21 @@ class Business(MarketTools):
         def execute(app, tx):
             run = self._trade_scope(tx, trade_id)
             account = tx.get('account', run['account_id'])
+            # A correction may link the trade to another instruction: the preview shows and binds that one too,
+            # so approving or changing it after the preview requires a new preview.
+            targets = set()
+            if changes and changes.get('instruction_id') is not None:
+                targets.add(changes['instruction_id'])
+            if changes and changes.get('instruction_revision_id') is not None:
+                found = tx.find('instruction_revision', id=changes['instruction_revision_id'])
+                targets.update(r['instruction_id'] for r in found)
+
             def state():
                 trades = tx.find('trade', id=trade_id)
                 revisions = [t['instruction_revision_id'] for t in trades if t['instruction_revision_id']]
-                instructions = [tx.get('instruction_revision', r)['instruction_id'] for r in revisions]
+                instructions = {tx.get('instruction_revision', r)['instruction_id'] for r in revisions} | targets
                 return dict(assets=tx.get('account', account['id'])['current']['runs'][str(run['id'])],
-                            instructions=[app.instructions(i) for i in instructions],
+                            instructions=[app.instructions(i) for i in sorted(instructions)],
                             fact_ids=[f['id'] for f in tx.find('trade_fact', resolved_trade_id=trade_id)])
             before = state()
             # The preview covers everything the user saw: the account revision alone misses a pending fill
