@@ -5,7 +5,7 @@ majors. Exchange-disseminated indices (SH.000xxx, SZ.399xxx) come from BaoStock;
 disseminates come from the publisher: CSI.xxxxxx from China Securities Index, CNI.xxxxxx from CNI. Hang Seng
 and other foreign publishers stay uncovered. Levels are index points and never adjusted. Publishers' older
 rows can carry a close only: those rows keep open/high/low empty and say close_only, nothing is filled in."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from decimal import Decimal, localcontext
@@ -17,7 +17,13 @@ from .bars import day, number, period_bounds, symbol, vendor_symbol
 
 DATASET = 'index_bars'
 GAPS = 'index-gaps.json'   # {symbol: {session: misses}} for sessions a source skipped
+LAST_RUN = 'index-sync.json'   # summary of the last index run, read by `data history status`
 RETRIES = 3
+# Publisher requests: a full history in one request takes 5-30 s, so ask for a few years at a time, allow a
+# minute per request and try again after a pause when the publisher times out or answers 5xx/429.
+SPAN_YEARS = 3
+TIMEOUT = 60
+PAUSES = (2, 10)
 FIRST = '2016-01-01'
 SOURCES = {'SH': 'baostock_index', 'SZ': 'baostock_index', 'CSI': 'csindex', 'CNI': 'cnindex'}
 CSI_URL = 'https://www.csindex.com.cn/csindex-home/perf/index-perf'
@@ -82,6 +88,26 @@ def listing(backend):
             'uncovered': [{'code': c, **e, 'reason': 'no_supported_publisher'} for c, e in sorted(uncovered.items())]}
 
 
+def last_run(root):
+    try:
+        return json.loads((root / LAST_RUN).read_text(encoding='utf-8'))
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def report(backend, end):
+    """Index coverage against the report's last session: up to date, behind, never stored, and the last run."""
+    board = listing(backend)
+    rows = board['indices']
+    behind = sorted(r['symbol'] for r in rows if r['last_date'] and r['last_date'] < end)
+    missing = sorted(r['symbol'] for r in rows if not r['last_date'])
+    return {'end': end, 'targets': len(rows), 'up_to_date': len(rows) - len(behind) - len(missing),
+            'behind': behind, 'never_stored': missing,
+            'pending_gaps': sum(len(r['pending_gaps']) for r in rows),
+            'final_gaps': sum(len(r['final_gaps']) for r in rows),
+            'uncovered': len(board['uncovered']), 'last_run': last_run(backend.root)}
+
+
 def level(value):
     if value is None or value == '':
         return None
@@ -112,6 +138,17 @@ def record(security, session, prices, volume, amount, unit, source, now):
             'frequency': '1d', 'source': source, 'data_version': 'v1', 'fetched_at': now}
 
 
+def checked(session, build):
+    """A row, or a marker for a session whose published row fails the checks (e.g. low above open): the session
+    is left out as a gap instead of failing the whole index."""
+    try:
+        return build()
+    except LedgerError as exc:
+        if exc.code != 'invalid_history_data':
+            raise
+        return {'trade_date': day(session), 'invalid': str(exc)}
+
+
 def from_baostock(security, first, end, now):
     from .daily_sources import baostock
     market, code = security.split('.')
@@ -120,19 +157,56 @@ def from_baostock(security, first, end, now):
         require(symbol(raw['code']) == security, 'BaoStock 指数行情证券不符。', 'invalid_history_data')
         if not raw.get('close'):
             continue
-        row = record(security, raw['date'], raw, raw.get('volume') or None, raw.get('amount') or None,
-                     'source_native', SOURCES[market], now)
-        row['pre_close'] = level(raw.get('preclose'))
-        result.append(row)
+        def build():
+            row = record(security, raw['date'], raw, raw.get('volume') or None, raw.get('amount') or None,
+                         'source_native', SOURCES[market], now)
+            row['pre_close'] = level(raw.get('preclose'))
+            return row
+        result.append(checked(raw['date'], build))
     return result
 
 
-def from_csindex(client, security, first, end, now):
+def windows(first, end):
+    """[first, end] cut into spans of at most SPAN_YEARS calendar years."""
+    result, start = [], first
+    while start <= end:
+        stop = min(end, f'{int(start[:4]) + SPAN_YEARS - 1}-12-31')
+        result.append((start, stop))
+        start = f'{int(stop[:4]) + 1}-01-01'
+    return result
+
+
+def get(client, url, params, sleep=time.sleep):
+    """One publisher request, tried again after PAUSES on a timeout, a dropped connection, 429 or 5xx."""
+    import httpx
+    for pause in (*PAUSES, None):
+        try:
+            response = client.get(url, params=params)
+            response.raise_for_status()
+            return response.json()
+        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+            status = getattr(getattr(exc, 'response', None), 'status_code', None)
+            if pause is None or status is not None and status != 429 and status < 500:
+                raise
+            sleep(pause)
+
+
+def fetch_windows(client, url, security, first, end, params, parse, sleep=time.sleep):
+    rows = {}
+    for start, stop in windows(first, end):
+        for row in parse(get(client, url, params(start, stop), sleep)):
+            rows[row['trade_date']] = row
+    return [rows[d] for d in sorted(rows)]
+
+
+def from_csindex(client, security, first, end, now, sleep=time.sleep):
     code = security.split('.')[1]
-    response = client.get(CSI_URL, params={'indexCode': code, 'startDate': first.replace('-', ''),
-                                           'endDate': end.replace('-', '')})
-    response.raise_for_status()
-    payload = response.json()
+    return fetch_windows(client, CSI_URL, security, first, end,
+                         lambda a, b: {'indexCode': code, 'startDate': a.replace('-', ''), 'endDate': b.replace('-', '')},
+                         lambda payload: parse_csindex(payload, security, code, now), sleep)
+
+
+def parse_csindex(payload, security, code, now):
     require(str(payload.get('code')) == '200', '中证指数行情请求失败。', 'history_source_failed')
     result = []
     for raw in payload.get('data') or ():
@@ -141,15 +215,19 @@ def from_csindex(client, security, first, end, now):
         value = raw.get('tradingValue')
         # Turnover is published in units of 100 million yuan, rounded to 0.01.
         amount = None if value is None else number(value) * HUNDRED_MILLION
-        result.append(record(security, session, raw, raw.get('tradingVol'), amount, 'shares', 'csindex', now))
+        result.append(checked(session, lambda: record(security, session, raw, raw.get('tradingVol'), amount, 'shares',
+                                                      'csindex', now)))
     return result
 
 
-def from_cnindex(client, security, first, end, now):
+def from_cnindex(client, security, first, end, now, sleep=time.sleep):
     code = security.split('.')[1]
-    response = client.get(CNI_URL, params={'indexCode': code, 'startDate': first, 'endDate': end, 'frequency': 'day'})
-    response.raise_for_status()
-    payload = response.json()
+    return fetch_windows(client, CNI_URL, security, first, end,
+                         lambda a, b: {'indexCode': code, 'startDate': a, 'endDate': b, 'frequency': 'day'},
+                         lambda payload: parse_cnindex(payload, security, code, now), sleep)
+
+
+def parse_cnindex(payload, security, code, now):
     require(str(payload.get('code')) == '200', '国证指数行情请求失败。', 'history_source_failed')
     data = payload.get('data') or {}
     require(data.get('indexCode') in (None, code), '国证指数行情代码不符。', 'invalid_history_data')
@@ -162,7 +240,8 @@ def from_cnindex(client, security, first, end, now):
         prices = {'open': raw['open'], 'high': raw['high'], 'low': raw['low'], 'close': raw['current']}
         amount = None if raw['amount'] is None else number(raw['amount']) * HUNDRED_MILLION
         # CNI's volume unit is not stated; keep turnover only.
-        result.append(record(security, raw['timestamp'], prices, None, amount, 'unavailable', 'cnindex', now))
+        result.append(checked(raw['timestamp'], lambda: record(security, raw['timestamp'], prices, None, amount,
+                                                               'unavailable', 'cnindex', now)))
     return result
 
 
@@ -179,24 +258,40 @@ def source_order(security, last_source):
     return order
 
 
+def failure(source, exc):
+    """{source, code, detail}: what went wrong with one source, kept per source rather than folded into one code."""
+    import httpx
+    if isinstance(exc, LedgerError):
+        return {'source': source, 'code': exc.code, 'detail': str(exc)}
+    if isinstance(exc, httpx.TimeoutException):
+        return {'source': source, 'code': 'history_source_timeout', 'detail': type(exc).__name__}
+    if isinstance(exc, httpx.HTTPStatusError):
+        return {'source': source, 'code': 'history_source_failed', 'detail': f'HTTP {exc.response.status_code}'}
+    if isinstance(exc, httpx.HTTPError):
+        return {'source': source, 'code': 'history_source_failed', 'detail': type(exc).__name__}
+    return {'source': source, 'code': 'invalid_history_data', 'detail': f'{type(exc).__name__}: {exc}'[:200]}
+
+
 def fetch_levels(security, first, end, expected, order, fetchers, now):
-    """Rows of the first source with any rows on the expected sessions, and the errors met on the way."""
+    """Rows of the first source with any rows on the expected sessions (invalid ones as markers), and each
+    source's failure on the way."""
     import httpx
     sessions, errors = set(expected), []
     for source in order:
         try:
             found = fetchers[source](security, first, end, now)
         except LedgerError as exc:
-            errors.append(exc.code)
+            errors.append(failure(source, exc))
             if exc.code in ('history_source_limited', 'history_source_busy'):
                 break
             continue
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            errors.append('history_source_failed')
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            errors.append(failure(source, exc))
             continue
         found = [r for r in found if r['trade_date'].isoformat() in sessions]
         if found:
             return found, errors
+        errors.append({'source': source, 'code': 'history_source_empty', 'detail': f'{first}..{end} 无数据'})
     return [], errors
 
 
@@ -235,10 +330,26 @@ class Lake:
             return {}
 
     def save_gaps(self, gaps):
-        path = self.backend.root / GAPS
-        temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-        temporary.write_text(json.dumps(gaps, sort_keys=True), encoding='utf-8')
-        os.replace(temporary, path)
+        save(self.backend.root / GAPS, gaps)
+
+
+def save(path, value):
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    temporary.write_text(json.dumps(value, sort_keys=True, ensure_ascii=False), encoding='utf-8')
+    os.replace(temporary, path)
+
+
+def summary(result, finished_at):
+    """What `data history status` shows of the last run: counts, failures by code, and the failed indices."""
+    codes = {}
+    for code in result['failed'].values():
+        codes[code] = codes.get(code, 0) + 1
+    return {'finished_at': finished_at.isoformat(), 'end': result['end'], 'targets': result['targets'],
+            'written': len(result['written']), 'current': result['current'], 'failed': len(result['failed']),
+            'failed_by_code': codes, 'failed_symbols': sorted(result['failed']),
+            'incomplete': len(result['incomplete']), 'uncovered': len(result['uncovered']),
+            'invalid_rows': {s: sorted(d) for s, d in result['invalid_rows'].items()},
+            'complete': result['complete']}
 
 
 def sync(backend, request, now):
@@ -248,11 +359,14 @@ def sync(backend, request, now):
     from .sync import writer
 
     with writer(backend.root, wait=request.get('scheduled', False)), \
-            httpx.Client(verify=ssl.create_default_context(), timeout=30, headers={'User-Agent': 'Mozilla/5.0'}) as client:
+            httpx.Client(verify=ssl.create_default_context(), timeout=TIMEOUT, headers={'User-Agent': 'Mozilla/5.0'}) as client:
         fetchers = {'baostock_index': from_baostock,
                     'csindex': lambda *a: (from_csindex(client, *a), time.sleep(0.3))[0],
                     'cnindex': lambda *a: (from_cnindex(client, *a), time.sleep(0.3))[0]}
-        return run(Lake(backend), request, now, fetchers)
+        result = run(Lake(backend), request, now, fetchers)
+        if not request.get('symbols'):  # a run over a chosen few does not stand for the whole directory
+            save(backend.root / LAST_RUN, summary(result, datetime.now(timezone.utc)))
+        return result
 
 
 def run(store, request, now, fetchers):
@@ -271,7 +385,7 @@ def run(store, request, now, fetchers):
     spans = store.spans()
     gaps = store.gaps()
     start_default = request.get('start') or FIRST
-    written, current, failed, incomplete, finalized = [], [], {}, {}, {}
+    written, current, failed, details, incomplete, finalized, invalid = [], [], {}, {}, {}, {}, {}
     try:
         for security in targets:
             pending = gaps.get(security, {})
@@ -284,9 +398,19 @@ def run(store, request, now, fetchers):
                 continue
             rows, errors = fetch_levels(security, first, end, expected,
                                         source_order(security, spans.get(security, (None,) * 3)[2]), fetchers, now)
+            bad = {r['trade_date'].isoformat(): r['invalid'] for r in rows if 'invalid' in r}
+            rows = [r for r in rows if 'invalid' not in r]
+            if bad:
+                invalid[security] = bad
+            if bad and not rows:
+                failed[security], details[security] = 'invalid_history_data', [
+                    {'source': '', 'code': 'invalid_history_data', 'detail': next(iter(bad.values()))}]
+                continue
             if not rows:
-                failed[security] = errors[-1] if errors else 'history_source_empty'
-                if {'history_source_limited', 'history_source_busy'} & set(errors):
+                # Not final: the index keeps its last stored day, so the next run fetches the same range again.
+                failed[security] = errors[-1]['code'] if errors else 'history_source_empty'
+                details[security] = errors
+                if {'history_source_limited', 'history_source_busy'} & {e['code'] for e in errors}:
                     break
                 continue
             store.write(security, rows, f'index_bars {security} {first}..{end}')
@@ -311,7 +435,7 @@ def run(store, request, now, fetchers):
     finally:
         store.save_gaps(gaps)
     return {'end': end, 'targets': len(targets), 'written': written, 'current': len(current), 'failed': failed,
-            'incomplete': incomplete, 'final_gaps': finalized,
+            'failure_details': details, 'invalid_rows': invalid, 'incomplete': incomplete, 'final_gaps': finalized,
             'complete': not failed and not incomplete and len(written) + len(current) == len(targets),
             'uncovered': sorted(uncovered)}
 

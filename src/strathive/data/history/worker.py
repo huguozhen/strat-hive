@@ -909,8 +909,12 @@ def execute(request):
     if action in ('report', 'gaps', 'retry_cell', 'fill_cell'):
         from .daily import Daily
         daily = Daily(backend, datetime.now(timezone.utc))
-        return {'report': daily.report, 'gaps': daily.gaps, 'retry_cell': daily.retry_cell,
-                'fill_cell': daily.fill_cell}[action](**request['request'])
+        result = {'report': daily.report, 'gaps': daily.gaps, 'retry_cell': daily.retry_cell,
+                  'fill_cell': daily.fill_cell}[action](**request['request'])
+        if action == 'report':
+            from . import index_bars
+            result['indices'] = index_bars.report(backend, result['window']['end'])
+        return result
     if action in ('run_daily', 'backfill'):
         from .daily import Daily, run
         now = datetime.now(timezone.utc)

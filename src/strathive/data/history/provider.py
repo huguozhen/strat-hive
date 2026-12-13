@@ -98,6 +98,10 @@ class History:
                   'collection_sources': {'daily_bars': 'baostock_daily', 'daily_gap_fill': 'tdx_protocol',
                                          'snapshots': 'sina_snapshot', 'adj_factors': 'sina',
                                          'minute_bars': 'tdx_protocol'}, **space(root, self.config)}
+        try:  # written by the worker after each full index run
+            result['index_sync'] = json.loads((root / 'index-sync.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            result['index_sync'] = None
         # Status stays available with a missing interpreter or a damaged lake.
         path = root / 'strathive-sync.sqlite3'
         if path.is_file():
