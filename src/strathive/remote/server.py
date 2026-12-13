@@ -156,7 +156,7 @@ class BusinessMCP(FastMCP):
 
     def http_tools(self, principal):
         """Tools this agent may call over HTTP, with the same descriptions and argument schemas as MCP."""
-        offered = principal.tools & access.HTTP_TOOLS
+        offered = principal.http_tools
         if not self.ledger:
             offered &= MARKET_TOOLS
         return [{"name": tool.name, "description": tool.description, "input_schema": tool.parameters}
@@ -212,7 +212,10 @@ class Authenticate:
                 return await JSONResponse({"error": {"code": "forbidden"}}, status_code=403)(scope, receive, send)
         elif scope["path"] != "/health":
             scheme, _, token = headers.get(b"authorization", b"").decode("latin-1").partition(" ")
-            principal = self.registry.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+            try:
+                principal = self.registry.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+            except LedgerError as exc:
+                return await JSONResponse({"error": error_body(exc)}, status_code=403)(scope, receive, send)
             if principal is None:
                 response = JSONResponse({"error": {"code": "unauthenticated", "message": "valid bearer token required"}},
                                         status_code=401, headers={"WWW-Authenticate": "Bearer"})
@@ -232,7 +235,7 @@ def allowed_host_headers(listen, extra=()):
 
 
 def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=None, market=None,
-              networks=(), record=None, ledger=True, **settings):
+              networks=(), record=None, ledger=True, notifier=None, **settings):
     registry = registry or Registry()
     hosts = allowed_host_headers(listen, allowed_hosts)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts,
@@ -287,6 +290,8 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
             principal = program_request(request)
             # Tools outside the HTTP set do not exist here, whatever the agent's MCP grants.
             require(name in access.HTTP_TOOLS, f"no HTTP tool {name}", "not_found")
+            require(name not in principal.tools or name in principal.http_tools,
+                    f"{name} is served over MCP for this agent's grants", "not_found")
             # Rate first, then the body, counted as it streams: an oversized or chunked body never sits whole
             # in memory beside the ledger and market work of the same process.
             server.take_rate(principal)
@@ -315,6 +320,8 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
         view.update(server.activity.view(), agents_configured=len(registry.config.get("agents", {})))
         if market is not None:
             view["market"] = await anyio.to_thread.run_sync(market_status, market)
+        if notifier is not None:
+            view["notify"] = notifier.status()
         return JSONResponse(view)
 
     secret = (record or {}).get("admin_secret")
@@ -386,12 +393,20 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
         raise LedgerError("address_unavailable", f"cannot listen on {host}:{port}: {exc.strerror}") from None
     with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
         market = market_service(app.data, access.load().get("market"))
+        notifier = None
+        if ledger:
+            from .notify import Notifier
+            notifier = Notifier(app)
         asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
-                            networks=allowed, record=record, ledger=ledger)
+                            networks=allowed, record=record, ledger=ledger, notifier=notifier)
         market.collector.start()
+        if notifier is not None:
+            notifier.start()
         try:
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
             config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
             _Server(config).run(sockets=sockets)
         finally:
             market.collector.stop()
+            if notifier is not None:
+                notifier.stop()

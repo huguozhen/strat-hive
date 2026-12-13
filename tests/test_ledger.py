@@ -72,12 +72,12 @@ def test_versions_handoff_and_late_trade_correction(ledger):
 
     ledger.transition(source["id"], "paused")
     trade = ledger.record_trade(source["id"], "浦发银行", "sell", 10, "10", FIRST, {"commission": "0.20"},
-                                request_id="sale")
+                                request_id="sale", reason="测试")
     assert trade["total_fees"] == "0.25"
     assert ledger.record_trade(source["id"], "浦发银行", "sell", 10, "10", FIRST, {"commission": "0.20"},
-                               request_id="sale") == trade
+                               request_id="sale", reason="测试") == trade
     with pytest.raises(LedgerError) as conflict:
-        ledger.record_trade(source["id"], "浦发银行", "sell", 10, "11", FIRST, request_id="sale")
+        ledger.record_trade(source["id"], "浦发银行", "sell", 10, "11", FIRST, request_id="sale", reason="测试")
     assert conflict.value.code == "request_conflict"
     with pytest.raises(LedgerError, match="sell or hand off"):
         ledger.close_run(source["id"], SECOND)
@@ -96,7 +96,7 @@ def test_versions_handoff_and_late_trade_correction(ledger):
     assert ledger.runs(target["id"])["current"]["positions"][0]["quantity"] == 80
     assert ledger.runs(source["id"])["current"]["closing"]["returned_cash"] == "199.70"
     with pytest.raises(LedgerError, match="after run close"):
-        ledger.record_trade(source["id"], "600000", "sell", 1, "10", "2026-11-04T09:30:00")
+        ledger.record_trade(source["id"], "600000", "sell", 1, "10", "2026-11-04T09:30:00", reason="测试")
     assert ledger.reconcile(account["id"], "1199.70", holdings()[:0])["status"] == "different"
     broker = [{"security": "600000", "quantity": 80, "unit_cost": "9"}]
     assert ledger.reconcile(account["id"], "1199.70", broker, "moving_average_v1")["status"] == "matched"
@@ -107,13 +107,13 @@ def test_cash_only_close_rejects_historical_edit_that_leaves_holdings(ledger):
     strategy = ledger.create_strategy("Strategy")
     run = ledger.create_run(strategy["id"], account["id"], "Run")
     with pytest.raises(LedgerError, match="before run start"):
-        ledger.record_trade(run["id"], "159915", "buy", 10, "4", FIRST)
+        ledger.record_trade(run["id"], "159915", "buy", 10, "4", FIRST, reason="测试")
     ledger.start_run(run["id"], "100", FIRST)
     with pytest.raises(LedgerError, match="only draft"):
         ledger.start_run(run["id"], "100", FIRST)
-    purchase = ledger.record_trade(run["id"], "159915", "buy", 10, "4", FIRST)
+    purchase = ledger.record_trade(run["id"], "159915", "buy", 10, "4", FIRST, reason="测试")
     assert purchase["fees"] == {"commission": "5.00", "stamp_duty": "0.00", "transfer_fee": "0.00"}
-    sale = ledger.record_trade(run["id"], "159915", "sell", 10, "4", SECOND)
+    sale = ledger.record_trade(run["id"], "159915", "sell", 10, "4", SECOND, reason="测试")
     ledger.close_run(run["id"], SECOND)
     with pytest.raises(LedgerError, match="sell or hand off"):
         ledger.delete_trade(sale["id"])
@@ -138,8 +138,8 @@ def test_separate_rates_and_historical_trade_fees(ledger):
     strategy = ledger.create_strategy("交易")
     run = ledger.create_run(strategy["id"], account["id"], "运行")
     ledger.start_run(run["id"], "1000000", FIRST)
-    stock = ledger.record_trade(run["id"], "600000", "buy", 10000, "10", FIRST)
-    etf = ledger.record_trade(run["id"], "159915", "buy", 10000, "10", FIRST)
+    stock = ledger.record_trade(run["id"], "600000", "buy", 10000, "10", FIRST, reason="测试")
+    etf = ledger.record_trade(run["id"], "159915", "buy", 10000, "10", FIRST, reason="测试")
     assert stock["fees"]["commission"] == "30.00"
     assert etf["fees"]["commission"] == "10.00"
     ledger.edit_account(account["id"], stock_rate="0.0004", etf_rate="0.0002")
@@ -147,8 +147,8 @@ def test_separate_rates_and_historical_trade_fees(ledger):
     assert ledger.trade(etf["id"]) == etf
     assert ledger.edit_trade(stock["id"], {"price": "11"})["fees"]["commission"] == "33.00"
     assert ledger.edit_trade(etf["id"], {"price": "11"})["fees"]["commission"] == "11.00"
-    stock_sale = ledger.record_trade(run["id"], "600000", "sell", 10000, "10", SECOND)
-    etf_sale = ledger.record_trade(run["id"], "159915", "sell", 10000, "10", SECOND)
+    stock_sale = ledger.record_trade(run["id"], "600000", "sell", 10000, "10", SECOND, reason="测试")
+    etf_sale = ledger.record_trade(run["id"], "159915", "sell", 10000, "10", SECOND, reason="测试")
     assert stock_sale["fees"]["commission"] == "40.00"
     assert etf_sale["fees"]["commission"] == "20.00"
     overridden = ledger.edit_trade(etf_sale["id"], {"overrides": {"commission": "1.25"}})
@@ -167,7 +167,7 @@ def test_correct_security_kind_selects_matching_rate(ledger, security, correctio
     strategy = ledger.create_strategy("交易")
     run = ledger.create_run(strategy["id"], account["id"], "运行")
     ledger.start_run(run["id"], "1000000", FIRST)
-    trade = ledger.record_trade(run["id"], security, "buy", 10000, "10", FIRST)
+    trade = ledger.record_trade(run["id"], security, "buy", 10000, "10", FIRST, reason="测试")
     corrected = ledger.edit_trade(trade["id"], {"security": correction})
     assert corrected["fees"]["commission"] == expected
 

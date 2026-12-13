@@ -77,8 +77,7 @@ instruction_revisions = table("instruction_revision", key("id", primary_key=True
 instruction_events = table("instruction_event", key("id", primary_key=True),
                            key("instruction_id", "instruction.id", index=True),
                            key("instruction_revision_id", "instruction_revision.id"),
-                           value("action"), value("recorded_at"), value("reason"),
-                           Column("run_state_event_id", ForeignKey("run_state_event.id")))
+                           value("action"), value("recorded_at"), value("reason"))
 
 trade_audit = table("trade_audit", key("id", primary_key=True), key("account_id", "account.id", index=True),
                     key("run_id", "run.id"), value("trade_id", Integer), value("action"), value("reason"),
@@ -107,3 +106,17 @@ reconciliations = table("reconciliation", key("id", primary_key=True), key("acco
 reviews = table("run_review", key("id", primary_key=True), key("run_id", "run.id", index=True),
                 value("created_at"), value("kind"), value("as_of"), value("signature"),
                 value("content", JSON), value("snapshot", JSON), Column("previous_id", ForeignKey("run_review.id")))
+
+event_log = table("event_log", key("id", primary_key=True), key("run_id", "run.id", index=True),
+                  Column("instruction_id", ForeignKey("instruction.id"), index=True), value("name"),
+                  value("occurred_at"), value("recorded_at"), value("source"), value("data", JSON),
+                  sqlite_autoincrement=True)
+
+notification_cursors = table("notification_cursor", Column("subscriber", String, primary_key=True),
+                             value("last_event_id", Integer), value("updated_at"))
+
+notification_deliveries = table("notification_delivery", key("id", primary_key=True), value("subscriber"),
+                                key("event_id", "event_log.id", index=True), value("status"),
+                                value("attempts", Integer), Column("last_status", Integer),
+                                Column("last_error", String), value("first_attempt_at"), value("updated_at"),
+                                Column("delivered_at", String), UniqueConstraint("subscriber", "event_id"))

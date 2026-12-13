@@ -31,6 +31,12 @@ def commission(value):
     return str(rate)
 
 
+def require_trade_reason(link, reason):
+    """A trade without an instruction carries the trader's own reason: plan and execution were one act."""
+    require(isinstance(reason, str), "reason must be text")
+    require(link is not None or bool(reason.strip()), "a trade without an instruction needs the reason for it")
+
+
 def resolve(find, value):
     value = name(value, "security")
     candidates = find(symbol=value.upper())
@@ -52,6 +58,7 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         self.store = store
         self.references = []
         self.clock = utc_now
+        self.actor = "user"
 
     def now(self):
         return timestamp(self.clock().isoformat())
@@ -204,7 +211,9 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         now = self.now()
         require(run["started_at"] <= now, "run has not started at the current time", "ledger_conflict")
         self._state(tx, run_id, status, now, now, reason)
-        return tx.update("run", run_id, status=status, revision=run["revision"] + 1)
+        updated = tx.update("run", run_id, status=status, revision=run["revision"] + 1)
+        self._instruction_run_state(tx, updated, status, now)
+        return updated
 
     def start_run(self, run_id, cash, effective_at, *, request_id=None, expected_revision=None):
         return recoverable_write(self.store, "run.start", self._start_run, request_id, run_id=run_id, cash=cash,
@@ -327,6 +336,7 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         details = self._trade_details(instrument, side, count, price, effective_at,
                                       rate, overrides or {})
         link = self._instruction_link(tx, run, details, effective_at, instruction_id, instruction_revision_id)
+        require_trade_reason(link, reason)
         previous = trade_identity(tx, run, external_source, external_trade_id)
         if previous is not None:
             event = tx.get("ledger_event", previous["id"])
@@ -342,7 +352,7 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         self._touch_account(tx, account["id"])
         rebuild(tx, account["id"])
         now = self.now()
-        self._touch_instruction_progress(tx, link, now)
+        self._touch_instruction_progress(tx, link, now, trade["id"])
         return self._trade_result(tx, trade, event, instrument)
 
     def _trade_result(self, tx, trade, event, instrument):
@@ -388,6 +398,8 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
             link = self._instruction_link(tx, run, {**trade, **details}, effective_at, changes["instruction_id"])
         elif link is not None:
             self._instruction_link(tx, run, {**trade, **details}, effective_at, instruction_revision_id=link)
+        if changes.keys() & {"reason", "instruction_id", "instruction_revision_id"}:
+            require_trade_reason(link, changes.get("reason", trade["reason"]))
         trade = tx.update("trade", trade_id, **details, instruction_revision_id=link,
                               reason=changes.get("reason", trade["reason"]),
                           note=changes.get("note", trade["note"]))
@@ -395,8 +407,9 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         if trade["symbol"] != previous_symbol:
             tx.remove_unused_instrument(previous_symbol)
         now = self.now()
-        for revision_id in {current_link, link} - {None}:
-            self._touch_instruction_progress(tx, revision_id, now)
+        for revision_id in sorted({current_link, link} - {None}):
+            self._touch_instruction_progress(tx, revision_id, now, trade_id, changed=True,
+                                             notify=bool(details) or link != current_link)
         self._touch_account(tx, account["id"])
         rebuild(tx, account["id"])
         tx.add("trade_audit", account_id=account["id"], run_id=run["id"], trade_id=trade_id,
@@ -417,7 +430,7 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         tx.remove("ledger_event", trade_id)
         tx.remove_unused_instrument(trade["symbol"])
         now = self.now()
-        self._touch_instruction_progress(tx, trade["instruction_revision_id"], now)
+        self._touch_instruction_progress(tx, trade["instruction_revision_id"], now, trade_id, changed=True)
         self._touch_account(tx, event["account_id"])
         rebuild(tx, event["account_id"])
         tx.add("trade_audit", account_id=event["account_id"], run_id=trade["run_id"], trade_id=trade_id,

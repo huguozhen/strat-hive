@@ -46,14 +46,16 @@ strathive --help
 
 服务机持有账本、行情会话和可选历史组件，在 `http://<地址>:<端口>/mcp` 提供服务。策略 Agent 只需要这个地址和自己的访问令牌，不必安装 StratHive 或银河 SDK，也不必挂载服务机目录。
 
-供脚本调用的普通 HTTP 接口在同一地址上：`POST /api/v1/tools/<工具名>`，请求体为 JSON 参数，`GET /api/v1/tools` 列出可用工具。工具、参数、结果、授权和错误码与 MCP 完全一致。HTTP 只开放行情、观察清单和账本只读查询；账本写入和管理只走 MCP。轮询时，盘口用 `changed_since`/`epoch` 只取有变化的证券，分钟线用 `after`/`next_after` 只取新收的 K 线。每个 Agent 每分钟最多调用 600 次（MCP 与 HTTP 合计），可在 `agents.json` 的 `market.rate_per_minute` 调整。
+供脚本调用的普通 HTTP 接口在同一地址上：`POST /api/v1/tools/<工具名>`，请求体为 JSON 参数，`GET /api/v1/tools` 列出可用工具。工具、参数、结果、授权和错误码与 MCP 完全一致。HTTP 开放行情、观察清单、账本只读查询、事件流和策略的指令决定（提交、修改、撤回）；录入成交、记录用户答复和管理只走 MCP。轮询时，盘口用 `changed_since`/`epoch` 只取有变化的证券，分钟线用 `after`/`next_after` 只取新收的 K 线。每个 Agent 每分钟最多调用 600 次（MCP 与 HTTP 合计），可在 `agents.json` 的 `market.rate_per_minute` 调整。
 
 **服务机**为每个 Agent 签发令牌，并启动服务。令牌写入 `--token-file` 指定的文件（权限 600），不在终端显示；服务机只保存令牌的哈希。`--rotate` 换发新令牌；`revoke` 撤销令牌，立即生效，无需重启服务。
 
 ```sh
-strathive remote agent grants                       # 查看授权组及其包含的工具
-strathive remote agent grant hermes-etf --grant market_read --grant market_watch \
-    --grant run_read --grant run_write --run 3 --token-file ~/hermes-etf.token
+strathive remote agent grants                       # 查看授权组、工具和角色预设
+strathive remote agent grant hermes --role steward --all-objects --token-file ~/hermes.token
+strathive remote agent grant grid-etf --role strategy --strategy 2 --run 3 --token-file ~/grid-etf.token
+strathive remote notify add hermes --agent hermes \
+    --url http://127.0.0.1:8644/webhooks/strathive --secret-file ~/hermes-webhook.secret
 strathive remote serve --listen 127.0.0.1:8765                            # 只供本机 Agent
 strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
     --allow-network 192.168.1.0/24                                        # 本机与局域网 Agent
@@ -61,13 +63,14 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 只提供行情、不涉及账本的部署，用 `--no-ledger` 启动，不需要账本文件。一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
-授权组按任务划分：
+Agent 分两种角色：
 
-- `market_read`、`market_watch`：只涉及行情。
-- `run_read`、`run_write`：限于 `--run` 指定的实践。
-- `instruction_approve`：批准指令。`trade_change`：作废或更正成交。
-- `strategy`：配合 `--strategy ID` 修改并发布指定策略的版本；新建策略需要 `--all-objects`。
-- `account_read`、`account_write`、`deployment`：面向账户和部署管理员。
+- **管家**（`--role steward`）：用户的统一入口，录入成交和用户的答复，负责对账、复盘和服务管理，新建策略档案和实践；不提交指令，不修改或发布策略。
+- **策略 Agent**（`--role strategy`）：每个策略一个令牌，负责开发和运行策略、提交和撤回指令；不录入成交。管家派生或委托的子 Agent 也用所属策略的令牌。
+
+指令提交即生效，不需要批准。服务把需要用户处理的指令事件（新指令、修改、即将到期、到期、撤回、实践暂停或恢复）签名推送给管家，由管家通知用户，用户发回单或说“不做”后再由管家记账；策略 Agent 用 `event_feed` 按游标读取结果。Hermes 的接收配置见运维 Skill 的[指令推送](skills/strathive-admin/references/service.md#指令推送)。[设计说明](docs/F004-instruction-notify/README.md)
+
+也可以用 `--grant` 逐项授权：`market_read`、`market_watch`（行情）；`run_read`（查询与事件流）、`run_decide`（策略的指令决定）、`run_record`（管家记账）；`trade_change`（作废或更正成交）；`strategy_read`、`strategy`（查看、修改并发布策略）；`account_read`、`account_write`、`deployment`（账户与部署）。
 
 行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史覆盖 ETF 跟踪的指数。
 
@@ -76,7 +79,7 @@ Agent 只能发现和调用获授权的工具，也只能访问授权范围内�
 **策略 Agent** 把服务配置为 Streamable HTTP MCP，地址为 `http://<服务地址>/mcp`，请求头带 `Authorization: Bearer <令牌>`。同机时地址用 `127.0.0.1:8765`，令牌直接取自 `--token-file` 写出的文件；跨机时，由用户把令牌文件转交到策略机。建议用环境变量传递令牌，不要把令牌写进可能提交到版本库的配置文件。
 
 ```sh
-export STRATHIVE_TOKEN="$(cat ~/hermes-etf.token)"
+export STRATHIVE_TOKEN="$(cat ~/hermes.token)"
 
 # Codex
 codex mcp add strathive --url http://192.168.1.20:8765/mcp --bearer-token-env-var STRATHIVE_TOKEN
@@ -136,6 +139,8 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 从 v0.3.0 起 Skill 分为两个：运维 Agent 使用 **`strathive-admin`**，管理服务、令牌、数据源、历史组件和定时任务；策略 Agent 使用 **`strathive`**，只通过 MCP 工作。安装向导提供与版本对应的链接和本机副本。此前的 `strathive` Skill 描述的是已移除的业务命令，需要按向导更新。
 
 ## 升级与回滚
+
+v0.4.0 取消了指令批准：指令提交即生效，账本迁移到 0007（新增事件与推送记录表）。授权组 `run_write`、`instruction_approve` 已删除，使用这两个授权组的 Agent 令牌会被拒绝，升级后需要用 `--role steward` 或 `--role strategy` 重新签发（`--rotate` 可省略，令牌不变）。没有关联指令的成交须填写理由。迁移不可逆，回滚到 v0.3.0 前须用升级前的备份恢复。
 
 v0.3.0 移除了业务 CLI。依赖 `strathive account …`、`trade …` 等命令的脚本需要在升级前改为 MCP 客户端；账本结构不变，回滚到 v0.2.9 后可继续使用同一账本。
 

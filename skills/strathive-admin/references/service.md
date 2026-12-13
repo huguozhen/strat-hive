@@ -15,12 +15,51 @@
 
 ## Agent 授权
 
-`strathive remote agent grants` 列出授权组及其包含的工具。按 Agent 的任务给最小授权：只看行情的给 `market_read`，需要关注清单的再加 `market_watch`；只管理指定实践的给 `run_read`、`run_write`，并用 `--run` 限定范围。为自己的策略发布版本的 Agent 给 `strategy` 并用 `--strategy` 指定策略。批准指令（`instruction_approve`）、作废或更正成交（`trade_change`）、账户授权（`--account`、`account_*`）和部署级授权（`--all-objects`、`deployment`）都要用户明确同意。
+`strathive remote agent grants` 列出授权组、包含的工具和角色预设。Agent 只有两种角色，用 `--role` 签发：
 
-- **签发**：`remote agent grant NAME --grant … [--run ID] [--account ID] [--strategy ID] --token-file PATH`。令牌只写入这个文件（权限 600），不在终端显示，也不要读出或复述到对话里。文件已存在时拒绝覆盖。同机的策略 Agent 可以直接从文件读取令牌，跨机时请用户自己把文件内容转交给策略机。
+- **管家**：`--role steward`，一般再加 `--all-objects`。管家与用户对话，录入成交和用户的答复，负责对账、复盘和服务管理，可以新建策略档案和实践；不能提交指令，也不能修改或发布策略。展开为 `market_read`、`run_read`、`run_record`、`trade_change`、`account_read`、`account_write`、`strategy_read`、`deployment`。
+- **策略 Agent**：`--role strategy --strategy ID [--run ID]`，每个策略单独签发一个令牌，它写的脚本也用这个令牌。新策略还在开发时可以只给 `--strategy`；建了实践后，用同一名称重新 `grant` 并带上原来的 `--strategy` 和新的 `--run`，令牌不变（重新授权会整体替换范围，原有的 `--strategy`、`--run` 都要再写一遍）。策略 Agent 负责开发和运行策略、提交和撤回指令；不能录入成交，也不能记录用户不做。展开为 `market_read`、`market_watch`、`run_read`、`run_decide`，以及限定到指定策略的 `strategy`。
+
+只看行情的脚本可以只给 `market_read`、`market_watch`。`--grant` 可以与 `--role` 叠加。作废或更正成交（`trade_change`）、账户授权（`--account`、`account_*`）和部署级授权（`--all-objects`、`deployment`）都要用户明确同意。v0.3.0 的 `run_write`、`instruction_approve` 已删除；带这些授权组的令牌会被拒绝（`invalid_config`），需要按角色重新签发。
+
+- **签发**：`remote agent grant NAME (--role ROLE | --grant …) [--run ID] [--account ID] [--strategy ID] --token-file PATH`。令牌只写入这个文件（权限 600），不在终端显示，也不要读出或复述到对话里。文件已存在时拒绝覆盖。同机的策略 Agent 可以直接从文件读取令牌，跨机时请用户自己把文件内容转交给策略机。
 - **调整授权**：用相同 NAME 重新执行 `grant`，可省略 `--token-file`，令牌保持不变。
 - **换发**：加 `--rotate --token-file PATH`，新令牌替换文件内容，旧令牌立即失效。**撤销**：`remote agent revoke NAME`，立即生效，无需重启服务。换发和撤销会让正在使用旧令牌的 Agent 立即断开，执行前要取得确认。
 - `remote agent list` 核对现有 Agent 和授权范围，结果不含令牌。
+
+## 指令推送
+
+策略 Agent 提交的指令需要用户执行。服务会把需要用户处理的事件推送给管家，由管家通知用户。这些事件包括新指令、修改、即将到期（默认提前 30 分钟，可用 `remote.json` 的 `notify_options.expiring_lead_seconds` 调整）、到期、撤回、实践暂停和恢复。推送采用 Standard Webhooks 签名（`webhook-id`、`webhook-timestamp`、`webhook-signature`），同一事件重试时 ID 不变。
+
+- **添加**：`remote notify add NAME --agent 管家名 --url http://127.0.0.1:8644/webhooks/strathive --secret-file PATH`。
+  - `--secret-file` 不存在时，会生成 `whsec_` 开头的密钥写入该文件（权限 600）。把这个密钥配置到接收方，不要读出或复述到对话里。
+  - 地址只允许本机或内网 IP。
+  - `--events` 可改变推送范围，默认推送需要用户处理的事件。
+  - 管家自己的操作不会推回给它，推送范围按管家的授权过滤。
+  - 新订阅从当前事件开始，不补发历史；运行中的服务在下一轮读取新配置。
+- **核对**：`remote notify test NAME` 发送一条签名的测试消息，用来检查接收方的签名和投递配置。`remote notify list` 列出订阅，不含密钥。`remote notify remove NAME` 删除订阅。
+- **运行状况**：`remote status` 的 `notify` 部分给出各订阅的游标、最近一次投递结果和配置错误。
+  - 投递失败时按退避重试，30 分钟或指令到期后放弃，并在实践监督中报 `notification_failed`。
+  - 接收方返回 4xx（例如签名不符时 Hermes 返回 404）会立即判为失败，需要检查密钥和路由。
+
+**Hermes**：在 `~/.hermes/config.yaml` 的 webhook 平台下添加一条路由，用直发模式把卡片原文发到用户的聊天窗口，不调用模型；同时抄送到该聊天的会话，用户回复时 Hermes 知道指的是哪条。`secret` 填写上面生成的同一密钥。
+
+```yaml
+platforms:
+  webhook:
+    enabled: true
+    extra:
+      host: 127.0.0.1
+      port: 8644
+      routes:
+        strathive:
+          secret: "whsec_..."
+          deliver: telegram          # 或 wecom、weixin、feishu 等
+          deliver_extra: {chat_id: "<用户会话>"}
+          deliver_only: true
+          mirror_to_session: true
+          prompt: "{data.text}"
+```
 
 ## 定时任务
 
@@ -42,3 +81,5 @@
 | 行情工具报 `source_unavailable` | 用 `data status` 查看来源配置，用 `remote status` 查看 `market.sources` 中会话的运行状态和重启次数；凭据问题通过 `setup` 处理，不要在对话中索取密码 |
 | `db init` 返回 `service_running` | 先 `remote service disable`，或停止手动启动的 `serve` |
 | `busy` | 有维护或其他写入正在进行，稍后重试 |
+| 令牌返回 `invalid_config` | 授权组已在新版删除，用 `--role steward` 或 `--role strategy` 重新签发 |
+| 用户收不到指令推送 | `remote notify test` 检查签名和路由；`remote status` 查看 `notify` 的最近结果；监督中的 `notification_failed` 给出失败的事件和错误 |

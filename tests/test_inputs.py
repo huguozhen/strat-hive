@@ -81,7 +81,7 @@ def test_fills_corrections_and_pending_receipts(ledger):
     service = admin(ledger)
     fill = service.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": 4.05, "effective_at": clock.advance(), "request_id": "t",
-                                         "overrides": {"commission": "0.5"}})
+                                         "overrides": {"commission": "0.5"}, "reason": "测试"})
     assert fill["price"] == "4.05"
     preview = service.call("trade_correct_preview", {"trade_id": fill["id"], "reason": "按回单",
                                                      "changes": {"overrides": {"commission": None}}})
@@ -92,7 +92,7 @@ def test_fills_corrections_and_pending_receipts(ledger):
         "trade_id": fill["id"], "reason": "x", "changes": {"amount": "1"}}))
     assert "overrides.vat" in problem(lambda: service.call("trade_record", {
         "run_id": run, "security": "159915", "side": "buy", "quantity": 1, "price": "4", "request_id": "t2",
-        "effective_at": clock.advance(), "overrides": {"vat": "1"}}))
+        "effective_at": clock.advance(), "overrides": {"vat": "1"}, "reason": "测试"}))
 
     payload = {"security": "SZ.159915", "side": "sell", "count": 100, "price": "4.10",
                "effective_at": clock.advance()}
@@ -108,7 +108,7 @@ def test_handoff_valuations(ledger):
     clock, account, strategy, run = setup_run(ledger)
     service = admin(ledger)
     service.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
-                                  "price": "4", "effective_at": clock.advance(), "request_id": "t"})
+                                  "price": "4", "effective_at": clock.advance(), "request_id": "t", "reason": "测试"})
     successor = service.call("run_create", {"account_id": account, "strategy_id": strategy, "title": "接续",
                                             "request_id": "n"})
     revision = ledger.runs(run)["revision"]

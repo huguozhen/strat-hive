@@ -56,6 +56,7 @@ class Business(MarketTools):
     def _scoped(self, tx):
         app = Application(TransactionStore(self.app.store, tx), self.app.data)
         app.clock = self.app.clock
+        app.actor = self.principal.name
         # Securities new to the ledger resolve through the catalog, as in the local use cases.
         app.prepare_references()
         return app
@@ -321,6 +322,22 @@ class Business(MarketTools):
             self._instruction(instruction_id)
         return self.app.instructions(instruction_id, run_id=run_id)
 
+    def event_feed(self, after: int | None = None, run_id: int | None = None, names: list[str] | None = None,
+                   limit: int = 100):
+        """Instruction events after a cursor, oldest first: submitted, revised, filled, completed, rejected,
+        cancelled, expiring, expired, suspended, resumed. Pass next_after back as after on the next call; without
+        after the reply only gives the current cursor. Only events of runs in the grant are returned."""
+        if run_id is not None:
+            self._run(run_id)
+            runs = {run_id}
+        elif self.principal.all_objects:
+            runs = None
+        else:
+            with self.app.store.transaction() as tx:
+                owned = tx.find('run', account_id=sorted(self.principal.accounts)) if self.principal.accounts else []
+            runs = set(self.principal.runs) | {row['id'] for row in owned}
+        return self.app.events(after=after, runs=runs, names=names, limit=limit)
+
     def _instruction_change(self, instruction_id, action, expected_revision, request_id, reason, terms=None):
         self._instruction(instruction_id)
         return self._command('change_instruction', request_id, instruction_id=instruction_id, action=action,
@@ -332,11 +349,12 @@ class Business(MarketTools):
     def instruction_note(self, instruction_id: int, expected_revision: int, request_id: str, reason: str):
         return self._instruction_change(instruction_id, 'note', expected_revision, request_id, reason)
 
-    def instruction_transition(self, instruction_id: int, action: Literal['accept','reject','cancel','complete','reconfirm'],
+    def instruction_transition(self, instruction_id: int, action: Literal['reject','cancel','complete'],
                                expected_revision: int, request_id: str, reason: str):
-        # reconfirm restores execution authority after a pause, so it is an approval like accept.
-        if action in {'accept', 'reject', 'reconfirm'}:
-            require('instruction_approve' in self.principal.grants, "approval is not granted to this agent", "forbidden")
+        """End an instruction. reject: the person will not do it (only before any fill). complete: stop with the
+        quantity target met. cancel: withdraw the rest. A strategy may only cancel; refusing and completing record
+        the person's reply."""
+        self.principal.transition(action)
         return self._instruction_change(instruction_id, action, expected_revision, request_id, reason)
 
     def pending_fill_receive(self, account_id: int, payload: FillFact, source: str, reason: str, request_id: str,
