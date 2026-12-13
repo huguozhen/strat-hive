@@ -1,13 +1,13 @@
 # 账本操作
 
-1. Resolve the account, strategy, run and security IDs relevant to the write.
-2. Select the workflow:
-   - **Open or start**. Record the broker cash and holdings at the cutoff using the [opening format](inputs.md#期初持仓). The account's carryover run receives all opening holdings. Leave cash unallocated unless the user specifies a carryover allocation. Create and start formal runs separately.
-   - **Define or publish a strategy**. Supply a name and optional [definition](inputs.md#策略定义). Use `strategy version enable` for the first snapshot and `strategy version create` for a new one. `run create --version` selects the initial version explicitly. Without it, the new run uses the latest published version if available.
-   - **Apply a version**. Use `run version apply --run-id ID --version NUMBER` to record the adopted version. Supply the actual effective time and a reason when recording a past change. Show the version timeline without changing the run lifecycle.
-   - **Handle instructions**. Use the [instruction workflow](inputs.md#交易指令) for proposed transactions the user wants to track. A review-only opinion can stay in the conversation or become a `pre_trade_review` activity. At the user's request, record actual executions separately. An instruction or approval does not establish a broker fill.
-   - **Record or correct fills**. Enter actual quantities, prices, times and any verified fee overrides. Add the instruction reference if known. Use `trade edit --correction-reason TEXT` or `trade void --reason TEXT`. Confirm the record and the requested correction or void with the user. For an unassigned post-opening fill, use the [pending fact workflow](inputs.md#待处理成交回单).
-   - **Pause, resume, close or hand off**. Identify the run and confirm the intended action. For handoff, identify the draft successor in the same account and its opening cash. A run close can end internal instruction authorization when explicitly requested. Use the broker's actual order status when reporting whether orders have been cancelled.
-   - **Reconcile and value**. Use the [broker snapshot format](inputs.md#对账-csv). Save a timestamped broker snapshot with `reconciliation record` when requested. Report cash and quantity differences separately from incomparable costs. Follow the [valuation guidance](inputs.md#自动取价与估值) for incomplete prices and boundary valuations.
-   - **Supervise and review**. Use `run monitoring status`, `report daily`, `run performance` or [review capture](inputs.md#活动监督与复盘) as requested. Report status with its evidence and valuation coverage. Show version markers in the performance timeline.
-3. Use `--request-id` where supported for critical writes. If the result is unknown, retry the same ID with identical inputs. For commands that support an expected revision, use the revision the user reviewed. A stale revision calls for re-reading the object and its current state.
+1. 先确定与写入相关的账户、策略、实践和证券 ID：`account_query`、`strategy_query`、`run_query`、`security_lookup`。
+2. 选择流程：
+   - **建账或启动**。按券商在截止时点的现金和持仓调用 `account_open`，持仓格式见[期初持仓](inputs.md#期初持仓)。全部期初持仓归该账户的存量承接实践，现金留在未分配余额。正式实践用 `run_create` 建立，再用 `run_start` 分配期初现金。
+   - **定义或发布策略**。`strategy_create` 提交名称和可选的[定义](inputs.md#策略定义)，`strategy_update` 修改。`strategy_publish` 发布版本，首版加 `first=true`。`run_create` 可指定 `version`；不指定时，如果已有发布版本则使用最新版。
+   - **切换版本**。`run_apply_version` 记录实践采用的版本。补记过去的切换时提供实际 `effective_at` 和原因。用 `run_query(view="versions")` 查看版本时间线，切换不改变实践的生命周期。
+   - **处理指令**。用户要跟踪的拟交易用 `instruction_submit` 提交，条款见[交易指令](inputs.md#交易指令)。只是复核意见时，可以留在对话里，也可以用 `run_activity_add(kind="pre_trade_review")` 留痕。批准和拒绝用 `instruction_transition`，需要单独授权。指令或批准都不等于券商成交。
+   - **记录或更正成交**。`trade_record` 录入券商回单上的实际数量、价格、时间和核实过的费用，已知时关联 `instruction_id`。作废和改动账目的更正先预览，确认后再应用，见[成交更正](inputs.md#成交更正)。建账后无法归属的回单走[待归属流程](inputs.md#待归属成交回单)。
+   - **暂停、恢复、结束或交接**。确认目标实践和动作后调用 `run_set_state` 或 `run_close`。交接时确定同账户的草稿继任实践及其期初现金，见[结束与交接](inputs.md#结束与持仓交接)。用户明确要求时，结束实践可同时撤销未执行的内部指令授权（`cancel_open_instructions`）。向用户报告券商端订单是否已撤销时，以券商实际状态为准。
+   - **对账与估值**。用户提供券商快照时用 `reconciliation_compare` 比对；需要留存证据时用 `reconciliation_record` 保存带时间的快照，格式见[券商快照](inputs.md#券商快照)。现金和数量差异与成本不可比项分开报告。估值见[自动取价与估值](inputs.md#自动取价与估值)。
+   - **监督与复盘**。按需要使用 `run_query(view="monitoring")`、`daily_report`、`run_performance` 或 `review_save`，见[活动、监督与复盘](inputs.md#活动监督与复盘)。报告状态时附上依据和估值覆盖，绩效时间线中标出版本切换点。
+3. 写入结果未知时，用同一个 `request_id` 和完全相同的参数重试。带 `expected_revision` 的工具使用用户看过的修订号；返回 `revision_conflict` 时重新读取对象及其当前状态，再请用户确认。

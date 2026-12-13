@@ -1,0 +1,16 @@
+[Unit]
+Description=StratHive business MCP service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@COMMAND@ --db @LEDGER@ remote serve @ARGS@
+Restart=on-failure
+RestartSec=5
+# SIGTERM: stop accepting, let running calls finish; uvicorn waits up to 20 s before closing streams.
+KillSignal=SIGTERM
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

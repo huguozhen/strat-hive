@@ -109,14 +109,15 @@ class Backend:
             require(json.loads(self.marker.read_text()) == {'format': 1, 'commit': COMMIT},
                     '历史库格式或版本不匹配。', 'history_version_mismatch')
         specs = []
-        for name in ('daily_bars', 'minute_bars', 'adj_factors', 'instruments', 'trading_calendar', 'etf_profiles'):
+        for name in ('daily_bars', 'minute_bars', 'adj_factors', 'instruments', 'trading_calendar', 'etf_profiles',
+                     'index_bars'):
             columns = dict(core_spec(name).columns)
             # Decimal strings retain the provider's usable decimal representation without
             # imposing a fixed DECIMAL scale or another float roundtrip in our storage.
             for column in (*NUMBERS, 'pre_close', 'factor'):
                 if column in columns:
                     columns[column] = 'VARCHAR'
-            if name in ('daily_bars', 'minute_bars'):
+            if name in ('daily_bars', 'minute_bars', 'index_bars'):
                 columns['volume_unit'] = 'VARCHAR'
             specs.append(core_spec(name, columns=columns))
         specs.append(DatasetSpec('session_evidence', columns={
@@ -637,8 +638,37 @@ class Backend:
     def query(self, request):
         # Keep the same snapshot alive across all symbols, factors and export.
         # Snapshot expiry respects this lease, including between load calls.
-        with self.reader() as reader:
+        snapshot, lease = request.get('snapshot'), request.get('lease_seconds')
+        with ExitStack() as stack:
+            try:
+                reader = stack.enter_context(self.reader(snapshot))
+            except Exception as exc:
+                if snapshot is not None and 'expired or does not exist' in str(exc):
+                    raise LedgerError('snapshot_expired', f'历史快照 {snapshot} 已过期，请重新查询。') from exc
+                raise
+            if lease:
+                # Paged readers come back between calls; maintenance skips a leased snapshot until it lapses.
+                self.lease(reader.snapshot, lease)
             return self._query(request, reader)
+
+    def leases(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        try:
+            held = json.loads((self.root / 'snapshot-leases.json').read_text(encoding='utf-8'))
+        except (FileNotFoundError, ValueError):
+            return {}
+        return {int(k): v for k, v in held.items() if datetime.fromisoformat(v) > now}
+
+    def lease(self, snapshot, seconds):
+        require(type(seconds) is int and 0 < seconds <= 86400, '快照租约为 1-86400 秒。')
+        now = datetime.now(timezone.utc)
+        held = self.leases(now)
+        until = (now + timedelta(seconds=seconds)).isoformat()
+        held[int(snapshot)] = max(held.get(int(snapshot), until), until)
+        path = self.root / 'snapshot-leases.json'
+        temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        temporary.write_text(json.dumps({str(k): v for k, v in held.items()}), encoding='utf-8')
+        os.replace(temporary, path)
 
     def _query(self, request, reader):
         snapshot = reader.snapshot
@@ -656,8 +686,42 @@ class Backend:
         summaries, all_rows, count = {}, [], 0
         target = request.get('output')
         lifetimes = self.lifetime_on(reader, request['symbols'])
+        from strathive.data.indices import is_index
+        from . import index_bars
+        indices = [s for s in request['symbols'] if is_index(symbol(s))]
+        require(not indices or base == '1d', '指数历史仅有日线及其周、月、季聚合。')
+        index_first = {}
+        if indices:
+            for row in reader.read(index_bars.DATASET, indices, columns=('symbol', 'trade_date')).group_by('symbol').agg(
+                    first=self.pl.col('trade_date').min()).iter_rows(named=True):
+                index_first[symbol(row['symbol'])] = str(row['first'])
         with export(target) as emit:
             for security in request['symbols']:
+                if security in indices:
+                    # Index levels are points, not per-share prices: no factors, no listing or halt evidence.
+                    rows = index_bars.query(reader, security, start, end)
+                    first = index_first.get(symbol(security))
+                    applicable = [d for d in aggregate_sessions if first and first <= d]
+                    expected_sessions = [d for d in sessions if first and first <= d]
+                    gaps = coverage(rows, expected_sessions, base)
+                    for gap in gaps:
+                        gap['reason'] = 'missing_bar'
+                    bars = index_bars.aggregate(rows, period, applicable)
+                    covered = period not in ('1w', '1mo', '1q') or set(applicable) <= {r['session_date'] for r in rows}
+                    summaries[security] = {'kind': 'index', 'gaps': gaps, 'missing_factors': [], 'factors': None,
+                                           'listed_on': None, 'index_first_stored': first,
+                                           'adjustment_note': None if adjustment == 'none' else 'index_levels_not_adjusted',
+                                           'not_expected_sessions': len(sessions) - len(expected_sessions), 'not_expected': [],
+                                           'complete': bool(first) and not gaps and covered and all(r['complete'] for r in bars),
+                                           'gap_retry_state': None}
+                    for row in bars:
+                        count += 1
+                        if emit:
+                            emit(row)
+                        else:
+                            require(count <= 10000, '结果超过 10000 根，请指定 --output 导出完整文件。', 'history_export_required')
+                            all_rows.append(row)
+                    continue
                 rows = [normalize(r, base, snapshot) for r in reader.one(dataset, security, start, end).to_dicts()]
                 traded = {r['session_date'] for r in rows if number(r['volume']) > 0 or number(r['amount']) > 0}
                 first, last = lifetimes.get(symbol(security), ('', '9999'))
@@ -748,11 +812,14 @@ class Backend:
                     # Exclude actual file scans during removal; pinned whole-query
                     # snapshots are independently protected from expiration.
                     with lake_files(self.lake.root, shared=False):
+                        leased = self.leases()
+                        versions = [v for v in versions if v not in leased]
                         expired, locked = catalog.expire_snapshots(versions)
                         deleted = catalog.cleanup_old_files(grace_hours=cleanup_grace_hours)
             staging = clean_staging(self.root, cleanup_grace_hours)
         return {'compacted': compact, 'retain_days': retain_days, 'cleanup_grace_hours': cleanup_grace_hours,
                 'expired_snapshots': expired, 'pinned_snapshots_skipped': locked,
+                'leased_snapshots_kept': sorted(self.leases()) if retain_days is not None else [],
                 'old_files_removed': deleted, 'old_revisions_expired': bool(expired),
                 'history_deleted': False, **staging, **space(self.root, self.config)}
 
@@ -854,6 +921,12 @@ def execute(request):
         return sync(backend, config, request['request'], datetime.now(timezone.utc))
     if action == 'bars':
         return backend.query(request)
+    if action == 'index_sync':
+        from .index_bars import sync as index_sync
+        return index_sync(backend, request.get('request', {}), datetime.now(timezone.utc))
+    if action == 'index_list':
+        from .index_bars import listing
+        return listing(backend)
     if action == 'calendar':
         return backend.sessions('2016-01-01', f'{datetime.now(SHANGHAI).year}-12-31')
     if action == 'inspect':

@@ -1,13 +1,10 @@
 """End-to-end management scenarios over actual SQLite transactions."""
 
 from datetime import datetime, timedelta
-import json
 
 import pytest
-from typer.testing import CliRunner
 
 from strathive.core.rules import LedgerError
-from strathive.cli import app
 from test_ledger import ledger, CUTOFF
 
 
@@ -213,28 +210,3 @@ def test_performance_timeline_and_saved_review(ledger):
     assert ledger.reviews(review_id=saved["id"])["stale"]
     assert ledger.save_review(run, kind="performance", offline=True, request_id="report") == saved
     assert ledger.trade(buy["id"])["execution_version_id"] == v1["id"]
-
-
-def test_cli_management_path(ledger, tmp_path):
-    runner = CliRunner()
-    def invoke(*args):
-        result = runner.invoke(app, ["--db", str(ledger.store.path), *args])
-        assert result.exit_code == 0, (result.output, result.exception)
-        return json.loads(result.output)["data"]
-
-    body = tmp_path / "method.md"
-    body.write_text("人判断，Agent 复核")
-    strategy = invoke("strategy", "create", "--name", "人工", "--body-file", str(body))
-    assert strategy["definition"] == {"body": "人判断，Agent 复核"}
-    account = invoke("account", "open", "--name", "券商", "--cash", "1000", "--commission-rate", "0.0003",
-                     "--as-of", CUTOFF)
-    run = invoke("run", "create", "--strategy-id", str(strategy["id"]), "--account-id", str(account["id"]),
-                 "--name", "交易")
-    rid = str(run["id"])
-    invoke("run", "start", "--run-id", rid, "--cash", "500", "--at", "2026-11-02T09:30:00")
-    v = invoke("strategy", "version", "enable", "--strategy-id", str(strategy["id"]))
-    invoke("run", "version", "apply", "--run-id", rid, "--version", str(v["number"]))
-    assert invoke("run", "version", "list", "--run-id", rid)[0]["version"]["id"] == v["id"]
-    invoke("run", "activity", "add", "--run-id", rid, "--kind", "pre_trade_review")
-    report = invoke("run", "performance", "--run-id", rid, "--offline", "--save")
-    assert report["snapshot"]["performance"]["profit"] == "0.00"

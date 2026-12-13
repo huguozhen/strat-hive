@@ -1,0 +1,164 @@
+"""Server-side management of the business MCP service, its systemd unit and agent tokens."""
+import os
+from pathlib import Path
+import subprocess
+
+import typer
+
+from strathive.core.rules import LedgerError, require
+
+Listen = typer.Option(..., "--listen", help="监听地址 IP:端口，可重复，如 127.0.0.1:8765 与 192.168.1.20:8765。")
+AllowHost = typer.Option([], help="额外允许的 Host 头，如 hive.lan:8765。")
+AllowNetwork = typer.Option([], help="只接受这些来源网段（本机回环始终允许），如 192.168.1.0/24，可重复。")
+NoLedger = typer.Option(False, "--no-ledger", help="只提供行情工具，不打开账本。")
+
+
+def serve_arguments(listen, allow_host, allow_network, no_ledger=False):
+    from strathive.remote.runtime import networks, parse_listen
+
+    for value in listen:
+        parse_listen(value)
+    networks(allow_network)
+    return ([arg for value in listen for arg in ("--listen", value)]
+            + [arg for value in allow_host for arg in ("--allow-host", value)]
+            + [arg for value in allow_network for arg in ("--allow-network", value)]
+            + (["--no-ledger"] if no_ledger else []))
+
+
+def write_token(path, token, *, replace):
+    """Owner-only file; a new agent never overwrites an existing file, a rotation replaces it atomically."""
+    path = Path(path).expanduser()
+    require(path.parent.is_dir(), f"directory does not exist: {path.parent}", "not_found")
+    require(replace or not path.exists(), f"token file already exists: {path}", "already_exists")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(token + "\n")
+    os.replace(temporary, path)
+    return str(path)
+
+
+def install(root, output):
+    remote = typer.Typer(help="运行业务 MCP 服务并管理 Agent 访问令牌。", no_args_is_help=True)
+    agent = typer.Typer(help="签发、调整和撤销 Agent 授权。", no_args_is_help=True)
+    service = typer.Typer(help="把 MCP 服务注册为 systemd 用户服务。", no_args_is_help=True)
+    root.add_typer(remote, name="remote")
+    remote.add_typer(agent, name="agent")
+    remote.add_typer(service, name="service")
+
+    @remote.command("serve", help="在给定地址提供 http://<地址>/mcp；同一进程服务全部地址，是账本唯一的业务写入者。")
+    def serve(ctx: typer.Context, listen: list[str] = Listen, allow_host: list[str] = AllowHost,
+              allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger):
+        from strathive.remote.server import serve as run
+
+        serve_arguments(listen, allow_host, allow_network)
+        require(no_ledger or ctx.obj.store.path.is_file(), "initialize the ledger with db init, or use --no-ledger",
+                "not_initialized")
+        run(ctx.obj.ledger, listen=listen, allowed_hosts=allow_host, networks=allow_network, ledger=not no_ledger)
+
+    @remote.command("status", help="查看运行中服务的地址、Agent 调用、最近错误与行情会话；不显示令牌。")
+    def status():
+        import httpx
+        from strathive.remote import runtime
+
+        record = runtime.current()
+        if record is None:
+            output({"running": False})
+            return
+        public = {k: v for k, v in record.items() if k != "admin_secret"}
+        host, port = runtime.parse_listen(record["listen"][0])
+        base = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+        try:
+            response = httpx.get(f"{base}/admin/status", timeout=5,
+                                 headers={"X-StratHive-Admin": record["admin_secret"]})
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            output({"running": True, **public, "reachable": False, "error": type(exc).__name__})
+            return
+        output({"running": True, "reachable": True, **response.json()})
+
+    @service.command("register", help="安装或更新服务单元，记录监听参数；保留原有的启用状态。")
+    def register(ctx: typer.Context, listen: list[str] = Listen, allow_host: list[str] = AllowHost,
+                 allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger):
+        from strathive import schedule
+
+        arguments = serve_arguments(listen, allow_host, allow_network, no_ledger)
+        require(no_ledger or ctx.obj.store.path.is_file(), "initialize the ledger with db init, or use --no-ledger",
+                "not_initialized")
+        _systemd(lambda: schedule.write_service(ctx.obj.store.path.resolve(), arguments))
+        output(_systemd(schedule.service_status))
+
+    @service.command("enable", help="启用并立即启动服务，登录后自动运行。")
+    def enable():
+        from strathive import schedule
+
+        require(schedule.service_status()["registered"], "register the service first", "not_registered")
+        _systemd(lambda: schedule.systemctl("enable", "--now", f"{schedule.SERVICE}.service", timeout=60))
+        output(_systemd(schedule.service_status))
+
+    @service.command("disable", help="停止服务并取消自动运行；进行中的调用先完成。")
+    def disable():
+        from strathive import schedule
+
+        require(schedule.service_status()["registered"], "register the service first", "not_registered")
+        _systemd(lambda: schedule.systemctl("disable", "--now", f"{schedule.SERVICE}.service", timeout=60))
+        output(_systemd(schedule.service_status))
+
+    @service.command("status", help="查看服务单元的注册、启用与运行状态。")
+    def service_status():
+        from strathive import schedule
+
+        output(_systemd(schedule.service_status))
+
+    @agent.command("grant", help="创建 Agent 或替换其授权；签发令牌（新 Agent 或 --rotate）时写入 --token-file，不在终端显示。")
+    def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
+              grants: list[str] = typer.Option(..., "--grant", help="授权组，可重复。"),
+              run: list[int] = typer.Option([], "--run", help="可访问的实践 ID，可重复。"),
+              account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
+              strategy: list[int] = typer.Option([], "--strategy", help="可修改和发布版本的策略 ID，可重复。"),
+              all_objects: bool = typer.Option(False, help="授权本部署全部账户和实践。"),
+              rotate: bool = typer.Option(False, help="签发新令牌，旧令牌立即失效。"),
+              token_file: Path | None = typer.Option(None, help="写入新令牌的文件，权限 600。")):
+        from strathive.remote import access
+
+        config = access.load()
+        issuing = rotate or name not in config.get("agents", {})
+        require(not issuing or token_file is not None, "issuing a token needs --token-file PATH")
+        written = {}
+        deliver = (lambda token: written.update(token_file=write_token(token_file, token, replace=rotate))) \
+            if issuing else None
+        access.grant(config, name, grants, runs=run, accounts=account, strategies=strategy, all_objects=all_objects,
+                     rotate=rotate,
+                     deliver=deliver)
+        output({"agent": name, **_public(config["agents"][name]), "token_issued": issuing, **written})
+
+    @agent.command("list", help="列出 Agent 及授权，不显示令牌。")
+    def listing():
+        from strathive.remote import access
+
+        output([{"agent": name, **_public(entry)} for name, entry in sorted(access.load().get("agents", {}).items())])
+
+    @agent.command("revoke", help="撤销 Agent，其令牌立即失效。")
+    def revoke(name: str = typer.Argument(...)):
+        from strathive.remote import access
+
+        access.revoke(access.load(), name)
+        output({"agent": name, "revoked": True})
+
+    @agent.command("grants", help="列出授权组及其包含的业务工具。")
+    def grants_help():
+        from strathive.remote.access import GRANTS
+
+        output({name: sorted(tools) for name, tools in GRANTS.items()})
+
+
+def _systemd(call):
+    try:
+        return call()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LedgerError("systemd_unavailable", f"systemd 用户会话不可用或命令失败：{type(exc).__name__}") from exc
+
+
+def _public(entry):
+    return {"strategies": [], **{key: entry[key] for key in ("grants", "runs", "accounts", "strategies", "all_objects")
+                                 if key in entry}}

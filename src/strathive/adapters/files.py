@@ -1,6 +1,7 @@
 """Normalized files accepted by the local CLI."""
 
 import csv
+import io
 import json
 import re
 from decimal import Decimal
@@ -42,23 +43,32 @@ def catalog_file(path=CATALOG):
 
 def broker_csv(path):
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        fields = {"type", "cash", "security", "quantity", "unit_cost"}
-        require(set(reader.fieldnames or ()) == fields, "invalid broker CSV header")
-        cash = None
-        positions = []
-        for row in reader:
-            require(all(row.get(field) is not None for field in fields) and None not in row,
-                    "invalid broker CSV row")
-            if row["type"] == "cash":
-                require(cash is None and bool(row["cash"]) and not any(
-                    row[field] for field in ("security", "quantity", "unit_cost")), "invalid broker cash row")
-                cash = row["cash"]
-            elif row["type"] == "position":
-                require(not row["cash"] and bool(row["security"]) and bool(row["quantity"]),
-                        "invalid broker position row")
-                positions.append({field: row[field] for field in ("security", "quantity", "unit_cost")})
-            else:
-                raise LedgerError("invalid_input", "broker row type must be cash or position")
-        require(cash is not None, "broker CSV requires one cash row")
-        return cash, positions
+        return broker_rows(stream)
+
+
+def broker_text(text):
+    require(isinstance(text, str), "broker CSV must be text")
+    return broker_rows(io.StringIO(text.removeprefix("\ufeff"), newline=""))
+
+
+def broker_rows(stream):
+    reader = csv.DictReader(stream)
+    fields = {"type", "cash", "security", "quantity", "unit_cost"}
+    require(set(reader.fieldnames or ()) == fields, "invalid broker CSV header")
+    cash = None
+    positions = []
+    for row in reader:
+        require(all(row.get(field) is not None for field in fields) and None not in row,
+                "invalid broker CSV row")
+        if row["type"] == "cash":
+            require(cash is None and bool(row["cash"]) and not any(
+                row[field] for field in ("security", "quantity", "unit_cost")), "invalid broker cash row")
+            cash = row["cash"]
+        elif row["type"] == "position":
+            require(not row["cash"] and bool(row["security"]) and bool(row["quantity"]),
+                    "invalid broker position row")
+            positions.append({field: row[field] for field in ("security", "quantity", "unit_cost")})
+        else:
+            raise LedgerError("invalid_input", "broker row type must be cash or position")
+    require(cash is not None, "broker CSV requires one cash row")
+    return cash, positions

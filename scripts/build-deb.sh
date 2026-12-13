@@ -34,7 +34,7 @@ uv pip install --python "$bundled" --target "$target" --no-deps "$work/wheels/"*
 find "$runtime/bin" -maxdepth 1 -type f ! -name python3.14 -delete
 find "$runtime/bin" -xtype l -delete
 rm -rf "$target/bin"
-cp -r skills/strathive "$stage/usr/share/strathive/skills/"
+cp -r skills/strathive skills/strathive-admin "$stage/usr/share/strathive/skills/"
 # The main package carries only trusted artifact metadata, not the heavy wheel bundle.
 if [[ -f dist/history-component.json ]]; then
     install -Dm644 dist/history-component.json "$target/strathive/resources/history/component.json"

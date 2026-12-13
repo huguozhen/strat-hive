@@ -1,0 +1,7 @@
+[Unit]
+Description=StratHive history index levels
+
+[Service]
+Type=oneshot
+ExecStart=@COMMAND@ data history run indices --scheduled
+TimeoutStartSec=@TIMEOUT@

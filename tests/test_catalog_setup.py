@@ -92,8 +92,9 @@ def test_setup_creates_custom_ledger_and_reopens_it(monkeypatch, tmp_path):
     result = runner.invoke(app, ["setup"], input=f"2\n{directory}\n2\nn\n")
     assert result.exit_code == 0, result.output
     assert "其他存储介质" in result.output and "09:15" in result.output
-    assert "https://github.com/huguozhen/strat-hive/tree/v9.8.7/skills/strathive" in result.output
-    assert "/usr/share/strathive/skills/strathive" in result.output
+    assert "https://github.com/huguozhen/strat-hive/tree/v9.8.7/skills/strathive-admin" in result.output
+    assert "/usr/share/strathive/skills/strathive-admin" in result.output
+    assert "https://github.com/huguozhen/strat-hive/tree/v9.8.7/skills/strathive（" in result.output
     path = directory / "ledger.sqlite3"
     assert settings.ledger_path() == path
     assert settings.settings()["source"] == "public"

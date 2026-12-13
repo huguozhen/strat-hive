@@ -1,0 +1,10 @@
+[Unit]
+Description=StratHive index levels update (Beijing time)
+
+[Timer]
+OnCalendar=*-*-* @AT@:00 Asia/Shanghai
+Persistent=true
+Unit=strathive-history-indices.service
+
+[Install]
+WantedBy=timers.target
