@@ -50,7 +50,7 @@
 
 ## 指数日线
 
-`data history run indices` 按最新交易所基金目录收集 ETF 跟踪的指数，并加上主流指数，补齐到最近一个已收盘交易日。首次从 2016 年起回补，约 400 多个指数，耗时数分钟。来源如下：
+`data history run indices` 按最新交易所基金目录收集 ETF 跟踪的指数，并加上主流指数，补齐到最近一个已收盘交易日。首次从 2016 年起回补，约 400 多个指数，受官网限速影响需要两三天补完。来源如下：
 - 交易所代码（`SH.000xxx`、`SZ.399xxx`）走 BaoStock；BaoStock 没有的，改由中证或国证官网补。
 - 只有指数公司发布的指数：中证（`CSI.xxxxxx`）走 csindex.com.cn，国证（`CNI.xxxxxx`）走 cnindex.com.cn。
 
