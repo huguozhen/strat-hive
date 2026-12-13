@@ -113,7 +113,9 @@ def test(config, name, send=None):
 
 def http_send(url, body, headers):
     import httpx
-    return httpx.post(url, content=body, headers=headers, timeout=10, follow_redirects=False).status_code
+    # Pushes stay on this machine or the private network: no proxy from the environment, no redirects.
+    return httpx.post(url, content=body, headers=headers, timeout=10, follow_redirects=False,
+                      trust_env=False).status_code
 
 
 def visible_runs(tx, principal):

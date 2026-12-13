@@ -1,6 +1,6 @@
 ---
 name: strathive-admin
-description: Operate a StratHive service machine with its administration CLI — installation and setup, ledger initialization, backup and restore, the security catalog, data sources and diagnostics, the optional history component and its synchronization, systemd schedules, and the business MCP service with its agent tokens. Not for business records, which agents handle over MCP.
+description: Operate a StratHive service machine with its administration CLI — installation and setup, ledger initialization, backup and restore, the security catalog, data sources and diagnostics, the optional history component and its synchronization, systemd schedules, and the business MCP service with its agent tokens, roles and instruction push to the steward. Not for business records, which agents handle over MCP.
 ---
 
 1. Run on the service machine. Check each command with `strathive … --help`, rely on its JSON envelope and exit code, and report a version mismatch if a required command is absent. Business work (accounts, runs, trades, reviews) is not available here; it goes through the StratHive MCP tools of a strategy agent.

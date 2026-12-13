@@ -37,7 +37,11 @@
  "valid_from": "2026-12-07T09:30:00+08:00", "valid_until": "2026-12-07T15:00:00+08:00"}
 ```
 
-调整价量或有效期用 `instruction_revise`，之后需重新批准。已批准的指令在实践暂停后，要用 `instruction_transition(action="reconfirm")` 重新确认。券商成交后用 `trade_record` 并带 `instruction_id` 入账，录入真实的价格、数量和成交时间。
+指令提交即生效，状态依次为 `pending`（待执行）、`executing`（已有成交）、`completed`（完结）；也可能结束于 `rejected`（用户不做）、`cancelled`（撤回）或 `expired`（到期）。实践暂停期间指令暂停执行，恢复后自动恢复有效，期间的成交会标为越权偏离。
+
+- 调整价量或有效期用 `instruction_revise`，立即生效，用户会收到修改通知。
+- 券商成交后用 `trade_record` 并带 `instruction_id` 入账，录入真实的价格、数量和成交时间。累计成交达到 `quantity_max` 时自动完结；已达到 `quantity_min` 但不再继续时，用 `instruction_transition(action="complete")`。
+- 指令的每次变化都会写入事件流，用 `event_feed(after=...)` 按游标读取，见[角色与指令闭环](roles.md)。
 
 ## 活动、监督与复盘
 
