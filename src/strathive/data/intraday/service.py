@@ -21,8 +21,14 @@ MAX_BAR_SYMBOLS = 20
 LATE_SECONDS = 120
 
 
+class Flight:
+    def __init__(self):
+        self.event = threading.Event()
+        self.errors = []
+
+
 class Flights:
-    """Concurrent identical cold reads share one upstream call."""
+    """Concurrent identical cold reads share one upstream call; the callers that waited get its source errors."""
     def __init__(self):
         self.lock = threading.Lock()
         self.running = {}
@@ -30,15 +36,25 @@ class Flights:
     def claim(self, keys):
         with self.lock:
             mine = [k for k in keys if k not in self.running]
-            theirs = [self.running[k] for k in keys if k in self.running]
+            theirs = [(k, self.running[k]) for k in keys if k in self.running]
             for key in mine:
-                self.running[key] = threading.Event()
+                self.running[key] = Flight()
         return mine, theirs
 
-    def release(self, keys):
+    def release(self, keys, errors):
         with self.lock:
             for key in keys:
-                self.running.pop(key).set()
+                flight = self.running.pop(key)
+                flight.errors = list(errors.get(key[1], ()))
+                flight.event.set()
+
+    def wait(self, theirs, timeout, errors):
+        """Wait for the calls this one joined, adding their failures, or a timeout, to errors."""
+        for key, flight in theirs:
+            if flight.event.wait(timeout):
+                errors.setdefault(key[1], []).extend(flight.errors)
+            else:
+                errors.setdefault(key[1], []).append({"source": "shared_read", "code": "timeout"})
 
 
 class Intraday:
@@ -164,10 +180,9 @@ class Intraday:
                                not in ("current", "market_paused")]
                 refreshed = {key[1] for key in mine}
             finally:
-                self.flights.release(mine)
-            for event in theirs:
-                event.wait(self.timeout)
-                self.stats["merged_cold_reads"] += 1
+                self.flights.release(mine, errors)
+            self.flights.wait(theirs, self.timeout, errors)
+            self.stats["merged_cold_reads"] += len(theirs)
             # Fetching or waiting took time: judge every frame, age and served_at against the clock now.
             now = self.clock()
             since = clock.last_trading_moment(now, sessions)
@@ -225,7 +240,10 @@ class Intraday:
         return periods, minutes
 
     def _fill(self, symbols, session, needed):
-        """Ask sources only for the span of minutes still missing, symbol by symbol coalesced."""
+        """Ask sources only for the span of minutes still missing, symbol by symbol coalesced.
+
+        Returns source errors per symbol and the symbols read by waiting on another caller's call, whose span
+        may not have covered this caller's gaps: their gaps are not evidence of minutes that will never come."""
         errors = {}
         mine, theirs = self.flights.claim([("bars", s, session) for s in symbols])
         try:
@@ -247,11 +265,10 @@ class Intraday:
                             errors.setdefault(s, []).append({"source": adapter.name, "code": exc.code})
                 pending = {s: [m for m in gap if m not in self.cache.closed_bars(s, session)] for s, gap in pending.items()}
         finally:
-            self.flights.release(mine)
-        for event in theirs:
-            event.wait(self.timeout)
-            self.stats["merged_cold_reads"] += 1
-        return errors
+            self.flights.release(mine, errors)
+        self.flights.wait(theirs, self.timeout, errors)
+        self.stats["merged_cold_reads"] += len(theirs)
+        return errors, {key[1] for key, _ in theirs}
 
     def bars(self, symbols, *, session_date=None, period="1m", last=None, start=None, end=None,
              include_forming=False, after=None):
@@ -290,8 +307,9 @@ class Intraday:
                 opened = datetime.fromisoformat(bucket) - timedelta(minutes=5)
                 wanted |= {m for m in clock.closed_minutes(session, now) if datetime.fromisoformat(m) > opened}
         before = {s: wanted - self.cache.closed_bars(s, session).keys() for s in symbols}
-        errors = self._fill([s for s, gap in before.items() if gap], session, {s: sorted(gap) for s, gap in before.items()}) \
-            if any(before.values()) else {}
+        errors, joined = self._fill([s for s, gap in before.items() if gap], session,
+                                    {s: sorted(gap) for s, gap in before.items()}) \
+            if any(before.values()) else ({}, set())
         results = []
         for s in symbols:
             everything = self.cache.bars_for(s, session)
@@ -307,7 +325,7 @@ class Intraday:
                 if bar is not None:
                     output.append(bar)
             extra = [b for e, b in sorted(cached.items()) if not b["in_session"] and datetime.fromisoformat(e) <= now]
-            next_after = self._next_after(output, periods, now, after, settled=not errors.get(s))
+            next_after = self._next_after(output, periods, now, after, settled=not errors.get(s) and s not in joined)
             self.stats["bar_hits" if not before[s] else "bar_partial" if len(before[s]) < len(wanted) else "bar_misses"] += 1
             results.append({"symbol": s, "bars": output, "outside_session_bars": extra,
                             "coverage": {"expected_minutes": len(minutes), "present_minutes": len(rows),

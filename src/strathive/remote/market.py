@@ -140,8 +140,8 @@ class MarketTools:
                       include_forming: bool = False, after: str | None = None):
         """Closed unadjusted minute bars of one session (default today, last 5); start/end are HH:MM bar starts.
         Coverage lists missing minutes; nothing is filled with earlier prices. For polling, pass each security's
-        next_after as after to get only the bars closed since; with several securities pass the earliest of
-        their next_after and drop bars already seen by interval_end. An after from an earlier session returns
+        next_after as after to get only the bars closed since, one security per call so each keeps its own
+        position; drop bars already seen by interval_end, since a late bar can follow ones already returned. An after from an earlier session returns
         today from the open. next_after stops before a gap a late source may still fill and moves past gaps
         older than two minutes, which are reported once in coverage."""
         market = self._market()

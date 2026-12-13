@@ -11,7 +11,7 @@
 - 盘口约 3 秒一帧，轮询间隔取 3 秒左右即可，更快没有收益。每个 Agent 每分钟最多调用 600 次（运维可调整），MCP 与 HTTP 合计，超出返回 `rate_limited`。
 - 增量读取：
   - 盘口：把上次结果的 `seq` 和 `epoch` 作为 `changed_since`、`epoch` 传回，只返回有新帧或不可用的证券，其余列在 `unchanged`。`resync` 为 true 说明服务重启过，本次已返回全部证券。同一帧可能重复出现，按证券比较 `seq` 去重。
-  - 分钟：把上次结果的 `next_after` 作为 `after` 传回，只返回此后收完的 K 线。多只证券取各自 `next_after` 中最早的一个，用已处理的 `interval_end` 集合去重，不要只记最大值：遇到缺口时游标停在缺口前，之后的 K 线会再次返回，晚到的那根补回时可能排在已处理的 K 线之后。回源失败时游标不越过任何缺口。新交易日照传昨天的值即可，会从开盘返回。晚到超过两分钟的缺口会在 `coverage.missing_starts` 报告一次后越过。
+  - 分钟：把上次结果的 `next_after` 作为 `after` 传回，只返回此后收完的 K 线。每只证券各自保存 `next_after`、各自调用；不要把多只证券合成一个位置，否则尚无 K 线的证券会漏掉首根。用已处理的 `interval_end` 集合去重，不要只记最大值：遇到缺口时游标停在缺口前，之后的 K 线会再次返回，晚到的那根补回时可能排在已处理的 K 线之后。回源失败时游标不越过任何缺口。新交易日照传昨天的值即可，会从开盘返回。晚到超过两分钟的缺口会在 `coverage.missing_starts` 报告一次后越过。
 - 错误体是 `{"error": {"code", "message", "retryable"}}`。`retryable` 为 true（`busy`、`rate_limited`）时退避重试；其余错误不要重试，应报告。`stale`、`unavailable` 的盘口不当作实时价，只能引用 `last_observation` 及其时间。
 
 ## Python 范例
@@ -42,7 +42,9 @@ watch = call("market_watch_set", watch_id="breakout", request_id=f"watch-{time.s
 
 book = call("market_snapshot", securities=securities)
 seq, epoch = book["seq"], book["epoch"]
-after, seen = None, {}  # 证券 -> 已处理的 interval_end 集合
+opening = time.strftime("%Y-%m-%dT09:00:00+08:00")
+after = {s: opening for s in securities}  # 每只证券各自的续读位置，首轮从当日开盘读起
+seen = {s: set() for s in securities}     # 每只证券已处理的 interval_end
 while True:
     book = call("market_snapshot", securities=securities, changed_since=seq, epoch=epoch)
     seq, epoch = book["seq"], book["epoch"]
@@ -51,14 +53,13 @@ while True:
             continue  # 数据不足，不据此判断
         frame = row["snapshot"]
         ...  # 用 frame["last"]、frame["bids"]、frame["as_of"] 做判断
-    bars = call("intraday_bars", securities=securities, **({"after": after} if after else {"last": 5}))
-    for row in bars["results"]:
-        done = seen.setdefault(row["symbol"], set())
+    for security in securities:
+        row = call("intraday_bars", securities=[security], after=after[security])["results"][0]
         for bar in row["bars"]:
-            if bar["interval_end"] not in done:  # 晚到的 K 线可能排在已处理的之后，不能只比最大值
-                done.add(bar["interval_end"])
+            if bar["interval_end"] not in seen[security]:  # 晚到的 K 线可能排在已处理的之后，不能只比最大值
+                seen[security].add(bar["interval_end"])
                 ...  # 新收的一根 K 线
-    after = min((r["next_after"] for r in bars["results"] if r["next_after"]), default=after)
+        after[security] = row["next_after"] or after[security]  # 还没有 K 线时保留原位置
     time.sleep(3)
 ```
 
