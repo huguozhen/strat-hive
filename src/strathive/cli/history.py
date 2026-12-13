@@ -176,7 +176,8 @@ def install(data, output):
             result = History().index_sync(scheduled=scheduled)
             output(result)
             # A fetch failure fails the timer too; sessions a publisher has not printed yet fail manual runs only.
-            if result.get('failed') or not result['complete'] and not scheduled:
+            # Indices deferred by a publisher's per-run cap are planned and fail neither.
+            if result.get('failed') or not result['complete'] and not scheduled and not result.get('deferred'):
                 raise typer.Exit(1)
             return
         result = History().call('run_daily', request={'job': job, 'session': session,
