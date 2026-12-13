@@ -140,6 +140,8 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 ## 升级与回滚
 
+v0.4.0 取消了指令批准：指令提交即生效，账本迁移到 0007（新增事件与推送记录表）。授权组 `run_write`、`instruction_approve` 已删除，使用这两个授权组的 Agent 令牌会被拒绝，升级后需要用 `--role steward` 或 `--role strategy` 重新签发（`--rotate` 可省略，令牌不变）。没有关联指令的成交须填写理由。迁移不可逆，回滚到 v0.3.0 前须用升级前的备份恢复。
+
 v0.3.0 移除了业务 CLI。依赖 `strathive account …`、`trade …` 等命令的脚本需要在升级前改为 MCP 客户端；账本结构不变，回滚到 v0.2.9 后可继续使用同一账本。
 
 升级前执行 `systemctl --user stop strathive-security-sync.timer strathive-security-sync.service` 并备份账本。安装新版后运行 `strathive setup`，打开现有账本并重新启用每日同步。回滚时用 `sudo apt install --allow-downgrades ./strathive_<旧版本>_amd64.deb`，如需恢复迁移前状态，使用相应备份恢复到新文件。
