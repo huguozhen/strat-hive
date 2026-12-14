@@ -87,6 +87,25 @@ class Market:
                              f"use history_bars for {', '.join(outside)}")
         return symbols
 
+    def available(self, securities, *, realtime=False):
+        """Resolve each read independently; an unknown code cannot discard its neighbours."""
+        require(isinstance(securities, list) and bool(securities), "give at least one security")
+        require(len(securities) <= 100, "at most 100 securities per request")
+        symbols, unsupported = [], []
+        for security in securities:
+            try:
+                resolved = self.realtime([security]) if realtime else self.tradable([security])
+                symbols.extend(s for s in resolved if s not in symbols)
+            except LedgerError as exc:
+                # Keep existing input errors for indices / unsupported realtime
+                # series. Only an unresolved security becomes a per-item failure.
+                if exc.code != 'not_found':
+                    raise
+                unsupported.append({'security': security, 'code': exc.code, 'message': str(exc)})
+        if not symbols:
+            raise LedgerError(unsupported[0]['code'], unsupported[0]['message'])
+        return symbols, unsupported
+
 
 class MarketTools:
     ledger = True  # False on a market-only deployment
@@ -106,7 +125,8 @@ class MarketTools:
         return self._market().lookup(query)
 
     def data_capabilities(self):
-        """What this deployment can serve: sources, depth, periods, limits, freshness and watch load."""
+        """Sources, depth, periods, limits, freshness, watches, catalog board counts and sync health.
+        Board counts describe directory coverage only; they are not an account entitlement model."""
         market = self._market()
         history = market.history.status() if market.history is not None else {"enabled": False}
         result = {"ledger": self.ledger, "intraday_sources": market.intraday.capabilities(),
@@ -118,6 +138,7 @@ class MarketTools:
                               "(SH/SZ exchange codes, CSI.xxxxxx, CNI.xxxxxx); see security_lookup"},
                   "merged_bars": {"periods": ["1d", "1w", "1mo", "1q", "1m", "5m"], "max_securities": 20},
                   "calendar_verified": market.intraday.sessions(market.intraday.clock())[1]}
+        result['catalog'] = market.data.catalog_coverage()
         if market.watches is not None:
             result["watch_limits"] = {"per_agent": market.watches.per_agent, "capacity": market.watches.capacity}
         if market.collector is not None:
@@ -130,10 +151,14 @@ class MarketTools:
         last observation and reasons. Frames carry seq; the result carries epoch and the seq high-water mark.
         For polling, pass the previous result's seq as changed_since with its epoch: only securities with a
         newer frame or no usable one return, the rest are listed in unchanged. resync=true (the service
-        restarted) means everything was returned; a frame may repeat, compare seq per security."""
+        restarted) means everything was returned; a frame may repeat, compare seq per security.
+        Mixed batches return valid securities and list unresolved inputs in unsupported; if all are unknown,
+        not_found is returned. Directory absence alone is not proof of missing account permission."""
         market = self._market()
-        return market.intraday.snapshot(market.realtime(securities), depth=depth, max_age_seconds=max_age_seconds,
-                                        changed_since=changed_since, epoch=epoch)
+        symbols, unsupported = market.available(securities, realtime=True)
+        result = market.intraday.snapshot(symbols, depth=depth, max_age_seconds=max_age_seconds,
+                                         changed_since=changed_since, epoch=epoch)
+        return {**result, 'unsupported': unsupported}
 
     def intraday_bars(self, securities: list[str], period: Literal["1m", "5m"] = "1m", session_date: str | None = None,
                       last: int | None = None, start: str | None = None, end: str | None = None,
@@ -254,9 +279,11 @@ class MarketTools:
         return state
 
     def reference_quote(self, securities: list[str], offline: bool = False):
-        """Valuation price per security; may degrade to an older price or the last close, always labelled."""
+        """Valuation prices, possibly degraded; age_seconds is elapsed age, stale_days counts calendar days
+        since session_date. Unresolved inputs in a mixed batch are listed in unsupported; all-unknown is not_found."""
         market = self._market()
-        return market.data.quotes(market.tradable(securities), offline=offline)
+        symbols, unsupported = market.available(securities)
+        return {**market.data.quotes(symbols, offline=offline), 'unsupported': unsupported}
 
     def market_calendar(self, market: Literal["SH", "SZ"] = "SH", start: str | None = None, end: str | None = None):
         """Trading days (YYYY-MM-DD, inclusive bounds) from the configured calendar source."""
@@ -273,7 +300,10 @@ class MarketTools:
     def market_watch_set(self, watch_id: str, items: list[dict], request_id: str, expires_at: str | None = None,
                          expected_revision: int | None = None, run_id: int | None = None):
         """Create, replace or (with items=[]) release one of your watch lists. items: [{security, kinds:
-        ["snapshot", "1m"]}]. Defaults to expiring at today's close; pass expected_revision to replace."""
+        ["snapshot", "1m"]}]. Defaults to expiring at today's close; pass expected_revision to replace.
+        A known native subscription denial rejects a new write. Query errors do not establish subscription access.
+        Otherwise pending_first_frame acknowledges
+        registration only: inspect market_watch_status for source permission_denied or source_error."""
         market = self._market()
         require(market.watches is not None, "watches are not enabled on this service", "source_unavailable")
         if run_id is not None:
@@ -285,15 +315,27 @@ class MarketTools:
         for item in items:
             require(isinstance(item, dict) and "security" in item, "each item needs a security")
             resolved.append({"symbol": market.realtime([item["security"]])[0], "kinds": item.get("kinds")})
+        def validate_access(items):
+            # The registry checks idempotent retries first. A newly observed
+            # source failure must not change an earlier write's receipt.
+            for item in items:
+                for kind in item['kinds']:
+                    denied = [e for e in market.intraday.errors_for(item['symbol'], kind)
+                              if e['code'] == 'market_permission_denied']
+                    if denied:
+                        raise LedgerError('market_permission_denied',
+                                          f"银河账号无 {item['symbol']} 的 {kind} 数据权限（SDK -95）。")
         now = market.intraday.clock()
         close = market.intraday.next_close(now) if expires_at is None else None
         return market.watches.set(self.principal.name, watch_id, resolved, request_id=request_id,
                                   now=now, expires_at=expires_at,
                                   default_expires_at=close.isoformat() if close is not None else None,
-                                  expected_revision=expected_revision, run_id=run_id)
+                                  expected_revision=expected_revision, run_id=run_id, validate=validate_access)
 
     def market_watch_status(self, watch_id: str | None = None):
-        """Your live watch lists with first-frame time and minute coverage per item."""
+        """Live watches with first-frame time, minute coverage and explicit source errors per item/kind.
+        permission_denied is a native -95 rejection; source_error includes other native failures.
+        pending_first_frame alone does not establish whether the broker has granted permission."""
         market = self._market()
         require(market.watches is not None, "watches are not enabled on this service", "source_unavailable")
         now = market.intraday.clock()

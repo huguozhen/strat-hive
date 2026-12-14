@@ -219,6 +219,21 @@ def test_shared_upstream_follows_the_union_of_live_watches(tmp_path):
     assert push.subscribed[-1] == {"snapshot": [], "1m": []}
 
 
+def test_collector_stops_before_starting_another_minute_batch(tmp_path, monkeypatch):
+    clock = Clock('10:00:05')
+    watches = registry(tmp_path, per_agent=100)
+    items = [{'symbol': f'SZ.{i:06d}', 'kinds': ['1m']} for i in range(40)]
+    watches.set('A', 'w', items, request_id='r', now=clock())
+    collector = Collector(service(clock, Pusher(clock)), watches)
+    batches = []
+    def stopping_read(call, symbols, **kwargs):
+        batches.append(symbols)
+        collector._stop.set()
+    monkeypatch.setattr(collector, '_quiet', stopping_read)
+    collector.tick()
+    assert len(batches) == 1
+
+
 def test_watch_replay_conflict_revision_and_quota(tmp_path):
     clock = Clock("10:00:00")
     watches = registry(tmp_path, per_agent=2, capacity={"snapshot": 2})

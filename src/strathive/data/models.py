@@ -4,6 +4,13 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 
+class SourceRows(list):
+    """A partial source result with errors attributed to individual securities."""
+    def __init__(self, rows=(), errors=()):
+        super().__init__(rows)
+        self.errors = list(errors)
+
+
 @dataclass(frozen=True)
 class Price:
     symbol: str

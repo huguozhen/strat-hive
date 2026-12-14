@@ -10,7 +10,8 @@ Restart=on-failure
 RestartSec=5
 # SIGTERM: stop accepting, let running calls finish; uvicorn waits up to 20 s before closing streams.
 KillSignal=SIGTERM
-TimeoutStopSec=40
+# Also drain a 115 s local SDK request and the collector's current bounded reads before logout.
+TimeoutStopSec=210
 
 [Install]
 WantedBy=default.target

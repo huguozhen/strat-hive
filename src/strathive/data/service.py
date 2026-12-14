@@ -36,7 +36,21 @@ class Data:
 
     def status(self):
         return {"selection": self.config.get("selection", {}),
-                "providers": list(self.providers), "cache": str(self.cache.path), "history": History().status()}
+                "providers": list(self.providers), "cache": str(self.cache.path), "history": History().status(),
+                "catalog": self.catalog_coverage()}
+
+    def catalog_coverage(self):
+        from collections import Counter
+        from .indices import board
+        counts = Counter(board(row['symbol'], row['kind']) for row in self.catalog.find(active=True))
+        sources = self.config.get('selection', {}).get('reference', [])
+        syncs = [self.catalog.status(source) for source in sources]
+        for status in syncs:
+            status['status'] = 'failed' if status['error'] else 'ok' if status['succeeded_at'] else 'never_synced'
+        return {'boards': {b: {'count': counts[b], 'covered': bool(counts[b])}
+                           for b in ('main', 'chinext', 'star')},
+                'sync': syncs,
+                'note': '目录覆盖不代表行情或交易权限；缺少某板块不能据此判定账号未授权。'}
 
     def instruments(self, query):
         from strathive.core.ledger import resolve
@@ -68,7 +82,7 @@ class Data:
         return available[-1]
 
     def _fetch(self, capability, symbols, session_date=None):
-        found, errors = {}, {}
+        found, errors, issues = {}, {}, {}
         for name, provider in self._sources(capability):
             pending = sorted(set(symbols) - found.keys())
             if not pending:
@@ -76,6 +90,8 @@ class Data:
             try:
                 method = provider.quotes if capability == "quote" else provider.close_prices
                 rows = method(pending) if capability == "quote" else method(pending, session_date)
+                for error in getattr(rows, 'errors', []):
+                    issues.setdefault(error['symbol'], []).append(error)
                 for row in rows:
                     try:
                         price = Price(**row)
@@ -96,7 +112,7 @@ class Data:
                         continue
             except (LedgerError, ValueError, TypeError, AttributeError) as exc:
                 errors[name] = exc.code if isinstance(exc, LedgerError) else "unsupported_capability" if isinstance(exc, AttributeError) else "invalid_market_data"
-        return found, errors
+        return found, errors, issues
 
     def close_prices(self, symbols, session_date):
         symbols = sorted(set(symbols))
@@ -105,10 +121,10 @@ class Data:
             candidates = [p for p in self.cache.find(symbol, "close") if p.session_date == session_date]
             if candidates:
                 prices[symbol] = max(candidates, key=lambda p: p.retrieved_at)
-        fetched, errors = self._fetch("close", set(symbols) - prices.keys(), session_date)
+        fetched, errors, issues = self._fetch("close", set(symbols) - prices.keys(), session_date)
         prices.update(fetched)
         return {"prices": {s: p.to_dict() for s, p in prices.items()}, "errors": errors,
-                "missing": sorted(set(symbols) - prices.keys())}
+                "missing": sorted(set(symbols) - prices.keys()), 'errors_by_symbol': issues}
 
     def _close_snapshot(self, symbols, now):
         config = self.config.get('history')
@@ -142,7 +158,7 @@ class Data:
         require(not (refresh and offline), "--refresh 与 --offline 不能同时使用。")
         symbols = sorted(set(symbols))
         now = self.clock()
-        prices, errors = {}, {}
+        prices, errors, issues = {}, {}, {}
         for symbol in symbols:
             candidates = self.cache.find(symbol, "last")
             if candidates:
@@ -153,7 +169,7 @@ class Data:
         snapshots = self._close_snapshot(set(symbols), now)
         if not offline:
             pending = set(symbols) - prices.keys()
-            fetched, errors = self._fetch("quote", pending if refresh else pending - snapshots.keys())
+            fetched, errors, issues = self._fetch("quote", pending if refresh else pending - snapshots.keys())
             prices.update(fetched)
         for security, snapshot in snapshots.items():
             previous = prices.get(security)
@@ -173,7 +189,13 @@ class Data:
                 except (LedgerError, ValueError):
                     pass
             if target:
-                close_fallback = self.close_prices(missing, target)["prices"]
+                closing = self.close_prices(missing, target)
+                close_fallback = closing['prices']
+                for symbol, failures in closing['errors_by_symbol'].items():
+                    issues.setdefault(symbol, []).extend(failures)
+        # Queries can return a snapshot newer than the clock read before the
+        # request. Judge its age at response time, not before fetching it.
+        now = self.clock()
         result = {}
         for symbol in symbols:
             p = prices.get(symbol)
@@ -188,7 +210,11 @@ class Data:
             age = (now - datetime.fromisoformat(p.as_of)).total_seconds() if p.as_of else None
             freshness = "unknown" if age is None else "current" if p.kind == "last" and 0 <= age <= 300 else "stale"
             result[symbol] = {**p.to_dict(), "freshness": freshness,
-                              "degraded": freshness != "current", "errors": errors}
+                              "degraded": freshness != "current", "errors": errors,
+                              "age_seconds": max(0, int(age)) if age is not None else None,
+                              "stale_days": max(0, (now.astimezone(SHANGHAI).date() -
+                                                    datetime.fromisoformat(p.session_date).date()).days)}
             if p.provider == 'sina_snapshot':
                 result[symbol]['quote_stage'] = 'closed'
-        return {"prices": result, "missing": sorted(set(symbols) - result.keys()), "errors": errors}
+        return {"prices": result, "missing": sorted(set(symbols) - result.keys()), "errors": errors,
+                'errors_by_symbol': issues}
