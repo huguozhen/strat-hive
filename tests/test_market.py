@@ -161,32 +161,27 @@ def test_future_facts_and_valuation_during_concurrent_change(tmp_path, monkeypat
 
 def test_galaxy_bounded_snapshot_worker_uses_exchange_timestamp(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    import os
-    from strathive.sources import galaxy
-    callback = None
-    class Subscription:
-        def register(self, **kwargs):
-            assert kwargs['code_list'] == ['600000.SH']
-            def bind(function):
-                nonlocal callback
-                callback = function
-                return function
-            return bind
-        def run(self):
-            callback(SimpleNamespace(code='600000.SH', last=12.5, trade_time=NOW), 1)
-    sdk = SimpleNamespace(BaseData=lambda: object(), SubscribeData=Subscription,
-                          constant=SimpleNamespace(Period=SimpleNamespace(snapshot=SimpleNamespace(value=1))),
-                          logout=lambda _: None)
+    from strathive.sources import galaxy, galaxy_session
+    logged_out = []
+    class Frame:
+        def iterrows(self):
+            return iter([(0, {'code': '600000.SH', 'last': 12.5, 'trade_time': NOW.isoformat()})])
+    class Market:
+        def query_snapshot(self, codes, **kw):
+            assert codes == ['600000.SH']
+            return {'600000.SH': Frame()}
+    sdk = SimpleNamespace(BaseData=lambda: SimpleNamespace(get_calendar=lambda: [20261119]),
+                          MarketData=lambda days: Market(), logout=logged_out.append)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+    monkeypatch.setattr(galaxy_session, 'datetime', Clock)
     monkeypatch.setattr(galaxy, 'connect', lambda _: sdk)
-    def exited(code):
-        raise SystemExit(code)
-    monkeypatch.setattr(os, '_exit', exited)
-    result_path = tmp_path / 'quote.json'
-    with pytest.raises(SystemExit):
-        galaxy.market({'username': 'fake'}, 'quotes', ['SH.600000'], None, result_path)
-    row = json.loads(result_path.read_text())['data'][0]
+    row, = galaxy.market({'username': 'fake'}, 'quotes', ['SH.600000'], None, tmp_path / 'quote.json')
+    assert logged_out == ['fake']
     assert row['price'] == '12.5'
-    assert row['as_of'] == NOW.isoformat()
+    assert row['as_of'] == NOW.astimezone(galaxy_session.timezone(galaxy_session.timedelta(hours=8))).isoformat()
     assert row['symbol'] == 'SH.600000'
 
 

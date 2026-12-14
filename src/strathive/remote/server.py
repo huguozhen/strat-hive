@@ -24,13 +24,14 @@ from .runtime import Activity, networks as parse_networks, parse_listen, running
 
 log = logging.getLogger("strathive.remote")
 PRINCIPAL = "strathive.principal"
-RETRYABLE = {"busy", "rate_limited"}
+RETRYABLE = {"busy", "rate_limited", "source_busy"}
 RATE_PER_MINUTE = 600
 MAX_BODY = 1 << 20
 STATUS = {"invalid_input": 400, "unauthenticated": 401, "forbidden": 403, "not_found": 404,
           "request_conflict": 409, "revision_conflict": 409, "ledger_conflict": 409, "not_ready": 409,
           "quota_exceeded": 429, "rate_limited": 429, "request_too_large": 413, "busy": 503, "source_unavailable": 503,
-          "ledger_unavailable": 503, "history_backend_unavailable": 503}
+          "ledger_unavailable": 503, "history_backend_unavailable": 503, "source_busy": 503,
+          "source_configuration_changed": 503, "market_permission_denied": 403}
 
 
 def error_body(exc):
@@ -351,12 +352,26 @@ def market_service(data, limits=None):
     limits = limits or {}
     adapters = [GalaxyIntraday(value.get("connection", {}), sessions=sessions)
                 for name, value in data.config.get("providers", {}).items() if name == "galaxy"]
-    intraday = Intraday(adapters, sessions=sessions)
-    watches = WatchRegistry(settings.data_dir() / "intraday" / "watch.sqlite3",
-                            per_agent=limits.get("per_agent", 100), capacity=limits.get("capacity"))
-    history = data.providers.get("cnequity")  # present only when configured and enabled
-    exports = Exports(settings.data_dir() / "remote" / "exports")
-    return Market(data, intraday, watches, Collector(intraday, watches), history, exports)
+    try:
+        for adapter in adapters:
+            from strathive.sources.gateway import Gateway
+            gateway = Gateway(adapter.session.connection, adapter.session)
+            gateway.start()
+            adapter.gateway = gateway
+            provider = data.providers.get(adapter.name)
+            if provider is not None:
+                provider.session = adapter.session
+                adapter.reference_provider = provider
+        intraday = Intraday(adapters, sessions=sessions)
+        watches = WatchRegistry(settings.data_dir() / "intraday" / "watch.sqlite3",
+                                per_agent=limits.get("per_agent", 100), capacity=limits.get("capacity"))
+        history = data.providers.get("cnequity")  # present only when configured and enabled
+        exports = Exports(settings.data_dir() / "remote" / "exports")
+        return Market(data, intraday, watches, Collector(intraday, watches), history, exports)
+    except BaseException:
+        for adapter in adapters:
+            adapter.close()
+        raise
 
 
 def _uvicorn_server():
@@ -394,15 +409,15 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
     with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
         market = market_service(app.data, access.load().get("market"))
         notifier = None
-        if ledger:
-            from .notify import Notifier
-            notifier = Notifier(app)
-        asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
-                            networks=allowed, record=record, ledger=ledger, notifier=notifier)
-        market.collector.start()
-        if notifier is not None:
-            notifier.start()
         try:
+            if ledger:
+                from .notify import Notifier
+                notifier = Notifier(app)
+            asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
+                                networks=allowed, record=record, ledger=ledger, notifier=notifier)
+            market.collector.start()
+            if notifier is not None:
+                notifier.start()
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
             config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
             _Server(config).run(sockets=sockets)

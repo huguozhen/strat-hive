@@ -11,7 +11,7 @@ import time
 
 from strathive.core.rules import SHANGHAI, LedgerError
 from strathive.data.indices import is_index
-from strathive.data.models import utcnow
+from strathive.data.models import SourceRows, utcnow
 
 from . import session as clock
 
@@ -84,6 +84,7 @@ class Session:
         self.ready_timeout = ready_timeout
         self.on_push = on_push or (lambda kind, record, received: None)
         self.lock = threading.RLock()
+        self.operations = threading.RLock()
         self.process = None
         self.subscription = {"snapshot": [], "min1": []}
         self.replies = {}
@@ -92,8 +93,9 @@ class Session:
         self.backoff = 5.0
         self.restarts = 0
         self.switches = []
+        self.closed = False
 
-    def _spawn(self, subscription):
+    def _spawn(self, subscription, timeout=None):
         if self.command is None:
             from strathive.sources.sdk import sdk_python
             command = [str(sdk_python()), "-E", "-s", str(CHILD)]
@@ -107,8 +109,9 @@ class Session:
         state = {}
         threading.Thread(target=self._read, args=(process, ready, state), daemon=True,
                          name="galaxy-session-reader").start()
-        if not ready.wait(self.ready_timeout) or "fatal" in state:
+        if not ready.wait(self.ready_timeout if timeout is None else min(timeout, self.ready_timeout)) or "fatal" in state:
             process.kill()
+            process.wait()
             raise LedgerError(state.get("fatal", "source_timeout"), "银河会话未能就绪。")
         return process
 
@@ -126,24 +129,26 @@ class Session:
                 ready.set()
             elif kind == "reply":
                 waiter = self.replies.get(message.get("id"))
-                if waiter:
+                if waiter and waiter[2] is process:
                     waiter[1].append(message)
                     waiter[0].set()
-            elif kind in ("snapshot", "kline"):
+            elif kind in ("snapshot", "kline", "source_error"):
                 self.on_push(kind, message.get("data") or {}, datetime.now(timezone.utc).isoformat())
         # The child is gone: fail everyone still waiting on it.
         state.setdefault("fatal", "source_failed")
         ready.set()
-        for event, slot in list(self.replies.values()):
-            if not slot:
+        for event, slot, owner in list(self.replies.values()):
+            if owner is process and not slot:
                 slot.append({"code": "source_failed", "error": "银河会话已退出。"})
                 event.set()
 
     def _running(self):
         return self.process is not None and self.process.poll() is None
 
-    def ensure(self, subscription=None):
-        with self.lock:
+    def ensure(self, subscription=None, timeout=None):
+        with self.operations, self.lock:
+            if self.closed:
+                raise LedgerError('source_unavailable', '银河会话已关闭。')
             wanted = subscription if subscription is not None else self.subscription
             if self._running() and wanted == self.subscription:
                 return
@@ -155,7 +160,7 @@ class Session:
                 self.switches.append({"at": started.isoformat(), "snapshot": len(wanted["snapshot"]),
                                       "min1": len(wanted["min1"])})
             try:
-                self.process = self._spawn(wanted)
+                self.process = self._spawn(wanted, timeout)
                 self.subscription = wanted
                 self.backoff = 5.0
                 self.restarts += 1
@@ -165,15 +170,27 @@ class Session:
                 raise
 
     def request(self, op, timeout=10, **arguments):
-        self.ensure()
+        deadline = time.monotonic() + timeout
+        if not self.operations.acquire(timeout=timeout):
+            raise LedgerError('source_timeout', '银河会话正忙，等待查询超时。')
+        try:
+            return self._request(op, deadline, **arguments)
+        finally:
+            self.operations.release()
+
+    def _request(self, op, deadline, **arguments):
+        self.ensure(timeout=max(0, deadline - time.monotonic()))
         ident = next(self.ids)
         event, slot = threading.Event(), []
-        self.replies[ident] = (event, slot)
+        self.replies[ident] = (event, slot, self.process)
         try:
             with self.lock:
                 self.process.stdin.write(json.dumps({"id": ident, "op": op, **arguments}) + "\n")
                 self.process.stdin.flush()
-            if not event.wait(timeout):
+            if not event.wait(max(0, deadline - time.monotonic())):
+                # A stuck vendor query would block every subsequent operation on
+                # this shared session. Kill it and reconnect on the next request.
+                self.stop(graceful=False)
                 raise LedgerError("source_timeout", "银河查询超时。")
         except (BrokenPipeError, OSError) as exc:
             raise LedgerError("source_failed", "银河会话不可用。") from exc
@@ -182,17 +199,27 @@ class Session:
         reply = slot[0]
         if "code" in reply:
             raise LedgerError(reply["code"], reply.get("error", "银河查询失败。"))
-        return reply["data"]
+        return SourceRows(reply['data'], reply['errors']) if reply.get('errors') else reply['data']
 
-    def stop(self):
-        with self.lock:
+    def stop(self, *, graceful=True):
+        with self.operations, self.lock:
             if self.process is not None:
                 try:
-                    self.process.stdin.close()
+                    if not graceful:
+                        self.process.kill()
+                    else:
+                        self.process.stdin.close()
                     self.process.wait(5)
                 except (OSError, subprocess.TimeoutExpired):
                     self.process.kill()
+                    self.process.wait()
                 self.process = None
+
+    def close(self):
+        """Permanently close an owner; queued work must not start a new login."""
+        with self.operations:
+            self.closed = True
+            self.stop()
 
 
 class GalaxyIntraday:
@@ -210,18 +237,41 @@ class GalaxyIntraday:
         self.clock = clock_source
         self.timeout = timeout
         self.sink = None
+        self.subscription_errors = {}
         self.session = Session(connection, command=command, on_push=self._pushed)
 
     def _pushed(self, kind, record, received):
+        if kind == 'source_error':
+            self._subscription_status(record)
+            if record.get('code') and self.sink is not None:
+                self.sink.health[self.name]['last_error'] = {'at': received, 'code': record['code']}
+            return
         if self.sink is None:
             return
         try:
             if kind == "snapshot":
-                self.sink.accept_frames([frame(record, received)])
+                row = frame(record, received)
+                self.sink.accept_frames([row])
+                self.subscription_errors.pop((row['symbol'], 'snapshot'), None)
             else:
-                self.sink.accept_bars([bar(record, received)])
+                row = bar(record, received)
+                self.sink.accept_bars([row])
+                self.subscription_errors.pop((row['symbol'], '1m'), None)
         except (KeyError, ValueError, TypeError):
             self.sink.stats["rejected_pushes"] += 1
+
+    def _subscription_status(self, status):
+        if status.get('symbol') and status.get('kind') in ('snapshot', '1m'):
+            key = (status['symbol'], status['kind'])
+            if status.get('code') is None:
+                self.subscription_errors.pop(key, None)
+            else:
+                self.subscription_errors[key] = status
+
+    def errors_for(self, symbol, kind):
+        """Only explicit subscription outcomes can determine watch admission/readiness."""
+        issue = self.subscription_errors.get((symbol, kind))
+        return [issue] if issue is not None else []
 
     def query_snapshot(self, symbols):
         """Latest frame per symbol, read from a narrow window ending now or at the last trade."""
@@ -244,7 +294,8 @@ class GalaxyIntraday:
                 continue
             if candidate["symbol"] not in latest or candidate["as_of"] > latest[candidate["symbol"]]["as_of"]:
                 latest[candidate["symbol"]] = candidate
-        return list(latest.values())
+        # Query access cannot grant, deny or clear a subscription outcome.
+        return SourceRows(list(latest.values()), getattr(rows, 'errors', []))
 
     def query_bars(self, symbols, session, begin, end):
         received = utcnow().isoformat()
@@ -257,7 +308,7 @@ class GalaxyIntraday:
                 result.append(bar(record, received))
             except (KeyError, ValueError, TypeError):
                 continue
-        return result
+        return SourceRows(result, getattr(rows, 'errors', []))
 
     def watch(self, demand, sink):
         self.sink = sink
@@ -267,8 +318,17 @@ class GalaxyIntraday:
             if wanted["snapshot"] or wanted["min1"] or self.session._running():
                 self.session.ensure(wanted)
 
+    def begin_close(self):
+        if hasattr(self, 'gateway'):
+            self.gateway.quiesce()
+
     def close(self):
-        self.session.stop()
+        if hasattr(self, 'reference_provider'):
+            self.reference_provider.session = None
+        if hasattr(self, 'gateway'):
+            self.gateway.close()
+        else:
+            self.session.close()
 
     def status(self):
         return {"running": self.session._running(), "restarts": self.session.restarts,

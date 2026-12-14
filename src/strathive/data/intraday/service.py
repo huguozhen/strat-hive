@@ -104,7 +104,11 @@ class Intraday:
         started = utcnow()
         try:
             rows = getattr(adapter, method)(*args)
-            self.health[adapter.name]["last_success"] = utcnow().isoformat()
+            if getattr(rows, 'errors', []):
+                self.health[adapter.name]['last_error'] = {'at': utcnow().isoformat(),
+                                                         'code': rows.errors[0]['code']}
+            if rows or not getattr(rows, 'errors', []):
+                self.health[adapter.name]["last_success"] = utcnow().isoformat()
             return rows
         except (LedgerError, OSError, ValueError, TypeError, KeyError) as exc:
             code = exc.code if isinstance(exc, LedgerError) else "source_failed"
@@ -113,6 +117,10 @@ class Intraday:
             raise LedgerError(code, str(exc)) from exc
         finally:
             self.stats[f"source_seconds.{adapter.name}"] += (utcnow() - started).total_seconds()
+
+    def errors_for(self, symbol, kind):
+        return [error for adapter in self.adapters if hasattr(adapter, 'errors_for')
+                for error in adapter.errors_for(symbol, kind)]
 
     def accept_frames(self, rows):
         stored = 0
@@ -171,7 +179,10 @@ class Intraday:
                     limit = adapter.capabilities.get("batch", 50)
                     for start in range(0, len(batch), limit):
                         try:
-                            self.accept_frames(self._call(adapter, "query_snapshot", batch[start:start + limit]))
+                            rows = self._call(adapter, "query_snapshot", batch[start:start + limit])
+                            self.accept_frames(rows)
+                            for error in getattr(rows, 'errors', []):
+                                errors.setdefault(error['symbol'], []).append(error)
                         except LedgerError as exc:
                             for s in batch[start:start + limit]:
                                 errors.setdefault(s, []).append({"source": adapter.name, "code": exc.code})
@@ -259,7 +270,10 @@ class Intraday:
                     if finish == "14:59":
                         finish = "15:00"  # some ETFs print a 15:00 bar after the close; keep it, flagged
                     try:
-                        self.accept_bars(self._call(adapter, "query_bars", group, session, begin, finish))
+                        rows = self._call(adapter, "query_bars", group, session, begin, finish)
+                        self.accept_bars(rows)
+                        for error in getattr(rows, 'errors', []):
+                            errors.setdefault(error['symbol'], []).append(error)
                     except LedgerError as exc:
                         for s in group:
                             errors.setdefault(s, []).append({"source": adapter.name, "code": exc.code})

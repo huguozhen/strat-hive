@@ -19,6 +19,14 @@ def sdk():
     return AmazingData
 
 
+def disconnect(ad, config):
+    """A failed logout must not hide a usable result or the original failure."""
+    try:
+        ad.logout(config["username"])
+    except Exception:
+        pass
+
+
 def connect(config):
     """先验证网络，再登录 SDK，以便安装向导给出对应的处理选项。"""
     ad = sdk()
@@ -32,29 +40,39 @@ def connect(config):
     try:
         signed_in = ad.login(**config)
     except Exception as exc:
+        disconnect(ad, config)
         raise SourceError("login_failed", "银河登录失败，请检查账号、密码及账户权限。") from exc
     if not signed_in:
-        raise SourceError("login_failed", "银河登录失败，请检查账号、密码及账户权限。")
+        # AmazingData 1.1.18 can return False after a successful login. The parent
+        # bounds this SDK process, including the calendar probe.
+        try:
+            if not list(ad.BaseData().get_calendar(market="SH")):
+                raise ValueError("empty calendar")
+        except Exception as exc:
+            disconnect(ad, config)
+            raise SourceError("login_failed", "银河登录后未能读取日历，请检查连接、账号及数据权限。") from exc
     return ad
 
 
 def read(config, *, check_only=False, previous_stocks=()):
     ad = connect(config)
     try:
-        base = ad.BaseData()
-        stocks = base.get_code_info(security_type="EXTRA_STOCK_A_SH_SZ")
-        if stocks is None or stocks.empty:
-            raise SourceError("catalog_unavailable", "银河没有返回股票目录，请检查证券数据权限。")
-        if check_only:
-            return True
-        funds = base.get_code_info(security_type="EXTRA_ETF")
-        info = ad.InfoData()
-        return stock_rows(info, stocks) + fund_rows(funds) + delisted_rows(info, stocks, previous_stocks)
+        return catalog(ad, check_only=check_only, previous_stocks=previous_stocks)
     finally:
-        try:
-            ad.logout(config["username"])
-        except Exception:
-            pass  # 子进程退出会释放连接，已取得的数据仍可使用。
+        disconnect(ad, config)
+
+
+def catalog(ad, *, check_only=False, previous_stocks=()):
+    """Read the directory using an already authenticated session."""
+    base = ad.BaseData()
+    stocks = base.get_code_info(security_type="EXTRA_STOCK_A_SH_SZ")
+    if stocks is None or stocks.empty:
+        raise SourceError("catalog_unavailable", "银河没有返回股票目录，请检查证券数据权限。")
+    if check_only:
+        return True
+    funds = base.get_code_info(security_type="EXTRA_ETF")
+    info = ad.InfoData()
+    return stock_rows(info, stocks) + fund_rows(funds) + delisted_rows(info, stocks, previous_stocks)
 
 
 def normalized(code):
@@ -84,7 +102,7 @@ def stock_rows(info, stocks):
             match = normalized(key)
             if match is None:
                 raise SourceError("invalid_catalog", "银河返回了未知格式的股票代码。")
-            if "主板" in str(row["LISTPLATE_NAME"]):
+            if any(plate in str(row["LISTPLATE_NAME"]) for plate in ("主板", "创业板", "科创板")):
                 rows.append(entry(*match, "stock", row["SECURITY_NAME"], row["COMP_NAME"],
                                   active=row["IS_LISTED"] not in (3, "3")))
     return rows
@@ -118,75 +136,21 @@ def delisted_rows(info, stocks, previous_stocks):
 
 
 def market(config, action, symbols, session_date, result_path):
-    """Read only requested symbols. Subscription lifetime is bounded by the parent."""
-    import json
-    import os
-    import threading
-    from datetime import datetime, timezone
-    from pathlib import Path
+    """A bounded CLI worker uses the same query/error adapter as the live session."""
+    import io
+    try:
+        from .galaxy_session import Session
+        from .galaxy_native import native_status
+    except ImportError:
+        from galaxy_session import Session
+        from galaxy_native import native_status
 
     ad = connect(config)
-    base = ad.BaseData()
-    if action == "calendar":
-        days = base.get_calendar(market=symbols[0])
-        ad.logout(config["username"])
-        return [datetime.strptime(''.join(c for c in str(day) if c.isdigit())[:8], "%Y%m%d").date().isoformat() for day in days]
-    codes = [f"{symbol.split('.')[1]}.{symbol.split('.')[0]}" for symbol in symbols]
-
-    def row(symbol, value, kind, at, day):
-        if isinstance(at, datetime):
-            if at.tzinfo is None:
-                from datetime import timedelta
-                at = at.replace(tzinfo=timezone(timedelta(hours=8)))
-            at = at.isoformat()
-        else:
-            at = None
-        return dict(symbol=symbol, price=str(value), kind=kind, provider="galaxy", as_of=at,
-                    session_date=day, retrieved_at=datetime.now(timezone.utc).isoformat())
-
-    if action == "close":
-        try:
-            calendar = base.get_calendar()
-            data = ad.MarketData(calendar).query_kline(codes, begin_date=int(session_date.replace('-', '')),
-                        end_date=int(session_date.replace('-', '')), period=ad.constant.Period.day.value)
-            rows = []
-            for symbol, code in zip(symbols, codes):
-                frame = data.get(code)
-                if frame is not None and not frame.empty:
-                    value = frame.iloc[-1]
-                    rows.append(row(symbol, value['close'], 'close', None, session_date))
-            return rows
-        finally:
-            ad.logout(config["username"])
-    found = {}
-    lock = threading.Lock()
-
-    def finish():
-        with lock:
-            Path(result_path).write_text(json.dumps({"data": list(found.values())}), encoding="utf-8")
-        os._exit(0)  # Terminates vendor's blocking subscription and native threads together.
-
-    timer = threading.Timer(12, finish)
-    timer.daemon = True
-    timer.start()
-    subscription = ad.SubscribeData()
-
-    @subscription.register(code_list=codes, period=ad.constant.Period.snapshot.value)
-    def snapshot(data, period):
-        code = data.code
-        if code not in codes:
-            return
-        symbol = symbols[codes.index(code)]
-        at = data.trade_time
-        with lock:
-            found[symbol] = row(symbol, data.last, 'last', at, at.date().isoformat())
-            complete = len(found) == len(symbols)
-        if complete:
-            finish()
-
     try:
-        subscription.run()
-        return list(found.values())
+        session = Session(ad, io.StringIO())
+        session.native = native_status()
+        rows = session.answer({'op': action, 'symbols': symbols, 'session_date': session_date})
+        errors = session.native.take() if session.native is not None else []
+        return {'rows': rows, 'errors': errors} if errors else rows
     finally:
-        timer.cancel()
-        ad.logout(config["username"])
+        disconnect(ad, config)

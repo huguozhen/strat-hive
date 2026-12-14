@@ -69,7 +69,7 @@ class WatchRegistry:
         return [{"symbol": s, "kinds": sorted(k)} for s, k in sorted(merged.items())]
 
     def set(self, owner, watch_id, items, *, request_id, now, expires_at=None, expected_revision=None, run_id=None,
-            default_expires_at=None):
+            default_expires_at=None, validate=None):
         """expires_at is what the caller sent; default_expires_at (e.g. the next close) applies when it is None.
         A retry is matched on the caller's own input before any time-dependent check, so it can cross the close."""
         require(bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", watch_id)), "watch_id is 1-64 letters, digits, '.', '_' or '-'")
@@ -97,6 +97,8 @@ class WatchRegistry:
                         "revision_conflict")
             live = [w for w in self._live(db, now) if not (w["owner"] == owner and w["watch_id"] == watch_id)]
             self._admit(owner, live, items)
+            if validate is not None:
+                validate(items)
             revision = (current[0] if current else 0) + 1
             if items:
                 db.execute("INSERT OR REPLACE INTO watch VALUES (?,?,?,?,?,?,?)",
@@ -153,5 +155,11 @@ def readiness(intraday, watch, now):
                            "partial" if present else "pending_first_frame",
                            "expected_minutes": len(closed), "present_minutes": len(present),
                            "first_missing_start": next((clock.minute_start(m) for m in closed if m not in bars), None)}
+        for kind in item['kinds']:
+            errors = intraday.errors_for(item['symbol'], kind)
+            if errors:
+                state[kind]['state'] = ('permission_denied' if any(e['code'] == 'market_permission_denied' for e in errors)
+                                        else 'source_error')
+                state[kind]['errors'] = errors
         items.append(state)
     return {**{k: watch[k] for k in ("watch_id", "revision", "expires_at", "run_id", "updated_at")}, "items": items}

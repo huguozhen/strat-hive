@@ -169,7 +169,15 @@ strathive data doctor --online
 strathive data quote --security SH.600000 --security SZ.159915 --refresh
 ```
 
-默认报价缓存约 60 秒，`--refresh` 跳过短缓存，`--offline` 禁止联网。结果保留价格时间、来源和降级说明；完整缺价的持仓不会按零值或成本计入总资产。行情 SDK 只在有界子进程中运行，不需要行情守护进程。
+默认报价缓存约 60 秒，`--refresh` 跳过短缓存，`--offline` 禁止联网。结果保留价格时间、来源和降级说明；`age_seconds` 给出距离行情时刻的秒数（无精确时刻时为空），`stale_days` 给出距 `session_date` 的自然日数。完整缺价的持仓不会按零值或成本计入总资产。
+
+银河同账号的取价、日历、收盘价、目录同步和盘中订阅共享会话。远程服务运行时，本机运维 CLI 和同步任务自动转发到服务持有的 SDK 会话；服务未运行时，短请求由账号锁串行执行。账号被占用但共享入口不可达时返回 `source_busy`，连接配置变化时返回 `source_configuration_changed`，需要重启服务。会话共享限于同一服务机和系统用户；不要在其他机器上同时登录同一个银河账号。
+
+银河目录保留源端返回的沪深主板、创业板、科创板股票和 ETF。`data status`、`data doctor` 与 MCP 的 `data_capabilities.catalog` 公布本地板块条目数及目录同步状态；目录缺少某板块只能说明本地未覆盖，不能据此判断账号没有行情或交易权限。`market_snapshot` 和 `reference_quote` 的混合批次会返回已识别证券的数据，并在 `unsupported` 中逐项列出未知输入；全部未知时仍返回 `not_found`。
+
+银河明确返回 `-95` 时，查询结果按证券报告 `market_permission_denied`，保留 `vendor_code=-95`：盘口和分钟线见各证券的 `errors`，参考价和收盘价见 `errors_by_symbol`。空数据（SDK `-76`）仍表示没有数据，通用失败（如 `-100`）仍是 `source_failed`，均不会猜成无权限。只有已知的订阅拒绝会阻止新登记；查询结果不会授予、撤销或清除订阅状态。首次登记的 `pending_first_frame` 仅表示清单已保存，之后用 `market_watch_status` 检查每种数据的 `permission_denied`、`source_error` 或 `ready`。订阅拒绝在重新订阅成功或收到正常推送后清除，不会仅因等待超时变回待首帧。真实权限调整后可重启远程服务重新验证。[脱敏实测与故障注入结果](docs/F003-remote-services/Issue33银河权限实测.json)
+
+停止服务时，先停止接收本机 SDK 请求，等待已接收的同步请求和当前采集批次完成，再注销会话。systemd 的停止预算为 210 秒；已有用户服务需用 `remote service register` 按原监听参数更新单元后生效。
 
 带持仓建账、持仓交接会按生效日期自动获取收盘价并回显；行情不可用时事实仍可入账，市值标为待估值。配置恢复后，可通过 MCP 的 `valuation_complete` 补齐空缺市值，已保存的价格保持原值。期初及交接价格随账本备份，不依赖行情缓存恢复。
 

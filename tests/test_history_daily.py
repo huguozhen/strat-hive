@@ -233,7 +233,7 @@ def test_quote_uses_dated_closing_snapshot_without_waiting_for_realtime(tmp_path
         'as_of': '2026-12-04T15:00:00+08:00', 'retrieved_at': '2026-12-04T15:35:00+08:00'}]}))
     quote = Data(config={'providers': {}, 'history': {'root': str(tmp_path)}}, providers={}, clock=lambda: NOW)
     calls = []
-    monkeypatch.setattr(quote, '_fetch', lambda mode, names: calls.append(names) or ({}, {}))
+    monkeypatch.setattr(quote, '_fetch', lambda mode, names: calls.append(names) or ({}, {}, {}))
     value = quote.quotes([STOCK])['prices'][STOCK]
     assert calls == [set()]
     assert value['kind'] == 'close' and value['quote_stage'] == 'closed'

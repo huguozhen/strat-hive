@@ -36,6 +36,8 @@ class Collector:
         return assigned, left
 
     def tick(self):
+        if self._stop.is_set():
+            return
         now = self.intraday.clock()
         self.demand = self.registry.demand(now)
         self.intraday.cache.pin(set(self.demand["snapshot"]) | set(self.demand["1m"]))
@@ -46,12 +48,16 @@ class Collector:
             for name, symbols in assigned.items():
                 pushed.setdefault(name, {})[kind] = symbols
         for adapter in self.intraday.adapters:
+            if self._stop.is_set():
+                return
             if adapter.name in pushed:
                 try:
                     adapter.watch(pushed[adapter.name], self.intraday)
                 except LedgerError as exc:
                     log.warning("source=%s watch failed: %s", adapter.name, exc.code)
         self.upstream = {"push": pushed, "poll": polled}
+        if self._stop.is_set():
+            return
         sessions, _ = self.intraday.sessions(now)
         trading = clock.phase(now, clock.local(now).date().isoformat() in sessions)
         if trading not in clock.TRADING and trading != "lunch_break":
@@ -60,6 +66,8 @@ class Collector:
                 self._last_poll is None or now - self._last_poll >= timedelta(seconds=self.poll_seconds)):
             self._last_poll = now
             for start in range(0, len(polled["snapshot"]), 100):
+                if self._stop.is_set():
+                    return
                 self._quiet(self.intraday.snapshot, polled["snapshot"][start:start + 100],
                             max_age_seconds=self.poll_seconds)
         boundary = now.replace(second=0, microsecond=0)
@@ -67,6 +75,8 @@ class Collector:
             self._last_minute = boundary
             # Pushed minutes may still have holes after a restart or reconnect; read those back.
             for start in range(0, len(self.demand["1m"]), 20):
+                if self._stop.is_set():
+                    return
                 self._quiet(self.intraday.bars, self.demand["1m"][start:start + 20], start="09:30")
 
     @staticmethod
@@ -93,7 +103,12 @@ class Collector:
     def stop(self):
         self._stop.set()
         for adapter in self.intraday.adapters:
+            if hasattr(adapter, 'begin_close'):
+                adapter.begin_close()
+        # A tick may still be doing bounded source reads. Finish it before
+        # releasing account ownership so it cannot create a new login afterward.
+        if self._thread:
+            self._thread.join()
+        for adapter in self.intraday.adapters:
             if hasattr(adapter, "close"):
                 adapter.close()
-        if self._thread:
-            self._thread.join(5)

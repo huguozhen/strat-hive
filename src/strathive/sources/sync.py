@@ -16,6 +16,19 @@ WORKER = Path(__file__).with_name("worker.py")
 
 
 def request(source, action, connection=None, *, python=None, timeout=115, previous_stocks=(), symbols=(), session_date=None):
+    from .gateway import OPERATIONS, forward, ownership
+    if source == 'galaxy' and action in OPERATIONS:
+        with ownership(connection) as owned:
+            if not owned:
+                return forward(connection, action, timeout=timeout, previous_stocks=list(previous_stocks),
+                               symbols=list(symbols), session_date=session_date)
+            return _request(source, action, connection, python=python, timeout=timeout,
+                            previous_stocks=previous_stocks, symbols=symbols, session_date=session_date)
+    return _request(source, action, connection, python=python, timeout=timeout,
+                    previous_stocks=previous_stocks, symbols=symbols, session_date=session_date)
+
+
+def _request(source, action, connection=None, *, python=None, timeout=115, previous_stocks=(), symbols=(), session_date=None):
     task = {"source": source, "action": action, "connection": connection, "previous_stocks": previous_stocks, "symbols": symbols, "session_date": session_date}
     with tempfile.TemporaryDirectory(prefix="strathive-source-") as directory:
         result = Path(directory) / "result.json"
@@ -30,6 +43,11 @@ def request(source, action, connection=None, *, python=None, timeout=115, previo
             raise LedgerError("source_failed", "数据源进程执行失败，请检查 SDK 和运行环境。") from exc
     if "error" in response:
         raise LedgerError(response["code"], response["error"])
+    from strathive.data.models import SourceRows
+    if response.get('errors'):
+        return SourceRows(response['data'], response['errors'])
+    if isinstance(response['data'], dict) and 'rows' in response['data'] and 'errors' in response['data']:
+        return SourceRows(response['data']['rows'], response['data']['errors'])
     return response["data"]
 
 

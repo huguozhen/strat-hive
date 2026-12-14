@@ -8,8 +8,11 @@ class Galaxy:
 
     def __init__(self, connection):
         self.connection = connection
+        self.session = None
 
     def fetch(self, action, symbols=(), session_date=None):
+        if self.session is not None:
+            return self.session.request(action, timeout=20, symbols=list(symbols), session_date=session_date)
         return request("galaxy", action, self.connection, python=sdk_python(), timeout=20,
                        symbols=list(symbols), session_date=session_date)
 

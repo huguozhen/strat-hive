@@ -1,0 +1,177 @@
+{
+  "live": {
+    "sdk": "AmazingData 1.1.18",
+    "credential_source": "local probe credential (redacted)",
+    "tested_at": "2026-12-14T04:45:51.205075+00:00",
+    "snapshot_counts": {
+      "600519.SH": 21,
+      "510300.SH": 21,
+      "300750.SZ": 21,
+      "688111.SH": 21
+    },
+    "snapshot_errors": [],
+    "minute_counts": {
+      "600519.SH": 2,
+      "510300.SH": 2,
+      "300750.SZ": 2,
+      "688111.SH": 2
+    },
+    "minute_errors": [],
+    "unknown": {
+      "rows": 0,
+      "errors": []
+    },
+    "subscription_acknowledgements": [
+      {
+        "symbol": "SH.600519",
+        "kind": "snapshot",
+        "source": "galaxy",
+        "code": null
+      },
+      {
+        "symbol": "SH.510300",
+        "kind": "snapshot",
+        "source": "galaxy",
+        "code": null
+      },
+      {
+        "symbol": "SZ.300750",
+        "kind": "snapshot",
+        "source": "galaxy",
+        "code": null
+      },
+      {
+        "symbol": "SH.688111",
+        "kind": "snapshot",
+        "source": "galaxy",
+        "code": null
+      }
+    ],
+    "push_codes": [],
+    "same_session": true,
+    "closed": true
+  },
+  "observed_native_responses": {
+    "unknown_security": {
+      "code": -76,
+      "meaning": "empty data"
+    },
+    "unsupported_L2_subscription": {
+      "code": -100,
+      "meaning": "generic failure"
+    },
+    "permission_denial": {
+      "code": -95,
+      "meaning": "SDK-defined permission denial; not observed for these credentials"
+    }
+  },
+  "injected_permission_regression": {
+    "fault_injected": true,
+    "note": "Only the native -95 response is injected; login, SDK facade, allowed queries and subscriptions are real.",
+    "queries": [
+      {
+        "rows": 42,
+        "errors": [
+          {
+            "symbol": "SZ.300750",
+            "kind": "snapshot",
+            "source": "galaxy",
+            "code": "market_permission_denied",
+            "vendor_code": -95,
+            "message": "银河账号无该证券的数据权限。"
+          }
+        ]
+      },
+      {
+        "rows": 21,
+        "errors": []
+      }
+    ],
+    "sdk_query_lock_usable_after_denial": true,
+    "subscription_status": [
+      {
+        "symbol": "SH.600519",
+        "kind": "snapshot",
+        "source": "galaxy",
+        "code": null
+      },
+      {
+        "symbol": "SZ.300750",
+        "kind": "snapshot",
+        "source": "galaxy",
+        "code": "market_permission_denied",
+        "vendor_code": -95,
+        "message": "银河账号无该证券的数据权限。"
+      },
+      {
+        "symbol": "SH.688111",
+        "kind": "snapshot",
+        "source": "galaxy",
+        "code": null
+      }
+    ],
+    "passed": true
+  },
+  "product_interfaces_live": {
+    "tested_at": "2026-12-14T04:51:20.042855+00:00",
+    "ledger": "isolated temporary watch/catalog only",
+    "registered": {
+      "state": "pending_first_frame",
+      "symbols": [
+        "SH.510300",
+        "SH.600519",
+        "SH.688111",
+        "SZ.300750"
+      ]
+    },
+    "order_books": [
+      {
+        "symbol": "SH.600519",
+        "availability": "market_paused",
+        "errors": []
+      },
+      {
+        "symbol": "SH.510300",
+        "availability": "market_paused",
+        "errors": []
+      },
+      {
+        "symbol": "SZ.300750",
+        "availability": "market_paused",
+        "errors": []
+      },
+      {
+        "symbol": "SH.688111",
+        "availability": "market_paused",
+        "errors": []
+      }
+    ],
+    "watch_status": [
+      {
+        "symbol": "SH.510300",
+        "snapshot": "ready",
+        "1m": "pending_first_frame",
+        "errors": []
+      },
+      {
+        "symbol": "SH.600519",
+        "snapshot": "ready",
+        "1m": "pending_first_frame",
+        "errors": []
+      },
+      {
+        "symbol": "SH.688111",
+        "snapshot": "ready",
+        "1m": "pending_first_frame",
+        "errors": []
+      },
+      {
+        "symbol": "SZ.300750",
+        "snapshot": "ready",
+        "1m": "pending_first_frame",
+        "errors": []
+      }
+    ],
+    "passed": true
+  }
+}
