@@ -220,9 +220,9 @@ class Business(MarketTools):
         self._global()
         args = dict(title=title, cash=cash, rate=None, as_of=as_of, positions=positions or [], allocations=[],
                     stock_rate=stock_rate, etf_rate=etf_rate)
-        prices = self.app.opening_prices(as_of, args['positions'])
+        quote = self.app.opening_quote(as_of, args['positions'])
         return self._write('account.open', request_id, args,
-                           lambda app, tx: app._open_account_presented(tx, **args, market_prices=prices))
+                           lambda app, tx: app._open_account_presented(tx, **args, quote=quote))
 
     def account_update(self, account_id: int, request_id: str, title: str | None = None,
                        stock_rate: Amount | None = None, etf_rate: Amount | None = None):
@@ -297,7 +297,7 @@ class Business(MarketTools):
                     successor_cash=successor_cash, valuations=valuations or [],
                     cancel_open_instructions=cancel_open_instructions, expected_revision=expected_revision)
         context = self.app.handoff_context(run_id, effective_at, successor_run_id)
-        return self._write('run.close', request_id, args, lambda app, tx: app._close_run(tx, **args, **context))
+        return self._write('run.close', request_id, args, lambda app, tx: app._close_run_presented(tx, **args, **context))
 
     def run_monitoring_configure(self, run_id: int, configuration: MonitoringPolicy, expected_revision: int, request_id: str):
         self._run(run_id)

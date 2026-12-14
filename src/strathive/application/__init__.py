@@ -34,16 +34,32 @@ class Application(ReportUseCases, Ledger):
                 require(previous[0]['fingerprint'] == fingerprint, 'request ID was already used for different input', 'request_conflict')
                 return previous[0]['result']
 
-    def boundary_prices(self, at, symbols):
+    def boundary_quote(self, at, symbols):
         if not symbols:
-            return {}
+            return {'prices': {}}
+        day = None
         try:
             day = self.data.boundary_date(timestamp(at))
-            return self.data.close_prices(symbols, day)['prices']
+            return {'session_date': day, **self.data.close_prices(symbols, day)}
         except LedgerError as exc:
             if exc.code == 'invalid_input':
                 raise
-            return {}
+            return {'prices': {}, 'session_date': day, 'reason': exc.code}
+
+    @staticmethod
+    def _with_valuation_warning(result, quote, missing):
+        if not missing:
+            return result
+        warning = {
+            'message': '记账成功，持仓缺少收盘价，相关收益暂不可用。服务将自动重试，请勿重复记账。',
+            'session_date': quote['session_date'],
+            'missing': sorted(missing),
+            'reason': quote.get('reason', 'missing_close'),
+            'errors': quote.get('errors', {}),
+            'errors_by_symbol': {s: errors for s, errors in quote.get('errors_by_symbol', {}).items()
+                                 if s in missing},
+        }
+        return {**result, 'valuation_warning': warning}
 
     def open_account(self, title, cash, rate=None, as_of=None, positions=(), allocations=(), *,
                      stock_rate=None, etf_rate=None, opening_cash=None, request_id=None):
@@ -58,15 +74,15 @@ class Application(ReportUseCases, Ledger):
         if previous is not None:
             return previous
         require(not allocations, "opening holdings belong to the account's carryover run; omit allocations")
-        prices = self.opening_prices(as_of, positions)
+        quote = self.opening_quote(as_of, positions)
         return recoverable_write(self.store, 'account.open', self._open_account_presented, request_id,
-                                 context={'market_prices': prices}, **inputs)
+                                 context={'quote': quote}, **inputs)
 
-    def opening_prices(self, as_of, positions):
+    def opening_quote(self, as_of, positions):
         """Fetch boundary prices before the ledger write transaction opens."""
         self.prepare_references()
         symbols = [resolve(lambda **f: [r for r in self.references if all(r.get(k) == v for k,v in f.items())], p['security'])['symbol'] for p in positions]
-        return self.boundary_prices(as_of, symbols)
+        return self.boundary_quote(as_of, symbols)
 
     def handoff_context(self, run_id, effective_at, successor_run_id):
         """Price a handoff outside the write transaction and pin the ledger revision it saw."""
@@ -75,18 +91,25 @@ class Application(ReportUseCases, Ledger):
             run = tx.get('run', run_id)
             account = tx.get('account', run['account_id'])
             holdings = account['current']['runs'][str(run_id)]['positions']
-        prices = self.boundary_prices(effective_at, [p['symbol'] for p in holdings]) if successor_run_id else {}
-        return {'market_prices': prices, 'account_revision': account['ledger_revision']}
+        quote = self.boundary_quote(effective_at, [p['symbol'] for p in holdings] if successor_run_id else [])
+        return {'quote': quote, 'account_revision': account['ledger_revision']}
 
-    def _open_account_presented(self, tx, **inputs):
-        result = self._open_account(tx, **inputs)
+    def _close_run_presented(self, tx, quote, **inputs):
+        result = self._close_run(tx, market_prices=quote['prices'], **inputs)
+        # Explicit handoff marks can cover symbols missing from the provider.
+        return self._with_valuation_warning(result, quote, result['current']['closing']['unpriced'])
+
+    def _open_account_presented(self, tx, quote, **inputs):
+        result = self._open_account(tx, market_prices=quote['prices'], **inputs)
         rows = tx.find('opening_position', run_id=[r['id'] for r in tx.find('run', account_id=result['id'])])
         if not rows:
             return result
-        return {**result, 'carryover_run_id': rows[0]['run_id'], 'opening_valuations': [
+        result = {**result, 'carryover_run_id': rows[0]['run_id'], 'opening_valuations': [
             {'run_id': row['run_id'], 'symbol': row['symbol'], 'quantity': row['quantity'],
              'unit_cost': row['unit_cost'], 'price': row['valuation_price'], 'source': row['valuation_meta']}
             for row in rows]}
+        missing = [row['symbol'] for row in rows if row['valuation_price'] is None]
+        return self._with_valuation_warning(result, quote, missing)
 
     def close_run(self, run_id, effective_at, successor_run_id=None, successor_cash='0', valuations=(), *,
                   request_id=None, cancel_open_instructions=False, expected_revision=None):
@@ -96,7 +119,7 @@ class Application(ReportUseCases, Ledger):
         previous = self._recover('run.close', inputs, request_id)
         if previous is not None:
             return previous
-        return recoverable_write(self.store, 'run.close', self._close_run, request_id,
+        return recoverable_write(self.store, 'run.close', self._close_run_presented, request_id,
                                  context=self.handoff_context(run_id, effective_at, successor_run_id), **inputs)
 
     def record_trade(self, *args, **kwargs):
@@ -177,14 +200,19 @@ class Application(ReportUseCases, Ledger):
             self._complete_boundaries(tx, plan)
         return self.runs(run_id)
 
-    def boundary_plan(self, run_id):
+    def pending_valuations(self):
+        # A handoff appears on both sides. Its successor owns the retry, even after closing.
+        return [int(key) for account in self.accounts()
+                for key, run in account['current']['runs'].items() if run['opening_unpriced']]
+
+    def boundary_plan(self, run_id, *, incoming_only=False):
         """Read missing boundary marks and price them before any write transaction."""
         with self.store.transaction() as tx:
             run = tx.get('run', run_id)
             account = tx.get('account', run['account_id'])
             opening = tx.find('opening_position', run_id=run_id)
             boundaries = [e for e in tx.find('ledger_event', account_id=account['id']) if e['kind'] == 'close' and
-                          (e['run_id'] == run_id or e['details'].get('successor_run_id') == run_id)]
+                          (e['details'].get('successor_run_id') == run_id or (not incoming_only and e['run_id'] == run_id))]
         requests = [(run['started_at'], [p['symbol'] for p in opening if p['valuation_price'] is None])]
         for event in boundaries:
             positions = account['current']['runs'][str(event['run_id'])]['closing']['positions']
@@ -194,7 +222,7 @@ class Application(ReportUseCases, Ledger):
         for at, symbols in requests:
             if at and symbols:
                 grouped.setdefault(at, set()).update(symbols)
-        prices = {at: self.boundary_prices(at, symbols) for at, symbols in grouped.items()}
+        prices = {at: self.boundary_quote(at, symbols)['prices'] for at, symbols in grouped.items()}
         return dict(run=run, account=account, opening=opening, boundaries=boundaries, prices=prices)
 
     def _complete_boundaries(self, tx, plan):

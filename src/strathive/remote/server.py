@@ -409,19 +409,25 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
     with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
         market = market_service(app.data, access.load().get("market"))
         notifier = None
+        valuations = None
         try:
             if ledger:
                 from .notify import Notifier
+                from .valuations import ValuationWorker
                 notifier = Notifier(app)
+                valuations = ValuationWorker(app)
             asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
                                 networks=allowed, record=record, ledger=ledger, notifier=notifier)
             market.collector.start()
             if notifier is not None:
                 notifier.start()
+                valuations.start()
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
             config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
             _Server(config).run(sockets=sockets)
         finally:
+            if valuations is not None:
+                valuations.stop()
             market.collector.stop()
             if notifier is not None:
                 notifier.stop()
