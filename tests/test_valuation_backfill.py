@@ -23,14 +23,14 @@ def test_partial_opening_recovers_without_repricing_or_rewriting_receipt(tmp_pat
     assert warning["missing"] == ["SZ.159915"]
     assert warning["session_date"] == "2026-10-30"  # Sunday opening
     assert warning["reason"] == "missing_close"
-    assert app.runs(1)["current"]["initial_capital"] is None
+    assert app.strategies(1)["current"]["initial_capital"] is None
     worker = ValuationWorker(app)
     worker.run_once()
     assert app.accounts(1)["ledger_revision"] == 0
     provider.price = "15"
     monkeypatch.setattr(provider, "close_prices", fetch)
     worker.run_once()
-    run = app.runs(1)
+    run = app.strategies(1)
     assert run["current"]["initial_capital"] == "2700.00"
     assert {p["symbol"]: p["price"] for p in run["opening_valuations"]} == {"SH.600000": "12", "SZ.159915": "15"}
     assert all(p["source"]["session_date"] == "2026-10-30" for p in run["opening_valuations"])
@@ -43,19 +43,19 @@ def test_partial_opening_recovers_without_repricing_or_rewriting_receipt(tmp_pat
 def test_handoff_respects_explicit_marks_and_repairs_both_runs(tmp_path):
     app, _ = make_ledger(tmp_path)
     app.open_account("a", "1000", "0.0003", CUTOFF, holdings() + [dict(holdings()[0], security="159915")])
-    target = app.create_run(app.create_strategy("s")["id"], 1, "next")
+    target = app.create_strategy("s")
     app.data.config["selection"]["close"] = []
     business = Business(app, agent("account_write", all_objects=True), KEY)
-    result = business.call("run_close", dict(run_id=1, effective_at="2026-11-03T16:00:00+08:00",
-                           expected_revision=app.runs(1)["revision"], request_id="handoff",
-                           successor_run_id=target["id"], valuations=[dict(security="600000", price="8", source="manual")]))
+    result = business.call("strategy_close", dict(strategy_id=1, effective_at="2026-11-03T16:00:00+08:00",
+                           expected_revision=app.strategies(1)["revision"], request_id="handoff",
+                           handoff=dict(strategy_id=target["id"], expected_revision=1, cash="0", valuations=[dict(security="600000", price="8", source="manual")])))
     assert result["valuation_warning"]["missing"] == ["SZ.159915"]
     assert app.pending_valuations() == [target["id"]]
     app.data.config["selection"]["close"] = ["fake"]
     ValuationWorker(app).run_once()
-    closing = app.runs(1)["current"]["closing"]
+    closing = app.strategies(1)["current"]["closing"]
     assert closing["positions"][0]["valuation"] == {"price": "8", "source": "manual"}
-    assert closing["ending_value"] == app.runs(target["id"])["current"]["initial_capital"] == "2000.00"
+    assert closing["ending_value"] == app.strategies(target["id"])["current"]["initial_capital"] == "2000.00"
 
 
 def test_startup_repairs_existing_missing_marks_and_retries_revision_conflict(tmp_path, monkeypatch):
@@ -92,7 +92,7 @@ def test_startup_repairs_existing_missing_marks_and_retries_revision_conflict(tm
         assert finished.wait(5)
     finally:
         worker.stop()
-    assert app.runs(1)["current"]["initial_capital"] == "1200.00"
+    assert app.strategies(1)["current"]["initial_capital"] == "1200.00"
     assert app.accounts(1)["current"]["cash"] == "1500.00"
 
 
@@ -106,12 +106,12 @@ def test_calendar_outage_recovers_report_for_original_date(tmp_path):
     assert warning["reason"] == "source_unavailable"
     app.data.config["selection"]["calendar"] = ["fake"]
     day = "2026-11-03T16:00:00+08:00"
-    before = app.run_performance(1, as_of=day)
+    before = app.strategy_performance(1, as_of=day)
     assert before["status"] == "unavailable"
     assert before["reason_codes"] == ["missing_opening_valuation"]
     app.data.providers["fake"].price = "10"
     ValuationWorker(app).run_once()
-    after = app.run_performance(1, as_of=day)
+    after = app.strategy_performance(1, as_of=day)
     assert after["status"] == "calculated"
     assert after["profit"] == "200.00"
 
@@ -133,6 +133,6 @@ def test_one_failed_run_does_not_block_other_accounts(tmp_path, monkeypatch):
     worker = ValuationWorker(app)
     worker.run_once()
     assert app.pending_valuations() == [1]
-    assert app.runs(2)["current"]["initial_capital"] == "1200.00"
+    assert app.strategies(2)["current"]["initial_capital"] == "1200.00"
     worker.run_once()
     assert app.pending_valuations() == []

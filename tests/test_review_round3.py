@@ -7,7 +7,7 @@ from strathive.remote.business import Business
 from test_intraday import ETF, SESSIONS, Clock, Source
 from test_ledger import ledger  # noqa: F401
 from test_remote import KEY, agent
-from test_strategy_management import setup_run
+from test_strategy_management import setup_strategy
 
 
 class Gated(Source):
@@ -79,13 +79,13 @@ def test_1_a_caller_whose_wait_times_out_reports_it():
 
 
 def test_4_a_relink_preview_shows_both_instructions_before_and_after(ledger):  # noqa: F811
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1,
              "quantity_max": 100}
-    a = ledger.submit_instruction(run, "159915", "buy", terms)["id"]
-    b = ledger.submit_instruction(run, "159915", "buy", terms, request_id="b")["id"]
-    writer = Business(ledger, agent("run_decide", "run_record", "trade_change", runs=[run]), KEY)
-    trade = writer.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
+    a = ledger.submit_instruction(strategy, "159915", "buy", terms)["id"]
+    b = ledger.submit_instruction(strategy, "159915", "buy", terms, request_id="b")["id"]
+    writer = Business(ledger, agent("strategy_decide", "strategy_record", "trade_change", strategies=[strategy]), KEY)
+    trade = writer.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": "4", "effective_at": clock.advance(), "request_id": "buy-1",
                                          "instruction_id": a})
     preview = writer.call("trade_correct_preview", {"trade_id": trade["id"], "changes": {"instruction_id": b},

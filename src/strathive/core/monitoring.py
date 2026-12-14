@@ -21,19 +21,19 @@ def issue(code, **details):
     return {"code": code, **details}
 
 
-def policy_at(tx, run_id, as_of):
-    rows = tx.find("run_monitoring_policy", run_id=run_id)
+def policy_at(tx, strategy_id, as_of):
+    rows = tx.find("strategy_monitoring_policy", strategy_id=strategy_id)
     return next((row for row in reversed(rows) if row["configured_at"] <= as_of), None)
 
 
 class MonitoringUseCases:
-    def configure_monitoring(self, run_id, configuration, *, expected_revision=None, request_id=None):
-        return recoverable_write(self.store, "run.monitoring.configure", self._configure_monitoring, request_id,
-                                 run_id=run_id, configuration=configuration, expected_revision=expected_revision)
+    def configure_monitoring(self, strategy_id, configuration, *, expected_revision=None, request_id=None):
+        return recoverable_write(self.store, "strategy.monitoring.configure", self._configure_monitoring, request_id,
+                                 strategy_id=strategy_id, configuration=configuration, expected_revision=expected_revision)
 
-    def _configure_monitoring(self, tx, run_id, configuration, expected_revision):
-        run = tx.get("run", run_id)
-        require(run["status"] != "closed", "closed run cannot change monitoring", "ledger_conflict")
+    def _configure_monitoring(self, tx, strategy_id, configuration, expected_revision):
+        strategy = tx.get("strategy", strategy_id)
+        require(strategy["status"] != "closed", "closed strategy cannot change monitoring", "ledger_conflict")
         require(isinstance(configuration, dict) and configuration.keys() <= KEYS, "invalid monitoring policy")
         config = dict(configuration)
         mode = config.setdefault("mode", "off")
@@ -49,30 +49,30 @@ class MonitoringUseCases:
         if "next_expected_at" in config:
             config["next_expected_at"] = timestamp(config["next_expected_at"])
         now = self.now()
-        previous = policy_at(tx, run_id, now)
+        previous = policy_at(tx, strategy_id, now)
         revision = previous["revision"] if previous else 0
         if expected_revision is not None:
             require(expected_revision == revision, f"policy changed (current revision {revision})", "revision_conflict")
-        return tx.add("run_monitoring_policy", run_id=run_id, configuration=config, configured_at=now, revision=revision + 1)
+        return tx.add("strategy_monitoring_policy", strategy_id=strategy_id, configuration=config, configured_at=now, revision=revision + 1)
 
-    def add_activity(self, run_id, kind, *, source="human", occurred_at=None, summary="", evidence=None,
+    def add_activity(self, strategy_id, kind, *, source="human", occurred_at=None, summary="", evidence=None,
                      execution_id=None, external_event_id=None, request_id=None):
-        return recoverable_write(self.store, "run.activity.add", self._add_activity, request_id, run_id=run_id, kind=kind,
+        return recoverable_write(self.store, "strategy.activity.add", self._add_activity, request_id, strategy_id=strategy_id, kind=kind,
                                  source=source, occurred_at=occurred_at, summary=summary, evidence=evidence,
                                  execution_id=execution_id, external_event_id=external_event_id)
 
-    def _add_activity(self, tx, run_id, kind, source, occurred_at, summary, evidence, execution_id, external_event_id):
-        run = tx.get("run", run_id)
+    def _add_activity(self, tx, strategy_id, kind, source, occurred_at, summary, evidence, execution_id, external_event_id):
+        strategy = tx.get("strategy", strategy_id)
         require(kind in KINDS and isinstance(source, str) and source.strip(), "invalid activity kind or source")
         require(isinstance(summary, str) and (evidence is None or isinstance(evidence, dict)), "invalid activity summary or evidence")
         for value in (execution_id, external_event_id):
             require(value is None or (isinstance(value, str) and bool(value.strip())), "external IDs must be nonempty text")
         require(kind not in EXECUTION_KINDS or execution_id, "execution activity requires execution ID")
         now = self.now()
-        values = dict(run_id=run_id, kind=kind, source=source, summary=summary, evidence=evidence or {},
+        values = dict(strategy_id=strategy_id, kind=kind, source=source, summary=summary, evidence=evidence or {},
                       execution_id=execution_id, external_event_id=external_event_id)
         if external_event_id is not None:
-            rows = tx.find("run_activity", run_id=run_id, source=source, external_event_id=external_event_id)
+            rows = tx.find("strategy_activity", strategy_id=strategy_id, source=source, external_event_id=external_event_id)
             if rows:
                 require(all(rows[0][k] == v for k, v in values.items()) and
                         (occurred_at is None or timestamp(occurred_at) == rows[0]["occurred_at"]),
@@ -80,15 +80,15 @@ class MonitoringUseCases:
                 return rows[0]
         at = timestamp(occurred_at) if occurred_at is not None else now
         require(at <= now, "activity cannot be in the future")
-        require(run["closed_at"] is None or at < run["closed_at"], "activity occurred after closing", "ledger_conflict")
-        require(run["started_at"] is None or at >= run["started_at"], "activity precedes run start", "ledger_conflict")
-        version = version_at(tx, run, at)
-        return tx.add("run_activity", **values, occurred_at=at, received_at=now, version_id=version["id"] if version else None)
+        require(strategy["closed_at"] is None or at < strategy["closed_at"], "activity occurred after closing", "ledger_conflict")
+        require(strategy["started_at"] is None or at >= strategy["started_at"], "activity precedes strategy start", "ledger_conflict")
+        version = version_at(tx, strategy, at)
+        return tx.add("strategy_activity", **values, occurred_at=at, received_at=now, version_id=version["id"] if version else None)
 
-    def activities(self, run_id):
+    def activities(self, strategy_id):
         with self.store.transaction() as tx:
-            tx.get("run", run_id)
-            return sorted(tx.find("run_activity", run_id=run_id), key=lambda row: (row["occurred_at"], row["id"]))
+            tx.get("strategy", strategy_id)
+            return sorted(tx.find("strategy_activity", strategy_id=strategy_id), key=lambda row: (row["occurred_at"], row["id"]))
 
     def record_reconciliation(self, account_id, cash, positions, *, snapshot_at, source, cost_basis=None, request_id=None):
         return recoverable_write(self.store, "reconciliation.record", self._record_reconciliation, request_id,
@@ -113,14 +113,14 @@ class MonitoringUseCases:
                 return tx.get("reconciliation", reconciliation_id)
             return tx.find("reconciliation", **({"account_id": account_id} if account_id is not None else {}))
 
-    def _health(self, tx, run, as_of, config, policy):
+    def _health(self, tx, strategy, as_of, config, policy):
         mode = config.get("mode", "off")
-        business = state_at(tx, run, as_of)
+        business = state_at(tx, strategy, as_of)
         if not config or mode == "off":
             return {"status": "not_configured"}, []
-        states = [e for e in tx.find("run_state_event", run_id=run["id"]) if e["effective_at"] <= as_of]
-        resumed = max((e["effective_at"] for e in states if e["status"] == "active"), default=run["started_at"])
-        rows = sorted((a for a in tx.find("run_activity", run_id=run["id"]) if a["occurred_at"] <= as_of),
+        states = [e for e in tx.find("strategy_state_event", strategy_id=strategy["id"]) if e["effective_at"] <= as_of]
+        resumed = max((e["effective_at"] for e in states if e["status"] == "active"), default=strategy["started_at"])
+        rows = sorted((a for a in tx.find("strategy_activity", strategy_id=strategy["id"]) if a["occurred_at"] <= as_of),
                       key=lambda row: (row["occurred_at"], row["id"]))
         problems = []
         executions = {}
@@ -177,15 +177,19 @@ class MonitoringUseCases:
         return {"status": status, "latest": latest, "stale": stale, "different": different,
                 "pending_facts": facts, "scope": "account"}, issues
 
-    def _assess(self, tx, run, at):
-        account = tx.get("account", run["account_id"])
-        policy = policy_at(tx, run["id"], at)
+    def _assess(self, tx, strategy, at):
+        if strategy["account_id"] is None:
+            return {"strategy_id": strategy["id"], "account_id": None, "as_of": at, "business_status": "draft",
+                    "monitoring_policy": policy_at(tx, strategy["id"], at), "execution_health": None,
+                    "ledger_trust": None, "issues": []}
+        account = tx.get("account", strategy["account_id"])
+        policy = policy_at(tx, strategy["id"], at)
         config = policy["configuration"] if policy else {}
-        health, activity_issues = self._health(tx, run, at, config, policy)
+        health, activity_issues = self._health(tx, strategy, at, config, policy)
         trust, ledger_issues = self._trust(tx, account, at, config.get("reconciliation_seconds"))
         instruction_issues = []
-        sent = events.deliveries(tx, run_id=run["id"])
-        for row in tx.find("instruction", run_id=run["id"]):
+        sent = events.deliveries(tx, strategy_id=strategy["id"])
+        for row in tx.find("instruction", strategy_id=strategy["id"]):
             if row["created_at"] > at:
                 continue
             view = self._instruction_view(tx, row, at)
@@ -194,6 +198,8 @@ class MonitoringUseCases:
                         and d["name"] == "instruction.submitted"]
                 instruction_issues.append(issue("instruction_pending", instruction_id=row["id"],
                                                 delivery=told[-1] if told else "none"))
+            elif view["status"] == "suspended":
+                instruction_issues.append(issue("instruction_suspended", instruction_id=row["id"]))
             elif view["status"] == "expired" and view["progress"] in {"none", "partial"}:
                 instruction_issues.append(issue("instruction_expired_unfilled", instruction_id=row["id"]))
             if view["completion_needs_review"]:
@@ -207,23 +213,23 @@ class MonitoringUseCases:
                                                 event_id=item["event_id"], event=item["name"],
                                                 subscriber=item["subscriber"], error=item["last_error"]))
         issues = activity_issues + ledger_issues + instruction_issues
-        return {"run_id": run["id"], "account_id": account["id"], "as_of": at, "monitoring_policy": policy,
-                "business_status": state_at(tx, run, at) or (run["status"] if at >= self.now() else "unknown"),
-                "execution_health": health, "ledger_trust": trust, "issues": self._format_issues(issues, run, account, at)}
+        return {"strategy_id": strategy["id"], "account_id": account["id"], "as_of": at, "monitoring_policy": policy,
+                "business_status": state_at(tx, strategy, at) or (strategy["status"] if at >= self.now() else "unknown"),
+                "execution_health": health, "ledger_trust": trust, "issues": self._format_issues(issues, strategy, account, at)}
 
     @staticmethod
-    def _format_issues(issues, run, account, at):
+    def _format_issues(issues, strategy, account, at):
         urgent = {"pending_trade_fact", "reconciliation_difference", "execution_failed", "notification_failed"}
         keys = ("activity_id", "reconciliation_id", "fact_id", "instruction_id", "trade_id", "event_id", "symbol")
-        return [{**item, "key": ":".join([str(run["id"]), item["code"]] +
+        return [{**item, "key": ":".join([str(strategy["id"]), item["code"]] +
                                         [str(item[k]) for k in keys if k in item]),
                  "severity": "high" if item["code"] in urgent else "attention",
-                 "as_of": at, "run_id": run["id"], "account_id": account["id"]} for item in issues]
+                 "as_of": at, "strategy_id": strategy["id"], "account_id": account["id"]} for item in issues]
 
-    def assess_run(self, run_id, as_of=None):
+    def assess_strategy(self, strategy_id, as_of=None):
         at = timestamp(as_of) if as_of is not None else self.now()
         with self.store.transaction() as tx:
-            return self._assess(tx, tx.get("run", run_id), at)
+            return self._assess(tx, tx.get("strategy", strategy_id), at)
 
     def daily_report(self, day):
         day = date.fromisoformat(day)
@@ -233,14 +239,14 @@ class MonitoringUseCases:
         require(start <= now, "report date is in the future")
         at = min(bound, now)
         with self.store.transaction() as tx:
-            runs = [run for run in tx.find("run") if run["started_at"] and run["started_at"] <= at]
+            strategies = [strategy for strategy in tx.find("strategy") if strategy["started_at"] and strategy["started_at"] <= at]
             accounts = [account for account in tx.find("account") if account["opened_at"] <= at]
             current = {a["id"]: snapshot_at(tx, a["id"], at) for a in accounts}
             return {"date": day.isoformat(), "as_of": at,
                     "accounts": [{"account_id": a["id"], "cash": current[a["id"]]["cash"],
                                   "positions": current[a["id"]]["positions"]} for a in accounts],
-                    "runs": [{**self._assess(tx, run, at), "assets": current[run["account_id"]]["runs"][str(run["id"])],
-                              "valuation": "see run performance",
-                              "activities": [a for a in tx.find("run_activity", run_id=run["id"])
+                    "strategies": [{**self._assess(tx, strategy, at), "assets": current[strategy["account_id"]]["strategies"][str(strategy["id"])],
+                              "valuation": "see strategy performance",
+                              "activities": [a for a in tx.find("strategy_activity", strategy_id=strategy["id"])
                                              if start <= a["occurred_at"] <= at]}
-                             for run in runs]}
+                             for strategy in strategies]}

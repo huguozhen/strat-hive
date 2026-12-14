@@ -134,7 +134,7 @@ class BusinessMCP(FastMCP):
         """One execution path for both protocols: rate, grant, validation, capacity, logging, activity.
         rated: the HTTP entry already counted this call before reading its body."""
         business = Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger)
-        target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
+        target = (arguments.get("request_id") or arguments.get("strategy_id") or arguments.get("account_id")
                   or arguments.get("watch_id"))
         slots = self.market_slots if name in MARKET_TOOLS else self.ledger_slots
         try:
@@ -276,7 +276,7 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
         require(principal is not None, "valid bearer token required", "unauthenticated")
         return principal
 
-    @server.custom_route("/api/v1/tools", methods=["GET"])
+    @server.custom_route("/api/v2/tools", methods=["GET"])
     async def http_catalog(request: Request):
         try:
             principal = program_request(request)
@@ -284,7 +284,7 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
             return http_error(exc)
         return JSONResponse({"tools": server.http_tools(principal)})
 
-    @server.custom_route("/api/v1/tools/{name}", methods=["POST"])
+    @server.custom_route("/api/v2/tools/{name}", methods=["POST"])
     async def http_call(request: Request):
         name = request.path_params["name"]
         try:

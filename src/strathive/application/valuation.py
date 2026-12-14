@@ -1,4 +1,4 @@
-"""Consistent cent allocation for account and run valuations."""
+"""Consistent cent allocation for account and strategy valuations."""
 
 from decimal import Decimal, ROUND_FLOOR, localcontext
 
@@ -9,11 +9,11 @@ def market_values(current, prices):
     """Round the account value once per symbol and apportion the exact cents."""
     with localcontext() as ctx:
         ctx.prec = 50
-        runs = {key: 0 for key in current["runs"]}
+        strategies = {key: 0 for key in current["strategies"]}
         total = 0
         quantities = {}
-        for key, run in current["runs"].items():
-            for position in run["positions"]:
+        for key, strategy in current["strategies"].items():
+            for position in strategy["positions"]:
                 quantities.setdefault(position["symbol"], []).append((key, position["quantity"]))
         for position in current["positions"]:
             symbol = position["symbol"]
@@ -30,5 +30,5 @@ def market_values(current, prices):
             remainder = cents - sum(value for _, value, _ in allocations)
             ranked = sorted(allocations, key=lambda row: (-row[2], int(row[0])))
             for index, (key, floor, _) in enumerate(ranked):
-                runs[key] += floor + (1 if index < remainder else 0)
-        return total, runs
+                strategies[key] += floor + (1 if index < remainder else 0)
+        return total, strategies

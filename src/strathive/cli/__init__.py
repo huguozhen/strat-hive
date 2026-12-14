@@ -72,12 +72,34 @@ def setup(ctx: typer.Context):
     run(ctx.obj.store.catalog)
 
 
-@groups["db"].command("init", help="初始化或升级本地账本。")
+@groups["db"].command("init", help="初始化单策略账本。")
 def init(ctx: typer.Context):
     from strathive.remote.runtime import refuse_maintenance
 
     refuse_maintenance(ctx.obj.store.path, "初始化或升级")
     output(ctx.obj.store.initialize())
+
+
+@groups["db"].command("convert-strategies", help="离线核对并转换 0007 账本，目标必须是新文件。")
+def convert_strategies(source: Annotated[Path, typer.Option("--source")],
+                       target: Annotated[Path, typer.Option("--target")], dry_run: bool = False):
+    from strathive.adapters.convert import convert
+    from strathive.remote.runtime import refuse_maintenance
+
+    refuse_maintenance(source, "转换策略账本")
+    output(convert(source, target, dry_run=dry_run))
+
+
+@groups["db"].command("resolve-delivery", help="核实旧版未决推送后，选择重新发送或跳过。")
+def resolve_delivery(ctx: typer.Context, delivery_id: int, action: str):
+    from strathive.core.strategies import utc_now
+    require(action in {"retry", "skip"}, "choose retry or skip")
+    with ctx.obj.store.transaction(write=True) as tx:
+        row = tx.get("notification_delivery", delivery_id)
+        require(row["status"] == "legacy_pending", "delivery is not awaiting migration review")
+        result = tx.update("notification_delivery", delivery_id,
+                           status="pending" if action == "retry" else "skipped", updated_at=utc_now().isoformat())
+    output(result)
 
 
 @groups["db"].command("backup", help="备份账本到新文件。")

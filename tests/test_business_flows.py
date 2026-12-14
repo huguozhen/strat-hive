@@ -31,17 +31,17 @@ def test_concurrent_writes_from_the_service_threads(ledger):
     def publish(n):
         current = service.call("strategy_query", {"strategy_id": strategy["id"]})
         try:
-            return service.call("strategy_publish", {"strategy_id": strategy["id"], "request_id": f"v{n}",
-                                                     "expected_revision": current["revision"]})
+            return service.call("strategy_update", {"definition":{"body":str(n)}, "reason":"init", "strategy_id": strategy["id"], "request_id": f"v{n}",
+                                                     "expected_revision": current["identity"]["revision"]})
         except Exception as exc:  # the loser re-reads, as an agent would after revision_conflict
             assert getattr(exc, "code", None) == "revision_conflict"
             current = service.call("strategy_query", {"strategy_id": strategy["id"]})
-            return service.call("strategy_publish", {"strategy_id": strategy["id"], "request_id": f"v{n}b",
-                                                     "expected_revision": current["revision"]})
+            return service.call("strategy_update", {"definition":{"body":str(n)}, "reason":"init", "strategy_id": strategy["id"], "request_id": f"v{n}b",
+                                                     "expected_revision": current["identity"]["revision"]})
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(publish, range(2)))
-    assert sorted(version["number"] for version in versions) == [1, 2]
+    assert sorted(version["version"]["number"] for version in versions) == [1, 2]
 
     matched = service.call("reconciliation_compare", {
         "account_id": account["id"], "csv_text": "type,cash,security,quantity,unit_cost\ncash,102.50,,,\n"})
@@ -59,16 +59,14 @@ def test_opening_to_broker_reconciliation(ledger):
         "title": "示例", "cash": "1000", "stock_rate": "0.0003", "as_of": "2026-11-01T09:00:00",
         "request_id": "opening",
         "positions": [{"security": "SH.600000", "quantity": 100, "unit_cost": "9", "position_date": "2026-10-01"}]})
-    carryover = opened["carryover_run_id"]
+    carryover = opened["carryover_strategy_id"]
     edited = service.call("strategy_update", {"strategy_id": strategy["id"], "expected_revision": strategy["revision"],
                                               "description": "next", "request_id": "e"})
-    service.call("strategy_publish", {"strategy_id": strategy["id"], "expected_revision": edited["revision"],
-                                      "first": True, "request_id": "p"})
-    successor = service.call("run_create", {"account_id": opened["id"], "strategy_id": strategy["id"],
-                                            "title": "B", "request_id": "r"})
+    successor = service.call("strategy_update", {"strategy_id": strategy["id"], "expected_revision": edited["revision"],
+                                                 "definition": {"body": "rules"}, "reason": "init", "request_id": "p"})
     assert successor["version"]["number"] == 1
-    assert service.call("run_query", {"run_id": carryover})["version"] is None
-    sale = {"run_id": carryover, "security": "SH.600000", "side": "sell", "quantity": 10, "price": "10",
+    assert service.call("strategy_query", {"strategy_id": carryover})["method"]["version"] is None
+    sale = {"strategy_id": carryover, "security": "SH.600000", "side": "sell", "quantity": 10, "price": "10",
             "effective_at": "2026-11-02T09:30:00", "overrides": {"commission": "0.20"}, "request_id": "sale",
             "reason": "存量减仓"}
     recorded = service.call("trade_record", sale)
@@ -78,18 +76,18 @@ def test_opening_to_broker_reconciliation(ledger):
                                                      "reason": "按回单"})
     service.call("trade_correct", {"trade_id": recorded["id"], "changes": changes, "reason": "按回单",
                                    "preview_id": preview["preview_id"], "request_id": "fix"})
-    closed = service.call("run_close", {"run_id": carryover, "effective_at": "2026-11-03T09:30:00",
-                                        "successor_run_id": successor["id"], "request_id": "close",
-                                        "expected_revision": service.call("run_query", {"run_id": carryover})["revision"]})
+    closed = service.call("strategy_close", {"strategy_id": carryover, "effective_at": "2026-11-03T09:30:00",
+                                        "handoff": {"strategy_id": successor["id"], "cash":"0","expected_revision":successor["revision"]}, "request_id": "close",
+                                        "expected_revision": service.call("strategy_query", {"strategy_id": carryover})["identity"]["revision"]})
     assert closed["successor"]["opening_unpriced"] == ["SH.600000"]
     assert closed["current"]["closing"]["returned_cash"] == "109.74"
     result = service.call("reconciliation_compare", {
         "account_id": opened["id"], "cost_basis": "moving_average_v1",
         "csv_text": "type,cash,security,quantity,unit_cost\ncash,1109.74,,,\nposition,,SH.600000,90,9\n"})
     assert result == {"account_id": opened["id"], "status": "matched", "differences": [], "cost_incomparable": []}
-    assert code(lambda: service.call("run_start", {
-        "run_id": successor["id"], "cash": "10", "effective_at": "2026-11-04T09:00:00", "request_id": "start",
-        "expected_revision": service.call("run_query", {"run_id": successor["id"]})["revision"]})) == "ledger_conflict"
+    assert code(lambda: service.call("strategy_start", {
+        "account_id": opened["id"], "strategy_id": successor["id"], "cash": "10", "effective_at": "2026-11-04T09:00:00", "request_id": "start",
+        "expected_revision": service.call("strategy_query", {"strategy_id": successor["id"]})["identity"]["revision"]})) == "ledger_conflict"
 
 
 def test_account_commission_rates_by_security_kind(ledger):
@@ -103,12 +101,11 @@ def test_account_commission_rates_by_security_kind(ledger):
     updated = service.call("account_update", {"account_id": account["id"], "stock_rate": "0.0004", "request_id": "u2"})
     assert (updated["commission_rate"], updated["etf_commission_rate"]) == ("0.0004", "0.0002")
     strategy = service.call("strategy_create", {"title": "费率验证", "request_id": "s"})
-    run = service.call("run_create", {"account_id": account["id"], "strategy_id": strategy["id"], "title": "交易",
-                                      "request_id": "r"})
-    service.call("run_start", {"run_id": run["id"], "cash": "1000000", "effective_at": "2026-11-02T09:00:00",
+    run = strategy
+    service.call("strategy_start", {"account_id": account["id"], "strategy_id": run["id"], "cash": "1000000", "effective_at": "2026-11-02T09:00:00",
                                "expected_revision": run["revision"], "request_id": "start"})
     for n, (security, fee) in enumerate((("SH.600000", "40.00"), ("SZ.159915", "20.00"))):
-        trade = service.call("trade_record", {"run_id": run["id"], "security": security, "side": "buy",
+        trade = service.call("trade_record", {"strategy_id": run["id"], "security": security, "side": "buy",
                                               "quantity": 10000, "price": "10", "request_id": f"t{n}",
                                               "effective_at": "2026-11-02T09:30:00", "reason": "测试"})
         assert trade["fees"]["commission"] == fee
@@ -116,22 +113,18 @@ def test_account_commission_rates_by_security_kind(ledger):
 
 def test_strategy_body_versions_activity_and_saved_performance(ledger):
     service = admin(ledger)
-    strategy = service.call("strategy_create", {"title": "人工", "definition": {"body": "人判断，Agent 复核"},
-                                                "request_id": "s"})
-    assert strategy["definition"] == {"body": "人判断，Agent 复核"}
+    strategy = service.call("strategy_create", {"title": "人工", "request_id": "s"})
     account = service.call("account_open", {"title": "券商", "cash": "1000", "stock_rate": "0.0003", "as_of": CUTOFF,
                                             "request_id": "o"})
-    run = service.call("run_create", {"account_id": account["id"], "strategy_id": strategy["id"], "title": "交易",
-                                      "request_id": "r"})
-    service.call("run_start", {"run_id": run["id"], "cash": "500", "effective_at": "2026-11-02T09:30:00",
+    run = strategy
+    service.call("strategy_start", {"account_id": account["id"], "strategy_id": run["id"], "cash": "500", "effective_at": "2026-11-02T09:30:00",
                                "expected_revision": run["revision"], "request_id": "start"})
-    version = service.call("strategy_publish", {"strategy_id": strategy["id"], "first": True, "request_id": "v",
-                                                "expected_revision": strategy["revision"]})
-    service.call("run_apply_version", {"run_id": run["id"], "version": version["number"], "request_id": "a",
-                                       "expected_revision": service.call("run_query", {"run_id": run["id"]})["revision"]})
-    assert service.call("run_query", {"run_id": run["id"], "view": "versions"})[0]["version"]["id"] == version["id"]
-    service.call("run_activity_add", {"run_id": run["id"], "kind": "pre_trade_review", "request_id": "act"})
-    report = service.call("review_save", {"run_id": run["id"], "kind": "performance", "offline": True,
+    edited = service.call("strategy_update", {"strategy_id": strategy["id"], "request_id": "v",
+                                              "definition": {"body": "人判断，Agent 复核"}, "reason":"method",
+                                              "expected_revision": 2})
+    assert service.call("strategy_query", {"strategy_id": run["id"], "view": "versions"})[0] == edited["version"]
+    service.call("strategy_activity_add", {"strategy_id": run["id"], "kind": "pre_trade_review", "request_id": "act"})
+    report = service.call("review_save", {"strategy_id": run["id"], "kind": "performance", "offline": True,
                                           "request_id": "perf"})
     assert report["snapshot"]["performance"]["profit"] == "0.00"
     assert service.call("valuation_query", {"account_id": account["id"], "offline": True})["total_assets"] == "1000.00"

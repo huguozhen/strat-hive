@@ -13,7 +13,7 @@ from strathive.cli import app as cli
 from strathive.core.rules import LedgerError
 from strathive.remote import access, notify
 from test_ledger import ledger  # noqa: F401  (fixture)
-from test_strategy_management import setup_run
+from test_strategy_management import setup_strategy
 
 TERMS = {"valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1000, "quantity_max": 2000, "price_max": "3.50"}
 SECRET = notify.new_secret()
@@ -38,7 +38,7 @@ class Receiver:
 
 
 def config(**agent):
-    entry = {"token_sha256": "x", "grants": list(access.ROLES["steward"]), "all_objects": True, **agent}
+    entry = {"format_version": 2, "token_sha256": "x", "grants": list(access.ROLES["steward"]), "all_objects": True, **agent}
     return {"agents": {"hermes": entry},
             "notify": {"hermes": {"agent": "hermes", "url": "http://127.0.0.1:8644/webhooks/strathive",
                                   "profile": "standard-webhooks", "secret": SECRET,
@@ -49,8 +49,8 @@ def notifier(ledger, clock, settings, receiver):
     return notify.Notifier(ledger, load_config=lambda: settings, send=receiver, clock=lambda: clock.time.timestamp())
 
 
-def submit(ledger, clock, run, **kwargs):
-    return ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at}, source="grid", **kwargs)
+def submit(ledger, clock, strategy, **kwargs):
+    return ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at}, source="grid", **kwargs)
 
 
 def verify(headers, body, secret=SECRET):
@@ -62,14 +62,14 @@ def verify(headers, body, secret=SECRET):
 
 
 def test_pushes_what_needs_the_person_signed_and_in_order(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     receiver, settings = Receiver(), config()
     worker = notifier(ledger, clock, settings, receiver)
-    submit(ledger, clock, run)  # before the subscription existed: not replayed
+    submit(ledger, clock, strategy)  # before the subscription existed: not replayed
     worker.run_once()
     assert receiver.requests == []
-    plan = submit(ledger, clock, run, reason="跌破网格下沿")
-    ledger.record_trade(run, "159915", "buy", 1000, "3.4", clock.advance(), instruction_id=plan["id"])
+    plan = submit(ledger, clock, strategy, reason="跌破网格下沿")
+    ledger.record_trade(strategy, "159915", "buy", 1000, "3.4", clock.advance(), instruction_id=plan["id"])
     worker.run_once()
     assert receiver.names == ["instruction.submitted"]  # fills are the steward's own news
     url, body, headers, raw = receiver.requests[0]
@@ -77,16 +77,16 @@ def test_pushes_what_needs_the_person_signed_and_in_order(ledger):
     assert headers["webhook-id"] == body["eventId"] == f"strathive-{body['cursor']}"
     assert body["data"]["instruction_id"] == plan["id"] and "跌破网格下沿" in body["data"]["text"]
     assert ledger.instructions(plan["id"])["notifications"][0]["status"] == "delivered"
-    pending = [i for i in ledger.assess_run(run)["issues"] if i["code"] == "instruction_pending"]
+    pending = [i for i in ledger.assess_strategy(strategy)["issues"] if i["code"] == "instruction_pending"]
     assert pending[0]["delivery"] in {"delivered", "none"}
 
 
 def test_the_stewards_own_actions_are_not_echoed(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     receiver, settings = Receiver(), config()
     worker = notifier(ledger, clock, settings, receiver)
     worker.run_once()
-    first, second = submit(ledger, clock, run), submit(ledger, clock, run)
+    first, second = submit(ledger, clock, strategy), submit(ledger, clock, strategy)
     ledger.change_instruction(first["id"], "cancel", reason="用户：不做了", source="hermes")
     ledger.change_instruction(second["id"], "cancel", reason="信号消失", source="grid")
     worker.run_once()
@@ -95,11 +95,11 @@ def test_the_stewards_own_actions_are_not_echoed(ledger):
 
 
 def test_retries_keep_the_id_hold_the_queue_and_give_up(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     receiver, settings = Receiver(), config()
     worker = notifier(ledger, clock, settings, receiver)
     worker.run_once()
-    first, second = submit(ledger, clock, run), submit(ledger, clock, run)
+    first, second = submit(ledger, clock, strategy), submit(ledger, clock, strategy)
     receiver.answers = [503]
     worker.run_once()
     assert len(receiver.requests) == 1
@@ -112,27 +112,27 @@ def test_retries_keep_the_id_hold_the_queue_and_give_up(ledger):
     assert receiver.requests[0][2]["webhook-timestamp"] != receiver.requests[1][2]["webhook-timestamp"]
     assert [n["attempts"] for n in ledger.instructions(first["id"])["notifications"]] == [2]
 
-    third = submit(ledger, clock, run)
+    third = submit(ledger, clock, strategy)
     receiver.answers = [ConnectionError("refused")] * 50
     for _ in range(40):
         clock.advance(60)
         worker.run_once()
     failed = ledger.instructions(third["id"])["notifications"][0]
     assert failed["status"] == "failed" and "ConnectionError" in failed["last_error"]
-    issues = [i for i in ledger.assess_run(run)["issues"] if i["code"] == "notification_failed"]
+    issues = [i for i in ledger.assess_strategy(strategy)["issues"] if i["code"] == "notification_failed"]
     assert issues and issues[0]["instruction_id"] == third["id"] and issues[0]["severity"] == "high"
     receiver.answers = []
-    later = submit(ledger, clock, run)
+    later = submit(ledger, clock, strategy)
     worker.run_once()
     assert receiver.requests[-1][1]["data"]["instruction_id"] == later["id"]  # the queue moved on
 
 
 def test_a_refusal_fails_at_once_and_an_unknown_agent_is_reported(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     receiver, settings = Receiver(), config()
     worker = notifier(ledger, clock, settings, receiver)
     worker.run_once()
-    plan = submit(ledger, clock, run)
+    plan = submit(ledger, clock, strategy)
     receiver.answers = [404]  # Hermes answers a bad signature with 404
     worker.run_once()
     assert ledger.instructions(plan["id"])["notifications"][0]["status"] == "failed"
@@ -142,24 +142,24 @@ def test_a_refusal_fails_at_once_and_an_unknown_agent_is_reported(ledger):
 
 
 def test_only_runs_in_the_stewards_grant_are_pushed(ledger):
-    clock, account, strategy, run = setup_run(ledger)
-    other = ledger.create_run(strategy, account, "另一套")["id"]
-    ledger.start_run(other, "0", clock.advance())
-    receiver, settings = Receiver(), config(all_objects=False, runs=[run])
+    clock, account, strategy = setup_strategy(ledger)
+    other = ledger.create_strategy("另一套")["id"]
+    ledger.start_strategy(other, account, "0", clock.advance())
+    receiver, settings = Receiver(), config(all_objects=False, strategies=[strategy])
     worker = notifier(ledger, clock, settings, receiver)
     worker.run_once()
     submit(ledger, clock, other)
-    mine = submit(ledger, clock, run)
+    mine = submit(ledger, clock, strategy)
     worker.run_once()
     assert [body["data"]["instruction_id"] for _, body, _, _ in receiver.requests] == [mine["id"]]
 
 
 def test_the_deadline_sweep_runs_in_the_service_and_reminds_the_person(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     receiver, settings = Receiver(), config()
     worker = notifier(ledger, clock, settings, receiver)
     worker.run_once()
-    submit(ledger, clock, run)
+    submit(ledger, clock, strategy)
     worker.run_once()
     clock.time = clock.time.replace(hour=14, minute=40)
     worker.run_once()
@@ -201,3 +201,29 @@ def test_subscriptions_are_managed_on_the_server(tmp_path):
     assert notify.test(access.load(), "hermes", send=lambda u, b, h: sent.append((b, h)) or 204)["status"] == 204
     assert verify(sent[0][1], sent[0][0], secret)
     assert call("notify", "remove", "hermes")["removed"]
+
+
+@pytest.mark.parametrize("action", ["retry", "skip"])
+def test_unresolved_legacy_delivery_holds_subscription_until_review(ledger, action, monkeypatch):
+    clock, _, strategy = setup_strategy(ledger)
+    receiver = Receiver()
+    worker = notifier(ledger, clock, config(), receiver)
+    worker.run_once()
+    submit(ledger, clock, strategy)
+    receiver.answers = [503]
+    worker.run_once()
+    with ledger.store.transaction(write=True) as tx:
+        delivery, = tx.find("notification_delivery")
+        tx.update("notification_delivery", delivery["id"], status="legacy_pending")
+    submit(ledger, clock, strategy)
+    clock.advance(120)
+    worker.run_once()
+    assert "migration_conflict" in worker.status()["hermes"]["error"]
+    assert len(receiver.requests) == 1
+    monkeypatch.setattr("strathive.core.strategies.utc_now", clock)
+    result = CliRunner().invoke(cli, ["--db", str(ledger.store.path), "db", "resolve-delivery",
+                                      str(delivery["id"]), action])
+    assert result.exit_code == 0, result.output
+    clock.advance(120)
+    worker.run_once()
+    assert receiver.names.count("instruction.submitted") == (3 if action == "retry" else 2)

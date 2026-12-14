@@ -1,10 +1,10 @@
-"""Editable strategy definitions, immutable releases and effective run versions."""
+"""Independent strategies with immutable, immediately effective methods."""
 
 from datetime import datetime, timezone
 import json
 
-from .requests import recoverable_write
-from .rules import require, timestamp, quantity
+from hashlib import sha256
+from .rules import require, quantity
 
 
 def utc_now():
@@ -14,6 +14,10 @@ def utc_now():
 def check_revision(row, expected):
     if expected is not None:
         require(expected == row["revision"], f"record changed (current revision {row['revision']})", "revision_conflict")
+
+
+def method_digest(data):
+    return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def definition_payload(data):
@@ -44,98 +48,102 @@ def resolve_version(tx, strategy_id, version=None):
     return matches[0]
 
 
-def version_events(tx, run_id, as_of=None):
-    events = tx.find("run_version_event", run_id=run_id)
+def version_events(tx, strategy_id, as_of=None):
+    events = tx.find("strategy_version_event", strategy_id=strategy_id)
     return sorted((e for e in events if as_of is None or e["effective_at"] <= as_of),
                   key=lambda e: (e["effective_at"], e["id"]))
 
 
-def version_at(tx, run, as_of=None):
-    if run["status"] == "draft":
-        ident = run["strategy_version_id"] if as_of is None else None
-    else:
-        history = version_events(tx, run["id"], as_of)
-        ident = history[-1]["version_id"] if history else None
+def version_at(tx, strategy, as_of=None):
+    history = version_events(tx, strategy["id"], as_of)
+    ident = history[-1]["version_id"] if history else None
     return tx.get("strategy_version", ident) if ident is not None else None
 
 
-def record_start_version(tx, run, at, now):
-    if run["strategy_version_id"] is not None:
-        tx.add("run_version_event", run_id=run["id"], version_id=run["strategy_version_id"],
-               effective_at=at, recorded_at=now, source="start", reason="")
-
-
-def state_at(tx, run, at):
-    if run["started_at"] is None or at < run["started_at"]:
+def state_at(tx, strategy, at):
+    if strategy["started_at"] is None or at < strategy["started_at"]:
         return "draft"
-    if run["closed_at"] is not None and at >= run["closed_at"]:
+    if strategy["closed_at"] is not None and at >= strategy["closed_at"]:
         return "closed"
-    history = [e for e in tx.find("run_state_event", run_id=run["id"])
+    history = [e for e in tx.find("strategy_state_event", strategy_id=strategy["id"])
                if e["effective_at"] <= at]
     event = max(history, key=lambda e: (e["effective_at"], e["id"]), default=None)
     return event["status"] if event else None
 
 
 class StrategyUseCases:
-    def create_strategy(self, title, description="", *, definition=None):
-        require(isinstance(title, str) and bool(title.strip()), "name is required")
+    def _draft(self, tx, title, description, definition):
+        require(isinstance(title, str) and title.strip(), "name is required")
         require(isinstance(description, str), "description must be text")
         now = self.now()
+        return tx.add("strategy", name=title.strip(), description=description, definition=definition,
+                      purpose="normal", status="draft", revision=1, created_at=now, updated_at=now)
+
+    def create_strategy(self, title, description=""):
         with self.store.transaction(write=True) as tx:
-            strategy = tx.add("strategy", name=title.strip(), description=description,
-                              definition=definition_payload(definition), revision=1, created_at=now, updated_at=now)
-            return {**strategy, "versioning_enabled": False, "version": None}
+            return {**self._draft(tx, title, description, {}), "version": None}
 
-    @staticmethod
-    def _present_strategy(tx, strategy):
-        latest = resolve_version(tx, strategy["id"])
-        fields = ("name", "description", "definition")
-        return {**strategy, "versioning_enabled": latest is not None, "version": latest,
-                "has_unpublished_changes": latest is not None and any(strategy[k] != latest[k] for k in fields)}
+    def _commit_method(self, tx, strategy, reason, source, *, restored=None, review_id=None):
+        ident = strategy["id"]
+        require(reason and reason.strip(), "method changes require a reason")
+        if review_id is not None:
+            require(tx.get("strategy_review", review_id)["strategy_id"] == ident, "foreign review")
+        now = strategy["updated_at"]
+        latest = resolve_version(tx, ident)
+        prior = version_events(tx, ident)
+        require(not prior or prior[-1]["effective_at"] <= now, "version time conflict", "ledger_conflict")
+        version = tx.add("strategy_version", strategy_id=ident, number=1 if not latest else latest["number"] + 1,
+                         created_at=now, created_by=self.actor, name=strategy["name"], description=strategy["description"],
+                         definition=strategy["definition"], reason=reason, source=source, review_id=review_id,
+                         restored_from_version_id=restored)
+        tx.add("strategy_version_event", strategy_id=ident, version_id=version["id"], effective_at=now,
+               recorded_at=now, source=source, reason=reason, review_id=review_id)
+        return version
 
-    def strategies(self, strategy_id=None):
-        with self.store.transaction() as tx:
-            if strategy_id is not None:
-                return self._present_strategy(tx, tx.get("strategy", strategy_id))
-            return [self._present_strategy(tx, row) for row in tx.find("strategy")]
-
-    def edit_strategy(self, strategy_id, title=None, description=None, *, definition=None, expected_revision=None):
+    def edit_strategy(self, strategy_id, title=None, description=None, *, definition=None, expected_revision=None,
+                      restore_version=None, reason="", review_id=None):
         with self.store.transaction(write=True) as tx:
             row = tx.get("strategy", strategy_id)
             check_revision(row, expected_revision)
+            require(row["status"] in {"draft", "active", "paused"}, "strategy is frozen", "ledger_conflict")
             changes = {}
             if title is not None:
-                require(isinstance(title, str) and bool(title.strip()), "name is required")
+                require(title.strip(), "name is required")
                 changes["name"] = title.strip()
             if description is not None:
-                require(isinstance(description, str), "description must be text")
                 changes["description"] = description
+            restored = None
+            if restore_version is not None:
+                require(definition is None and not changes, "restore only replaces the method")
+                original = resolve_version(tx, strategy_id, restore_version)
+                definition, restored = original["definition"], original["id"]
             if definition is not None:
                 changes["definition"] = definition_payload(definition)
-            if any(row[k] != value for k, value in changes.items()):
+            require(changes, "no updates")
+            changes = {k: v for k, v in changes.items() if method_digest(row[k]) != method_digest(v)}
+            if changes:
                 row = tx.update("strategy", strategy_id, **changes, updated_at=self.now(), revision=row["revision"] + 1)
-            return self._present_strategy(tx, row)
+                if "definition" in changes:
+                    self._commit_method(tx, row, reason, "restore" if restored else "update",
+                                        restored=restored, review_id=review_id)
+            return {**row, "version": version_at(tx, row)}
 
-    def create_version(self, strategy_id, *, reason="", expected_revision=None, request_id=None, first=False,
-                       review_id=None):
-        return recoverable_write(self.store, "strategy.version.create", self._publish_version, request_id,
-                                 strategy_id=strategy_id, reason=reason, expected_revision=expected_revision, first=first, review_id=review_id)
-
-    def _publish_version(self, tx, strategy_id, reason, expected_revision, first, review_id):
-        strategy = tx.get("strategy", strategy_id)
-        check_revision(strategy, expected_revision)
-        latest = resolve_version(tx, strategy_id)
-        require(not first or latest is None, "versioning is already enabled", "ledger_conflict")
-        require(isinstance(reason, str), "reason must be text")
-        if review_id is not None:
-            review = tx.get("run_review", review_id)
-            require(tx.get("run", review["run_id"])["strategy_id"] == strategy_id, "review belongs to another strategy")
-        now = self.now()
-        version = tx.add("strategy_version", strategy_id=strategy_id, number=1 if latest is None else latest["number"] + 1,
-                         created_at=now, name=strategy["name"], description=strategy["description"],
-                         definition=strategy["definition"], reason=reason, source="created", review_id=review_id)
-        tx.update("strategy", strategy_id, revision=strategy["revision"] + 1, updated_at=now)
-        return version
+    def fork_strategy(self, source_strategy_id, title, *, from_version=None, from_revision=None, description=""):
+        require((from_version is None) != (from_revision is None), "choose one source snapshot")
+        with self.store.transaction(write=True) as tx:
+            parent = tx.get("strategy", source_strategy_id)
+            require(parent["purpose"] != "carryover", "cannot fork a carryover")
+            check_revision(parent, from_revision)
+            source = resolve_version(tx, source_strategy_id, from_version) if from_version is not None else parent
+            definition = source["definition"]
+            require(definition, "empty method; create a blank strategy")
+            child = self._draft(tx, title, description, definition)
+            version = self._commit_method(tx, child, "Fork", "fork")
+            origin = tx.add("strategy_origin", strategy_id=child["id"], source_strategy_id=source_strategy_id,
+                            source_version_id=source["id"] if from_version is not None else None,
+                            source_revision=from_revision, created_at=child["created_at"], created_by=self.actor,
+                            snapshot_digest=method_digest(definition))
+            return {**child, "version": version, "origin": origin}
 
     def versions(self, strategy_id, version=None):
         with self.store.transaction() as tx:
@@ -144,45 +152,12 @@ class StrategyUseCases:
             tx.get("strategy", strategy_id)
             return sorted(tx.find("strategy_version", strategy_id=strategy_id), key=lambda row: row["number"])
 
-    def run_versions(self, run_id):
+    def strategy_versions(self, strategy_id):
         with self.store.transaction() as tx:
-            run = tx.get("run", run_id)
-            return self._run_version_timeline(tx, run)
+            strategy = tx.get("strategy", strategy_id)
+            return self._strategy_version_timeline(tx, strategy)
 
     @staticmethod
-    def _run_version_timeline(tx, run):
+    def _strategy_version_timeline(tx, strategy):
         return [{**event, "version": tx.get("strategy_version", event["version_id"])}
-                for event in version_events(tx, run["id"])]
-
-    def apply_run_version(self, run_id, version, *, effective_at=None, reason="", review_id=None,
-                          expected_revision=None, request_id=None):
-        return recoverable_write(self.store, "run.version.apply", self._apply_run_version, request_id, run_id=run_id,
-                                 version=version, effective_at=effective_at, reason=reason, review_id=review_id,
-                                 expected_revision=expected_revision)
-
-    def _apply_run_version(self, tx, run_id, version, effective_at, reason, review_id, expected_revision):
-        run = tx.get("run", run_id)
-        check_revision(run, expected_revision)
-        require(run["status"] in {"draft", "active", "paused"}, "closed runs cannot apply a version", "ledger_conflict")
-        selected = resolve_version(tx, run["strategy_id"], quantity(version))
-        require(isinstance(reason, str), "reason must be text")
-        if review_id is not None:
-            require(tx.get("run_review", review_id)["run_id"] == run_id, "review belongs to a different run")
-        if run["status"] == "draft":
-            require(effective_at is None and review_id is None, "draft selection takes effect at startup")
-            updated = tx.update("run", run_id, strategy_version_id=selected["id"], revision=run["revision"] + 1)
-            return {**updated, "version": selected}
-        now = self.now()
-        at = now if effective_at is None else timestamp(effective_at)
-        latest = version_events(tx, run_id)
-        require(run["started_at"] <= at <= now and timestamp(selected["created_at"]) <= at,
-                "version time must be within the run and at or after publication", "ledger_conflict")
-        require(not latest or latest[-1]["effective_at"] <= at,
-                "version time precedes the last change", "ledger_conflict")
-        require(at == now or bool(reason.strip()), "backdated version applications require a reason")
-        if latest and latest[-1]["version_id"] == selected["id"]:
-            return {**latest[-1], "version": selected, "run_revision": run["revision"]}
-        event = tx.add("run_version_event", run_id=run_id, version_id=selected["id"], effective_at=at,
-                       recorded_at=now, source="applied", reason=reason, review_id=review_id)
-        tx.update("run", run_id, revision=run["revision"] + 1)
-        return {**event, "version": selected, "run_revision": run["revision"] + 1}
+                for event in version_events(tx, strategy["id"])]

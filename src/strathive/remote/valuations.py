@@ -30,20 +30,20 @@ class ValuationWorker:
             self._stop.wait(900)
 
     def run_once(self):
-        for run_id in self.app.pending_valuations():
+        for strategy_id in self.app.pending_valuations():
             if self._stop.is_set():
                 return
             try:
-                plan = self.app.boundary_plan(run_id, incoming_only=True)
+                plan = self.app.boundary_plan(strategy_id, incoming_only=True)
                 if self._stop.is_set():
                     return
-                if not any(plan['prices'].values()):
+                if not plan['exit_prices'] and not any(plan['prices'].values()):
                     continue
                 with self.app.store.transaction(write=True) as tx:
                     self.app._complete_boundaries(tx, plan)
-                log.info("valuation backfill run=%s prices=%s", run_id,
+                log.info("valuation backfill strategy=%s prices=%s", strategy_id,
                          sum(len(prices) for prices in plan['prices'].values()))
             except LedgerError as exc:
-                log.warning("valuation backfill run=%s error=%s", run_id, exc.code)
+                log.warning("valuation backfill strategy=%s error=%s", strategy_id, exc.code)
             except Exception:
-                log.exception("valuation backfill failed run=%s", run_id)
+                log.exception("valuation backfill failed strategy=%s", strategy_id)

@@ -9,12 +9,13 @@ from .instructions import InstructionUseCases, trade_identity
 from .trade_facts import TradeFactUseCases
 from .monitoring import MonitoringUseCases
 from .replay import rebuild
+from .liquidation import Liquidation, exit_mark
 from .rules import (
     COST_BASIS, SHANGHAI, LedgerError, decimal, fees_for, money,
     money_text, quantity, require, timestamp, to_cents,
 )
 
-from .strategies import (StrategyUseCases, check_revision, record_start_version, resolve_version,
+from .strategies import (StrategyUseCases, check_revision,
                          state_at, utc_now, version_at, version_events)
 
 TRANSITIONS = {"active": {"paused"}, "paused": {"active"}}
@@ -51,7 +52,7 @@ def resolve(find, value):
     return candidates[0]
 
 
-class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, MonitoringUseCases):
+class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCases, MonitoringUseCases):
     """统一的账本业务入口，CLI 和其他客户端共用这里的校验与事务。"""
 
     def __init__(self, store):
@@ -123,23 +124,21 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
                 require(parsed <= opened_date, "position date is after account opening")
                 position_date = parsed.isoformat()
             holdings[symbol] = (quantity(row["quantity"]), str(decimal(row["unit_cost"], "unit cost")), position_date)
-        require(not allocations, "opening holdings belong to the account's carryover run; omit allocations")
-        assigned_cash = money(opening_cash if opening_cash is not None else "0", "opening run cash")
+        require(not allocations, "opening holdings belong to the account's carryover strategy; omit allocations")
+        assigned_cash = money(opening_cash if opening_cash is not None else "0", "opening strategy cash")
         require(assigned_cash <= initial_cash and (holdings or not assigned_cash), "invalid carryover cash")
         account = tx.add("account", name=name(title), commission_rate=stock_rate, etf_commission_rate=etf_rate,
                          opened_at=opened_at, initial_cash=initial_cash, current={}, ledger_revision=0)
         if holdings:
             now = self.now()
-            carryover = tx.find("strategy", system_key="opening_holdings")
-            strategy = carryover[0] if carryover else tx.add(
-                "strategy", name="存量承接", description="承接资金账户期初持仓", definition={}, revision=1,
-                created_at=now, updated_at=now, system_key="opening_holdings")
-            run = tx.add("run", account_id=account["id"], strategy_id=strategy["id"], name=f"{account['name']} · 存量承接",
-                         status="active", started_at=opened_at, opening_cash=assigned_cash, revision=1, purpose="carryover")
-            self._state(tx, run["id"], "active", opened_at, now, "account opening")
+            strategy = tx.add("strategy", account_id=account["id"], name=f"{account['name']} · 存量承接",
+                              status="active", started_at=opened_at, revision=1, purpose="carryover",
+                              definition={}, description="", created_at=now, updated_at=now)
+            self._event(tx, account["id"], "start", opened_at, assigned_cash, strategy["id"])
+            self._state(tx, strategy["id"], "active", opened_at, now, "account opening")
             for symbol, (count, unit_cost, position_date) in holdings.items():
                 mark = (market_prices or {}).get(symbol)
-                tx.add("opening_position", run_id=run["id"], symbol=symbol, quantity=count,
+                tx.add("opening_position", strategy_id=strategy["id"], symbol=symbol, quantity=count,
                        position_date=position_date, unit_cost=unit_cost, valuation_meta=mark,
                        valuation_price=mark["price"] if mark else None)
         return rebuild(tx, account["id"])
@@ -162,23 +161,9 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         with self.store.transaction(write=True) as tx:
             return tx.update("account", account_id, **changes)
 
-    def create_run(self, strategy_id, account_id, title, version=None):
-        """创建时解析版本；启动或恢复时仍使用同一条版本记录。"""
-        with self.store.transaction(write=True) as tx:
-            tx.get("account", account_id)
-            selected = resolve_version(tx, strategy_id, version)
-            strategy = tx.get("strategy", strategy_id)
-            require(strategy["system_key"] != "opening_holdings", "carryover runs are created by account opening")
-            run = tx.add("run", account_id=account_id, strategy_id=strategy_id,
-                         strategy_version_id=selected["id"] if selected else None,
-                         name=name(title), status="draft", opening_cash=0, revision=1)
-            rebuild(tx, account_id)
-            return {**run, "version": selected, "has_unpublished_changes":
-                    self._present_strategy(tx, strategy)["has_unpublished_changes"]}
-
     @staticmethod
-    def _state(tx, run_id, status, at, now, reason=""):
-        return tx.add("run_state_event", run_id=run_id, status=status, effective_at=at,
+    def _state(tx, strategy_id, status, at, now, reason=""):
+        return tx.add("strategy_state_event", strategy_id=strategy_id, status=status, effective_at=at,
                       recorded_at=now, reason=reason, source="user")
 
     @staticmethod
@@ -186,60 +171,62 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         account = tx.get("account", account_id)
         tx.update("account", account_id, ledger_revision=account["ledger_revision"] + 1)
 
-    def runs(self, run_id=None):
+    def strategies(self, strategy_id=None):
         with self.store.transaction() as tx:
-            if run_id is None:
-                return [{**run, "version": version_at(tx, run)} for run in tx.find("run")]
-            run = tx.get("run", run_id)
-            account = tx.get("account", run["account_id"])
-            version = version_at(tx, run)
-            return {**run, "version": version, "basis": "versioned" if version else "unversioned",
-                    "version_timeline": self._run_version_timeline(tx, run),
-                    "state_history": tx.find("run_state_event", run_id=run_id),
-                    "monitoring": self._assess(tx, run, self.now()),
-                    "current": account["current"]["runs"].get(str(run_id)),
-                    "trades": self._trade_list(tx, run_id=run_id)}
+            if strategy_id is None:
+                return [{**strategy, "version": version_at(tx, strategy)} for strategy in tx.find("strategy")]
+            strategy = tx.get("strategy", strategy_id)
+            account = tx.get("account", strategy["account_id"]) if strategy["account_id"] else None
+            version = version_at(tx, strategy)
+            return {**strategy, "version": version, "basis": "versioned" if version else "unversioned",
+                    "version_timeline": self._strategy_version_timeline(tx, strategy),
+                    "exit": exit_mark(tx, strategy_id),
+                    "state_history": tx.find("strategy_state_event", strategy_id=strategy_id),
+                    "monitoring": self._assess(tx, strategy, self.now()),
+                    "current": account["current"]["strategies"].get(str(strategy_id)) if account else None,
+                    "origin": next(iter(tx.find("strategy_origin", strategy_id=strategy_id)), None),
+                    "trades": self._trade_list(tx, strategy_id=strategy_id)}
 
-    def transition(self, run_id, status, *, reason="", expected_revision=None, request_id=None):
-        return recoverable_write(self.store, "run.status", self._transition, request_id, run_id=run_id,
+    def transition(self, strategy_id, status, *, reason="", expected_revision=None, request_id=None):
+        return recoverable_write(self.store, "strategy.status", self._transition, request_id, strategy_id=strategy_id,
                                  status=status, reason=reason, expected_revision=expected_revision)
 
-    def _transition(self, tx, run_id, status, reason, expected_revision):
-        run = tx.get("run", run_id)
-        check_revision(run, expected_revision)
-        require(status in TRANSITIONS.get(run["status"], ()), "invalid run status transition", "ledger_conflict")
+    def _transition(self, tx, strategy_id, status, reason, expected_revision):
+        strategy = tx.get("strategy", strategy_id)
+        check_revision(strategy, expected_revision)
+        require(status in TRANSITIONS.get(strategy["status"], ()), "invalid strategy status transition", "ledger_conflict")
         now = self.now()
-        require(run["started_at"] <= now, "run has not started at the current time", "ledger_conflict")
-        self._state(tx, run_id, status, now, now, reason)
-        updated = tx.update("run", run_id, status=status, revision=run["revision"] + 1)
-        self._instruction_run_state(tx, updated, status, now)
+        require(strategy["started_at"] <= now, "strategy has not started at the current time", "ledger_conflict")
+        self._state(tx, strategy_id, status, now, now, reason)
+        updated = tx.update("strategy", strategy_id, status=status, revision=strategy["revision"] + 1)
+        self._instruction_strategy_state(tx, updated, status, now)
         return updated
 
-    def start_run(self, run_id, cash, effective_at, *, request_id=None, expected_revision=None):
-        return recoverable_write(self.store, "run.start", self._start_run, request_id, run_id=run_id, cash=cash,
+    def start_strategy(self, strategy_id, account_id, cash, effective_at, *, request_id=None, expected_revision=None):
+        return recoverable_write(self.store, "strategy.start", self._start_strategy, request_id, strategy_id=strategy_id, account_id=account_id, cash=cash,
                                  effective_at=effective_at, expected_revision=expected_revision)
 
-    def _start_run(self, tx, run_id, cash, effective_at, expected_revision):
-        run = tx.get("run", run_id)
-        check_revision(run, expected_revision)
-        require(run["status"] == "draft", "only draft runs can start", "ledger_conflict")
-        account = tx.get("account", run["account_id"])
+    def _start_strategy(self, tx, strategy_id, account_id, cash, effective_at, expected_revision):
+        strategy = tx.get("strategy", strategy_id)
+        check_revision(strategy, expected_revision)
+        require(strategy["status"] == "draft", "only draft strategies can start", "ledger_conflict")
+        account = tx.get("account", account_id)
         at = self._after_open(account, effective_at)
-        self._event(tx, account["id"], "start", at, money(cash, "starting cash"), run_id)
-        run = tx.update("run", run_id, status="active", started_at=at, revision=run["revision"] + 1)
+        require(at <= self.now(), "future start")
+        strategy = tx.update("strategy", strategy_id, account_id=account["id"], status="active", started_at=at, revision=strategy["revision"] + 1)
         now = self.now()
-        self._state(tx, run_id, "active", at, now)
-        record_start_version(tx, run, at, now)
+        self._event(tx, account["id"], "start", at, money(cash, "starting cash"), strategy_id)
+        self._state(tx, strategy_id, "active", at, now)
         self._touch_account(tx, account["id"])
-        current = rebuild(tx, account["id"])["current"]["runs"][str(run_id)]
-        return {**run, "current": current, "version": version_at(tx, run)}
+        current = rebuild(tx, account["id"])["current"]["strategies"][str(strategy_id)]
+        return {**strategy, "current": current, "version": version_at(tx, strategy)}
 
-    def close_run(self, run_id, effective_at, successor_run_id=None, successor_cash="0", valuations=(),
+    def close_strategy(self, strategy_id, effective_at, successor_strategy_id=None, successor_cash="0", valuations=(),
                   *, request_id=None, cancel_open_instructions=False, expected_revision=None):
         """原运行归零、现金归还和新运行承接在同一个事务内完成。"""
         options = self._close_options(cancel_open_instructions, expected_revision)
-        return recoverable_write(self.store, "run.close", self._close_run, request_id, run_id=run_id, effective_at=effective_at,
-                                 successor_run_id=successor_run_id, successor_cash=successor_cash,
+        return recoverable_write(self.store, "strategy.close", self._close_strategy, request_id, strategy_id=strategy_id, effective_at=effective_at,
+                                 successor_strategy_id=successor_strategy_id, successor_cash=successor_cash,
                                  valuations=valuations, **options)
 
     @staticmethod
@@ -251,20 +238,27 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
             options["expected_revision"] = expected_revision
         return options
 
-    def _close_run(self, tx, run_id, effective_at, successor_run_id, successor_cash, valuations, market_prices=None,
-                   cancel_open_instructions=False, expected_revision=None, account_revision=None):
-        run = tx.get("run", run_id)
-        check_revision(run, expected_revision)
-        require(run["status"] in {"active", "paused"}, "only started runs can close", "ledger_conflict")
-        account = tx.get("account", run["account_id"])
+    def _close_strategy(self, tx, strategy_id, effective_at, successor_strategy_id, successor_cash, valuations, market_prices=None,
+                   cancel_open_instructions=False, expected_revision=None, account_revision=None, successor_revision=None):
+        strategy = tx.get("strategy", strategy_id)
+        check_revision(strategy, expected_revision)
+        require(strategy["status"] in {"active", "paused", "liquidating"}, "only started strategies can close", "ledger_conflict")
+        account = tx.get("account", strategy["account_id"])
         at = self._after_open(account, effective_at)
-        require(at >= run["started_at"], "close is before run start")
-        existing = tx.find("ledger_event", run_id=run_id)
+        require(at >= strategy["started_at"], "close is before strategy start")
+        require(at <= self.now(), "future close")
+        require(all(row["effective_at"] <= at for row in tx.find("strategy_state_event", strategy_id=strategy_id)),
+                "close precedes state change", "ledger_conflict")
+        if strategy["status"] == "liquidating":
+            require(successor_strategy_id is None, "cannot hand off during liquidation", "ledger_conflict")
+            require(not tx.find("trade_fact", account_id=account["id"], resolved_trade_id=None,
+                                candidate_strategy_id=None), "unresolved account fills", "ledger_conflict")
+        existing = tx.find("ledger_event", strategy_id=strategy_id)
         require(all(event["effective_at"] <= at for event in existing),
-                "close is before a recorded run event", "ledger_conflict")
+                "close is before a recorded strategy event", "ledger_conflict")
         if account_revision is not None:
             require(account["ledger_revision"] == account_revision, "ledger changed during handoff pricing; retry", "busy")
-        cancelled = self._close_instructions(tx, run, at, cancel_open_instructions)
+        cancelled = self._close_instructions(tx, strategy, at, cancel_open_instructions)
         cash = money(successor_cash, "successor cash")
         require(isinstance(valuations, (list, tuple)), "valuations must be an array")
         marks = {symbol: {**p, "source": p["provider"]} for symbol, p in (market_prices or {}).items()}
@@ -275,35 +269,35 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
             supplied.add(symbol)
             marks[symbol] = {"price": str(decimal(row["price"], "valuation price", positive=True)),
                              "source": name(row["source"], "valuation source")}
-        if successor_run_id is not None:
-            successor = tx.get("run", successor_run_id)
-            require(successor["status"] == "draft" and successor["account_id"] == account["id"],
-                    "successor must be a draft run in the same account", "ledger_conflict")
-            successor = tx.update("run", successor_run_id, status="active", started_at=at,
+        if successor_strategy_id is not None:
+            successor = tx.get("strategy", successor_strategy_id)
+            check_revision(successor, successor_revision)
+            require(successor["status"] == "draft",
+                    "successor must be a draft strategy in the same account", "ledger_conflict")
+            successor = tx.update("strategy", successor_strategy_id, account_id=account["id"], status="active", started_at=at,
                                   revision=successor["revision"] + 1)
-            self._state(tx, successor_run_id, "active", at, self.now(), "handoff")
-            record_start_version(tx, successor, at, self.now())
+            self._state(tx, successor_strategy_id, "active", at, self.now(), "handoff")
         else:
             require(not cash and not marks, "successor cash and valuations require a successor")
-        event = self._event(tx, account["id"], "close", at, cash, run_id,
-                            {"successor_run_id": successor_run_id, "valuations": marks})
-        changes = [event for event in version_events(tx, run_id) if event["source"] == "applied"]
-        require(not changes or changes[-1]["effective_at"] < at, "close precedes a version change", "ledger_conflict")
-        run = tx.update("run", run_id, status="closed", closed_at=at, revision=run["revision"] + 1)
-        self._state(tx, run_id, "closed", at, self.now())
+        event = self._event(tx, account["id"], "close", at, cash, strategy_id,
+                            {"valuations": marks}, successor_strategy_id=successor_strategy_id)
+        changes = [event for event in version_events(tx, strategy_id) if event["source"] in {"update", "restore"}]
+        require(not changes or changes[-1]["effective_at"] <= at, "close precedes a version change", "ledger_conflict")
+        strategy = tx.update("strategy", strategy_id, status="closed", closed_at=at, revision=strategy["revision"] + 1)
+        self._state(tx, strategy_id, "closed", at, self.now())
         self._touch_account(tx, account["id"])
-        projections = rebuild(tx, account["id"])["current"]["runs"]
-        current = projections[str(run_id)]
+        projections = rebuild(tx, account["id"])["current"]["strategies"]
+        current = projections[str(strategy_id)]
         transferred = {row["symbol"] for row in current["closing"]["positions"]}
         require(marks.keys() <= transferred, "valuations must refer to transferred holdings")
-        return {**run, "event_id": event["id"], "current": current,
-                "successor_run_id": successor_run_id,
-                "successor": projections.get(str(successor_run_id)), "cancelled_instruction_ids": cancelled}
+        return {**strategy, "event_id": event["id"], "current": current,
+                "successor_strategy_id": successor_strategy_id,
+                "successor": projections.get(str(successor_strategy_id)), "cancelled_instruction_ids": cancelled}
 
     @staticmethod
-    def _event(tx, account_id, kind, at, amount=0, run_id=None, details=None):
-        return tx.add("ledger_event", account_id=account_id, run_id=run_id,
-                      kind=kind, amount=amount, effective_at=at, details=details or {})
+    def _event(tx, account_id, kind, at, amount=0, strategy_id=None, details=None, successor_strategy_id=None):
+        return tx.add("ledger_event", account_id=account_id, strategy_id=strategy_id,
+                      kind=kind, amount=amount, effective_at=at, details=details or {}, successor_strategy_id=successor_strategy_id)
 
     def move(self, account_id, kind, amount, effective_at):
         require(kind in {"deposit", "withdraw"}, "unknown cash operation")
@@ -315,44 +309,46 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
             rebuild(tx, account_id)
             return {**event, "amount": money_text(amount)}
 
-    def record_trade(self, run_id, security, side, count, price, effective_at, overrides=None,
+    def record_trade(self, strategy_id, security, side, count, price, effective_at, overrides=None,
                      reason="", note="", *, request_id=None, instruction_id=None,
                      instruction_revision_id=None, external_source=None, external_trade_id=None):
         """记录真实成交并在同一事务重算受影响的运行。"""
         optional = {k: v for k, v in dict(instruction_id=instruction_id, instruction_revision_id=instruction_revision_id,
                                         external_source=external_source, external_trade_id=external_trade_id).items()
                     if v is not None}
-        return recoverable_write(self.store, "trade.add", self._record_trade, request_id, run_id=run_id, security=security,
+        return recoverable_write(self.store, "trade.add", self._record_trade, request_id, strategy_id=strategy_id, security=security,
                                  side=side, count=count, price=price, effective_at=effective_at,
                                  overrides=overrides, reason=reason, note=note, **optional)
 
-    def _record_trade(self, tx, run_id, security, side, count, price, effective_at, overrides, reason, note,
+    def _record_trade(self, tx, strategy_id, security, side, count, price, effective_at, overrides, reason, note,
                       instruction_id=None, instruction_revision_id=None, external_source=None, external_trade_id=None):
-        run = tx.get("run", run_id)
-        account = tx.get("account", run["account_id"])
-        effective_at = self._trade_time(account, run, effective_at)
+        strategy = tx.get("strategy", strategy_id)
+        require(strategy["account_id"] is not None, "before strategy start", "ledger_conflict")
+        account = tx.get("account", strategy["account_id"])
+        effective_at = self._trade_time(account, strategy, effective_at)
         instrument = self._instrument(tx, security, capture=True)
         rate = account["etf_commission_rate"] if instrument["kind"] == "etf" else account["commission_rate"]
         details = self._trade_details(instrument, side, count, price, effective_at,
                                       rate, overrides or {})
-        link = self._instruction_link(tx, run, details, effective_at, instruction_id, instruction_revision_id)
+        link = self._instruction_link(tx, strategy, details, effective_at, instruction_id, instruction_revision_id)
         require_trade_reason(link, reason)
-        previous = trade_identity(tx, run, external_source, external_trade_id)
+        previous = trade_identity(tx, strategy, external_source, external_trade_id)
         if previous is not None:
             event = tx.get("ledger_event", previous["id"])
-            require(previous["run_id"] == run_id and event["effective_at"] == effective_at and
+            require(previous["strategy_id"] == strategy_id and event["effective_at"] == effective_at and
                     all(previous[key] == details[key] for key in ("symbol", "side", "quantity", "overrides")) and
                     Decimal(previous["price"]) == Decimal(details["price"]) and
                     (link is None or link == previous["instruction_revision_id"]),
                     "external trade ID has different content", "request_conflict")
             return self._trade_result(tx, previous, event, instrument)
-        event = self._event(tx, account["id"], "trade", effective_at, run_id=run_id)
-        trade = tx.add("trade", id=event["id"], run_id=run_id, reason=reason, note=note, instruction_revision_id=link,
+        event = self._event(tx, account["id"], "trade", effective_at, strategy_id=strategy_id)
+        trade = tx.add("trade", id=event["id"], strategy_id=strategy_id, reason=reason, note=note, instruction_revision_id=link,
                        external_source=external_source, external_trade_id=external_trade_id, **details)
         self._touch_account(tx, account["id"])
         rebuild(tx, account["id"])
         now = self.now()
         self._touch_instruction_progress(tx, link, now, trade["id"])
+        self._after_fill_change(tx, account["id"])
         return self._trade_result(tx, trade, event, instrument)
 
     def _trade_result(self, tx, trade, event, instrument):
@@ -362,6 +358,8 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
             as_of = max(self.now(), event["effective_at"])
             evidence = self._instruction_view(tx, instruction, as_of)["fills"]
             result["instruction_deviations"] = next((f["deviations"] for f in evidence if f["trade_id"] == trade["id"]), [])
+        if trade["side"] == "buy" and state_at(tx, tx.get("strategy", trade["strategy_id"]), event["effective_at"]) == "liquidating":
+            result["warning"] = "清仓期间实际增仓，已入账，请核对委托和待退出数量。"
         return result
 
     def edit_trade(self, trade_id, changes, *, correction_reason="", request_id=None):
@@ -375,8 +373,8 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         event = tx.get("ledger_event", trade_id)
         old_at = event["effective_at"]
         account = tx.get("account", event["account_id"])
-        run = tx.get("run", trade["run_id"])
-        effective_at = self._trade_time(account, run, changes.get("effective_at", event["effective_at"]),
+        strategy = tx.get("strategy", trade["strategy_id"])
+        effective_at = self._trade_time(account, strategy, changes.get("effective_at", event["effective_at"]),
                                         existing_at=event["effective_at"])
         instrument = self._instrument(tx, changes.get("security", trade["symbol"]), capture=True)
         previous_kind = tx.get("instrument", previous_symbol)["kind"]
@@ -395,9 +393,9 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         link = changes.get("instruction_revision_id", current_link)
         if "instruction_id" in changes:
             require("instruction_revision_id" not in changes, "choose one instruction reference")
-            link = self._instruction_link(tx, run, {**trade, **details}, effective_at, changes["instruction_id"])
+            link = self._instruction_link(tx, strategy, {**trade, **details}, effective_at, changes["instruction_id"])
         elif link is not None:
-            self._instruction_link(tx, run, {**trade, **details}, effective_at, instruction_revision_id=link)
+            self._instruction_link(tx, strategy, {**trade, **details}, effective_at, instruction_revision_id=link)
         if changes.keys() & {"reason", "instruction_id", "instruction_revision_id"}:
             require_trade_reason(link, changes.get("reason", trade["reason"]))
         trade = tx.update("trade", trade_id, **details, instruction_revision_id=link,
@@ -412,7 +410,8 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
                                              notify=bool(details) or link != current_link)
         self._touch_account(tx, account["id"])
         rebuild(tx, account["id"])
-        tx.add("trade_audit", account_id=account["id"], run_id=run["id"], trade_id=trade_id,
+        self._after_fill_change(tx, account["id"])
+        tx.add("trade_audit", account_id=account["id"], strategy_id=strategy["id"], trade_id=trade_id,
                action="edit", reason=correction_reason, recorded_at=now,
                previous={**previous, "effective_at": old_at}, result={**trade, "effective_at": effective_at})
         return self._present_trade(trade, event, instrument, tx)
@@ -433,7 +432,8 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         self._touch_instruction_progress(tx, trade["instruction_revision_id"], now, trade_id, changed=True)
         self._touch_account(tx, event["account_id"])
         rebuild(tx, event["account_id"])
-        tx.add("trade_audit", account_id=event["account_id"], run_id=trade["run_id"], trade_id=trade_id,
+        self._after_fill_change(tx, event["account_id"])
+        tx.add("trade_audit", account_id=event["account_id"], strategy_id=trade["strategy_id"], trade_id=trade_id,
                action="void", reason=reason, recorded_at=now,
                previous={**trade, "effective_at": event["effective_at"]})
         return {"id": trade_id, "deleted": True}
@@ -448,9 +448,9 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
             return self._present_trade(trade, tx.get("ledger_event", trade_id),
                                        tx.get("instrument", trade["symbol"]), tx)
 
-    def trades(self, run_id=None, security=None, start=None, end=None):
+    def trades(self, strategy_id=None, security=None, start=None, end=None):
         with self.store.transaction() as tx:
-            return self._trade_list(tx, run_id=run_id, security=security, start=start, end=end)
+            return self._trade_list(tx, strategy_id=strategy_id, security=security, start=start, end=end)
 
     def reconcile(self, account_id, cash, positions, cost_basis=None):
         with self.store.transaction() as tx:
@@ -472,43 +472,43 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
         incomparable = []
         if cash != money(current["cash"], "account cash"):
             differences.append({"field": "cash", "ledger": current["cash"], "broker": money_text(cash)})
-        run_totals = defaultdict(int)
-        for run in current["runs"].values():
-            for row in run["positions"]:
-                run_totals[row["symbol"]] += row["quantity"]
-        for symbol in sorted(expected.keys() | external.keys() | run_totals.keys()):
+        strategy_totals = defaultdict(int)
+        for strategy in current["strategies"].values():
+            for row in strategy["positions"]:
+                strategy_totals[row["symbol"]] += row["quantity"]
+        for symbol in sorted(expected.keys() | external.keys() | strategy_totals.keys()):
             ledger = expected.get(symbol, {})
             ledger_qty = ledger.get("quantity", 0)
             broker_qty, broker_cost = external.get(symbol, (0, None))
             if ledger_qty != broker_qty:
                 differences.append({"field": "quantity", "symbol": symbol, "ledger": ledger_qty,
                                     "broker": broker_qty})
-            if ledger_qty != run_totals[symbol]:
-                differences.append({"field": "run_quantity", "symbol": symbol, "ledger": ledger_qty,
-                                    "runs": run_totals[symbol]})
+            if ledger_qty != strategy_totals[symbol]:
+                differences.append({"field": "strategy_quantity", "symbol": symbol, "ledger": ledger_qty,
+                                    "strategies": strategy_totals[symbol]})
             if ledger_qty and broker_qty:
                 if cost_basis != COST_BASIS or broker_cost is None:
                     incomparable.append(symbol)
                 elif Decimal(ledger["unit_cost"]) != broker_cost:
                     differences.append({"field": "unit_cost", "symbol": symbol, "ledger": ledger["unit_cost"],
                                         "broker": str(broker_cost)})
-        run_cash = money(current["unallocated_cash"], "unallocated cash") + sum(
-            money(run["cash"], "run cash") for run in current["runs"].values()
+        strategy_cash = money(current["unallocated_cash"], "unallocated cash") + sum(
+            money(strategy["cash"], "strategy cash") for strategy in current["strategies"].values()
         )
-        if run_cash != money(current["cash"], "account cash"):
-            differences.append({"field": "run_cash", "ledger": current["cash"],
-                                "runs_and_unallocated": money_text(run_cash)})
+        if strategy_cash != money(current["cash"], "account cash"):
+            differences.append({"field": "strategy_cash", "ledger": current["cash"],
+                                "strategies_and_unallocated": money_text(strategy_cash)})
         return {"account_id": account_id,
                 "status": "different" if differences else "partial" if incomparable else "matched",
                 "differences": differences, "cost_incomparable": incomparable}
 
     @classmethod
-    def _trade_time(cls, account, run, value, *, existing_at=None):
+    def _trade_time(cls, account, strategy, value, *, existing_at=None):
         at = cls._after_open(account, value)
-        require(run["started_at"] is not None and at >= run["started_at"],
-                "trade is before run start", "ledger_conflict")
-        require(run["closed_at"] is None or at < run["closed_at"] or at == existing_at,
-                "trade is at or after run close", "ledger_conflict")
+        require(strategy["started_at"] is not None and at >= strategy["started_at"],
+                "trade is before strategy start", "ledger_conflict")
+        require(strategy["closed_at"] is None or at < strategy["closed_at"] or at == existing_at,
+                "trade is at or after strategy close", "ledger_conflict")
         return at
 
     @staticmethod
@@ -537,12 +537,12 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
             gross = to_cents(Decimal(trade["price"]) * trade["quantity"])
         basis = {}
         if tx is not None:
-            run = tx.get("run", trade["run_id"])
+            strategy = tx.get("strategy", trade["strategy_id"])
             at = event["effective_at"]
-            version = version_at(tx, run, at)
+            version = version_at(tx, strategy, at)
             basis = {"execution_version_id": version["id"] if version else None,
-                     "executed_while_paused": state_at(tx, run, at) == "paused",
-                     "carryover_buy": run["purpose"] == "carryover" and trade["side"] == "buy"}
+                     "executed_while_paused": state_at(tx, strategy, at) == "paused",
+                     "carryover_buy": strategy["purpose"] == "carryover" and trade["side"] == "buy"}
             if trade["instruction_revision_id"] is not None:
                 revision = tx.get("instruction_revision", trade["instruction_revision_id"])
                 basis["decision_version_id"] = revision["decision_version_id"]
@@ -552,11 +552,11 @@ class Ledger(StrategyUseCases, InstructionUseCases, TradeFactUseCases, Monitorin
                 **{key: {name: money_text(value) if value is not None else None for name, value in trade[key].items()}
                    for key in ("fees", "calculated")}}
 
-    def _trade_list(self, tx, run_id=None, security=None, start=None, end=None):
+    def _trade_list(self, tx, strategy_id=None, security=None, start=None, end=None):
         where = {}
-        if run_id is not None:
-            tx.get("run", run_id)
-            where["run_id"] = run_id
+        if strategy_id is not None:
+            tx.get("strategy", strategy_id)
+            where["strategy_id"] = strategy_id
         if security is not None:
             try:
                 instrument = resolve(lambda **filters: tx.find("instrument", **filters), security)

@@ -41,36 +41,37 @@ def test_opening_allocation_is_atomic_and_retryable(ledger):
         ledger.open_account("Account", "1000", "0.0003", CUTOFF, holdings(), [allocation(strategy, "A", 40)],
                             request_id="opening")
     assert ledger.accounts() == []
-    assert ledger.runs() == []
+    assert len(ledger.strategies()) == 1
     inputs = ("Account", "1000", "0.0003", CUTOFF, holdings())
     account = ledger.open_account(*inputs, request_id="opening")
     assert ledger.open_account(*inputs, request_id="opening") == account
     assert account["current"]["positions"][0]["quantity"] == 100
-    run, = ledger.runs()
+    run = ledger.strategies()[-1]
     assert run["purpose"] == "carryover"
-    assert run["strategy_id"] != strategy["id"]
-    assert account["current"]["runs"][str(run["id"])]["initial_capital"] is None
+    assert run["id"] != strategy["id"]
+    assert account["current"]["strategies"][str(run["id"])]["initial_capital"] is None
     assert account["current"]["unallocated_cash"] == "1000.00"
     second = ledger.open_account("Second", "1000", "0.0003", CUTOFF, holdings(), opening_cash="100")
-    assert ledger.runs()[-1]["strategy_id"] == run["strategy_id"]
+    assert ledger.strategies()[-1]["id"] != run["id"]
     assert second["current"]["unallocated_cash"] == "900.00"
 
 
 def test_versions_handoff_and_late_trade_correction(ledger):
+    from datetime import datetime
+    ledger.clock = lambda: datetime.fromisoformat("2026-11-02T10:00:00+08:00")
     strategy = ledger.create_strategy("A", "before")
-    ledger.create_version(strategy["id"])
+    ledger.edit_strategy(strategy["id"], definition={"body":"1"}, reason="initial")
     account = ledger.open_account("Account", "1000", "0.0003", CUTOFF, holdings())
-    source, = ledger.runs()
-    ledger.edit_strategy(strategy["id"], "B", "after")
-    assert ledger.create_version(strategy["id"])["number"] == 2
-    target = ledger.create_run(strategy["id"], account["id"], "B")
+    source = ledger.strategies()[-1]
+    target = ledger.edit_strategy(strategy["id"], "B", "after", definition={"body":"2"}, reason="update")
+    assert target["version"]["number"] == 2
     assert target["version"]["description"] == "after"
-    assert str(target["id"]) in ledger.accounts(account["id"])["current"]["runs"]
-    assert ledger.runs(target["id"])["current"]["cash"] == "0.00"
-    assert ledger.runs(source["id"])["version"] is None
-    assert ledger.create_run(strategy["id"], account["id"], "old", version=1)["version"]["number"] == 1
+    assert str(target["id"]) not in ledger.accounts(account["id"])["current"]["strategies"]
+    assert ledger.strategies(source["id"])["version"] is None
+    assert ledger.fork_strategy(strategy["id"], "old", from_version=1)["version"]["number"] == 1
 
     ledger.transition(source["id"], "paused")
+    ledger.clock = lambda: datetime.fromisoformat("2026-11-04T10:00:00+08:00")
     trade = ledger.record_trade(source["id"], "浦发银行", "sell", 10, "10", FIRST, {"commission": "0.20"},
                                 request_id="sale", reason="测试")
     assert trade["total_fees"] == "0.25"
@@ -80,12 +81,12 @@ def test_versions_handoff_and_late_trade_correction(ledger):
         ledger.record_trade(source["id"], "浦发银行", "sell", 10, "11", FIRST, request_id="sale", reason="测试")
     assert conflict.value.code == "request_conflict"
     with pytest.raises(LedgerError, match="sell or hand off"):
-        ledger.close_run(source["id"], SECOND)
+        ledger.close_strategy(source["id"], SECOND)
 
     valuation = [{"security": "600000", "price": "11", "source": "sample"}]
     inputs = (source["id"], SECOND, target["id"], "200", valuation)
-    closed = ledger.close_run(*inputs, request_id="close")
-    assert ledger.close_run(*inputs, request_id="close") == closed
+    closed = ledger.close_strategy(*inputs, request_id="close")
+    assert ledger.close_strategy(*inputs, request_id="close") == closed
     assert closed["current"]["cash"] == "0.00"
     assert closed["current"]["positions"] == []
     assert closed["current"]["closing"]["ending_value"] == "1089.75"
@@ -93,9 +94,9 @@ def test_versions_handoff_and_late_trade_correction(ledger):
     assert closed["successor"]["positions"][0]["unit_cost"] == "9.00000000"
 
     ledger.edit_trade(trade["id"], {"quantity": 20})
-    assert ledger.runs(target["id"])["current"]["positions"][0]["quantity"] == 80
-    assert ledger.runs(source["id"])["current"]["closing"]["returned_cash"] == "199.70"
-    with pytest.raises(LedgerError, match="after run close"):
+    assert ledger.strategies(target["id"])["current"]["positions"][0]["quantity"] == 80
+    assert ledger.strategies(source["id"])["current"]["closing"]["returned_cash"] == "199.70"
+    with pytest.raises(LedgerError, match="after strategy close"):
         ledger.record_trade(source["id"], "600000", "sell", 1, "10", "2026-11-04T09:30:00", reason="测试")
     assert ledger.reconcile(account["id"], "1199.70", holdings()[:0])["status"] == "different"
     broker = [{"security": "600000", "quantity": 80, "unit_cost": "9"}]
@@ -105,19 +106,19 @@ def test_versions_handoff_and_late_trade_correction(ledger):
 def test_cash_only_close_rejects_historical_edit_that_leaves_holdings(ledger):
     account = ledger.open_account("Cash only", "1000", "0.0003", CUTOFF)
     strategy = ledger.create_strategy("Strategy")
-    run = ledger.create_run(strategy["id"], account["id"], "Run")
-    with pytest.raises(LedgerError, match="before run start"):
+    run = strategy
+    with pytest.raises(LedgerError, match="before strategy start"):
         ledger.record_trade(run["id"], "159915", "buy", 10, "4", FIRST, reason="测试")
-    ledger.start_run(run["id"], "100", FIRST)
+    ledger.start_strategy(run["id"], account["id"], "100", FIRST)
     with pytest.raises(LedgerError, match="only draft"):
-        ledger.start_run(run["id"], "100", FIRST)
+        ledger.start_strategy(run["id"], account["id"], "100", FIRST)
     purchase = ledger.record_trade(run["id"], "159915", "buy", 10, "4", FIRST, reason="测试")
     assert purchase["fees"] == {"commission": "5.00", "stamp_duty": "0.00", "transfer_fee": "0.00"}
     sale = ledger.record_trade(run["id"], "159915", "sell", 10, "4", SECOND, reason="测试")
-    ledger.close_run(run["id"], SECOND)
+    ledger.close_strategy(run["id"], SECOND)
     with pytest.raises(LedgerError, match="sell or hand off"):
         ledger.delete_trade(sale["id"])
-    assert ledger.runs(run["id"])["current"]["closing"]["returned_cash"] == "90.00"
+    assert ledger.strategies(run["id"])["current"]["closing"]["returned_cash"] == "90.00"
     assert ledger.accounts(account["id"])["current"]["unallocated_cash"] == "990.00"
 
 
@@ -136,8 +137,8 @@ def test_separate_rates_and_historical_trade_fees(ledger):
     assert ledger.open_account("分类费率", "1000000", as_of=CUTOFF,
                                stock_rate="0.0003", etf_rate="0.0001", request_id="rates") == account
     strategy = ledger.create_strategy("交易")
-    run = ledger.create_run(strategy["id"], account["id"], "运行")
-    ledger.start_run(run["id"], "1000000", FIRST)
+    run = strategy
+    ledger.start_strategy(run["id"], account["id"], "1000000", FIRST)
     stock = ledger.record_trade(run["id"], "600000", "buy", 10000, "10", FIRST, reason="测试")
     etf = ledger.record_trade(run["id"], "159915", "buy", 10000, "10", FIRST, reason="测试")
     assert stock["fees"]["commission"] == "30.00"
@@ -165,8 +166,8 @@ def test_correct_security_kind_selects_matching_rate(ledger, security, correctio
     account = ledger.open_account("更正品种", "1000000", as_of=CUTOFF,
                                   stock_rate="0.0003", etf_rate="0.0001")
     strategy = ledger.create_strategy("交易")
-    run = ledger.create_run(strategy["id"], account["id"], "运行")
-    ledger.start_run(run["id"], "1000000", FIRST)
+    run = strategy
+    ledger.start_strategy(run["id"], account["id"], "1000000", FIRST)
     trade = ledger.record_trade(run["id"], security, "buy", 10000, "10", FIRST, reason="测试")
     corrected = ledger.edit_trade(trade["id"], {"security": correction})
     assert corrected["fees"]["commission"] == expected

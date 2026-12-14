@@ -11,7 +11,7 @@ from strathive.core.rules import SHANGHAI, LedgerError, require
 KINDS = ("snapshot", "1m")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch (owner TEXT NOT NULL, watch_id TEXT NOT NULL, revision INTEGER NOT NULL,
-    items TEXT NOT NULL, expires_at TEXT NOT NULL, run_id INTEGER, updated_at TEXT NOT NULL,
+    items TEXT NOT NULL, expires_at TEXT NOT NULL, strategy_id INTEGER, updated_at TEXT NOT NULL,
     PRIMARY KEY (owner, watch_id));
 CREATE TABLE IF NOT EXISTS watch_request (owner TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
     result TEXT NOT NULL, PRIMARY KEY (owner, request_id));
@@ -37,6 +37,12 @@ class WatchRegistry:
         connection = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         try:
             connection.executescript(SCHEMA)
+            if "run_id" in {r[1] for r in connection.execute("PRAGMA table_info(watch)")}:
+                connection.execute("BEGIN IMMEDIATE")
+                if "run_id" in {r[1] for r in connection.execute("PRAGMA table_info(watch)")}:
+                    connection.execute("ALTER TABLE watch RENAME COLUMN run_id TO strategy_id")
+                    connection.execute("UPDATE watch_request SET fingerprint='retired'")
+                connection.commit()
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield connection
             connection.execute("COMMIT")
@@ -49,8 +55,8 @@ class WatchRegistry:
 
     @staticmethod
     def _live(connection, now):
-        rows = connection.execute("SELECT owner, watch_id, revision, items, expires_at, run_id, updated_at FROM watch")
-        return [dict(zip(("owner", "watch_id", "revision", "items", "expires_at", "run_id", "updated_at"), row))
+        rows = connection.execute("SELECT owner, watch_id, revision, items, expires_at, strategy_id, updated_at FROM watch")
+        return [dict(zip(("owner", "watch_id", "revision", "items", "expires_at", "strategy_id", "updated_at"), row))
                 | {"items": json.loads(row[3])} for row in rows
                 if datetime.fromisoformat(row[4]) > now]
 
@@ -68,14 +74,14 @@ class WatchRegistry:
             merged.setdefault(item["symbol"], set()).update(kinds)
         return [{"symbol": s, "kinds": sorted(k)} for s, k in sorted(merged.items())]
 
-    def set(self, owner, watch_id, items, *, request_id, now, expires_at=None, expected_revision=None, run_id=None,
+    def set(self, owner, watch_id, items, *, request_id, now, expires_at=None, expected_revision=None, strategy_id=None,
             default_expires_at=None, validate=None):
         """expires_at is what the caller sent; default_expires_at (e.g. the next close) applies when it is None.
         A retry is matched on the caller's own input before any time-dependent check, so it can cross the close."""
         require(bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", watch_id)), "watch_id is 1-64 letters, digits, '.', '_' or '-'")
         require(isinstance(request_id, str) and 0 < len(request_id.strip()) <= 128, "invalid request ID")
         items = self._items(items)
-        inputs = [watch_id, items, expires_at, expected_revision, run_id]
+        inputs = [watch_id, items, expires_at, expected_revision, strategy_id]
         fingerprint = sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         with self._db(write=True) as db:
             previous = db.execute("SELECT fingerprint, result FROM watch_request WHERE owner=? AND request_id=?",
@@ -102,9 +108,9 @@ class WatchRegistry:
             revision = (current[0] if current else 0) + 1
             if items:
                 db.execute("INSERT OR REPLACE INTO watch VALUES (?,?,?,?,?,?,?)",
-                           (owner, watch_id, revision, json.dumps(items), expiry.isoformat(), run_id, now.isoformat()))
+                           (owner, watch_id, revision, json.dumps(items), expiry.isoformat(), strategy_id, now.isoformat()))
                 result = {"watch_id": watch_id, "revision": revision, "expires_at": expiry.isoformat(),
-                          "items": items, "run_id": run_id, "state": "pending_first_frame", "updated_at": now.isoformat()}
+                          "items": items, "strategy_id": strategy_id, "state": "pending_first_frame", "updated_at": now.isoformat()}
             else:
                 db.execute("DELETE FROM watch WHERE owner=? AND watch_id=?", (owner, watch_id))
                 result = {"watch_id": watch_id, "revision": revision, "released": True, "items": []}
@@ -162,4 +168,4 @@ def readiness(intraday, watch, now):
                                         else 'source_error')
                 state[kind]['errors'] = errors
         items.append(state)
-    return {**{k: watch[k] for k in ("watch_id", "revision", "expires_at", "run_id", "updated_at")}, "items": items}
+    return {**{k: watch[k] for k in ("watch_id", "revision", "expires_at", "strategy_id", "updated_at")}, "items": items}

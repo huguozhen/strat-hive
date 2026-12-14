@@ -1,4 +1,4 @@
-"""Argument shapes for business tools: published in tools/list and checked before any use case runs.
+"""Argument shapes for business tools: published in tools/list and checked before any use case strategies.
 
 The ledger core keeps its own rules (ranges, ownership, state); these shapes only make the expected
 structure discoverable and reject misspelt or unknown fields with their path."""
@@ -99,7 +99,7 @@ class StrategyDefinition(TypedDict, total=False):
 
 @with_config(STRICT)
 class FillFact(TypedDict):
-    """A broker receipt that cannot be assigned to a run yet."""
+    """A broker receipt that cannot be assigned to a strategy yet."""
     security: Security
     side: Side
     count: Count
@@ -154,3 +154,11 @@ def arguments(method, values):
         problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in exc.errors())
         raise LedgerError("invalid_input", problems) from None
     return {name: getattr(model, name) for name in model.model_fields_set}
+
+
+@with_config(STRICT)
+class Handoff(TypedDict):
+    strategy_id: int
+    expected_revision: int
+    cash: Amount
+    valuations: NotRequired[list[HandoffValuation]]

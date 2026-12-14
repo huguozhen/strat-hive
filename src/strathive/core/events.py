@@ -14,7 +14,7 @@ NAMES = PUSHED | {"instruction.rejected", "instruction.filled", "instruction.fil
                   "instruction.noted"}
 TITLES = {"instruction.submitted": "新指令", "instruction.revised": "指令已修改", "instruction.cancelled": "指令已撤回",
           "instruction.expiring": "指令即将到期", "instruction.expired": "指令已到期",
-          "instruction.suspended": "实践暂停，指令暂停执行", "instruction.resumed": "实践恢复，指令恢复有效",
+          "instruction.suspended": "指令暂停执行", "instruction.resumed": "策略恢复，指令恢复有效",
           "instruction.rejected": "指令不执行", "instruction.filled": "指令有新成交",
           "instruction.fill_changed": "指令成交已更正", "instruction.completed": "指令已完结",
           "instruction.noted": "指令备注"}
@@ -45,7 +45,7 @@ def card(name, summary, reason=""):
         price = "不限价"
     side = "买入" if summary["side"] == "buy" else "卖出"
     lines = [f"【{TITLES[name]} #{summary['instruction_id']}】{summary['strategy_name']}"
-             f"（实践 {summary['run_id']} {summary['run_name']}）",
+             f"（策略 {summary['strategy_id']}）",
              f"{side} {summary['code']} {summary['security_name']}  数量 {amount}  {price}",
              f"有效期：{local(terms['valid_from'])} 至 {local(terms['valid_until'])}"]
     if summary["filled_quantity"] or name not in {"instruction.submitted", "instruction.revised"}:
@@ -58,31 +58,31 @@ def card(name, summary, reason=""):
     return "\n".join(lines)
 
 
-def emit(tx, name, *, run_id, at, source, instruction_id=None, data=None):
+def emit(tx, name, *, strategy_id, at, source, instruction_id=None, data=None):
     require(name in NAMES, f"unknown event {name}")
-    return tx.add("event_log", name=name, run_id=run_id, instruction_id=instruction_id, occurred_at=at,
+    return tx.add("event_log", name=name, strategy_id=strategy_id, instruction_id=instruction_id, occurred_at=at,
                   recorded_at=at, source=source, data=data or {})
 
 
 def present(row):
-    return {"id": row["id"], "name": row["name"], "run_id": row["run_id"], "instruction_id": row["instruction_id"],
+    return {"id": row["id"], "name": row["name"], "strategy_id": row["strategy_id"], "instruction_id": row["instruction_id"],
             "occurred_at": row["occurred_at"], "source": row["source"], "data": row["data"]}
 
 
 def envelope(event):
     """The webhook body: one event, its id stable across retries."""
-    return {"eventId": f"strathive-{event['id']}", "name": event["name"], "timestamp": event["occurred_at"],
-            "cursor": event["id"], "data": {**event["data"], "source": event["source"], "run_id": event["run_id"],
+    return {"schema_version": 2, "eventId": f"strathive-{event['id']}", "name": event["name"], "timestamp": event["occurred_at"],
+            "cursor": event["id"], "data": {**event["data"], "source": event["source"], "strategy_id": event["strategy_id"],
                                             "instruction_id": event["instruction_id"]}}
 
 
-def deliveries(tx, *, run_id=None, instruction_id=None, status=None):
+def deliveries(tx, *, strategy_id=None, instruction_id=None, status=None):
     """Delivery records of events, newest last, with the event's name and instruction."""
     sql = ("SELECT d.subscriber, d.event_id, e.name, e.instruction_id, d.status, d.attempts, d.last_status, "
            "d.last_error, d.first_attempt_at, d.delivered_at FROM notification_delivery d "
            "JOIN event_log e ON e.id = d.event_id WHERE 1=1")
     params = []
-    for column, value in (("e.run_id", run_id), ("e.instruction_id", instruction_id), ("d.status", status)):
+    for column, value in (("e.strategy_id", strategy_id), ("e.instruction_id", instruction_id), ("d.status", status)):
         if value is not None:
             sql += f" AND {column} = ?"
             params.append(value)
@@ -96,8 +96,8 @@ def latest(tx):
     return rows or 0
 
 
-def read(tx, *, after=None, runs=None, names=None, limit=100):
-    """Events after a cursor. runs: the run ids the reader may see, None for all. With no cursor the reader starts
+def read(tx, *, after=None, strategies=None, names=None, limit=100):
+    """Events after a cursor. strategies: the strategy ids the reader may see, None for all. With no cursor the reader starts
     at the newest event, so a fresh reader is not handed history it never asked for."""
     require(isinstance(limit, int) and 0 < limit <= LIMIT, f"limit must be 1-{LIMIT}")
     require(names is None or (isinstance(names, list) and set(names) <= NAMES), "unknown event names")
@@ -106,11 +106,11 @@ def read(tx, *, after=None, runs=None, names=None, limit=100):
     require(isinstance(after, int) and after >= 0, "after must be an event cursor")
     sql = "SELECT id FROM event_log WHERE id > ?"
     params = [after]
-    if runs is not None:
-        if not runs:
+    if strategies is not None:
+        if not strategies:
             return {"events": [], "next_after": latest(tx)}
-        sql += f" AND run_id IN ({','.join('?' * len(runs))})"
-        params += sorted(runs)
+        sql += f" AND strategy_id IN ({','.join('?' * len(strategies))})"
+        params += sorted(strategies)
     if names:
         sql += f" AND name IN ({','.join('?' * len(names))})"
         params += names
@@ -118,6 +118,6 @@ def read(tx, *, after=None, runs=None, names=None, limit=100):
     more = len(ids) > limit
     ids = ids[:limit]
     rows = tx.find("event_log", id=ids) if ids else []
-    # A reader filtering by run or name still advances past events it cannot see.
+    # A reader filtering by strategy or name still advances past events it cannot see.
     top = ids[-1] if more else max(ids[-1] if ids else after, latest(tx))
     return {"events": [present(row) for row in rows], "next_after": top, "more": more}

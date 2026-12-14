@@ -16,7 +16,7 @@ from test_indices import Live, build
 from test_intraday import ETF, SESSIONS, Clock, Source, frame, minute
 from test_ledger import ledger
 from test_remote import KEY, agent, code
-from test_strategy_management import setup_run
+from test_strategy_management import setup_strategy
 
 
 def test_1_yesterdays_book_never_becomes_todays_bar():
@@ -36,25 +36,25 @@ def test_1_yesterdays_book_never_becomes_todays_bar():
 
 
 def test_2_a_strategy_withdraws_but_only_the_steward_records_the_persons_reply(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1, "quantity_max": 10}
-    strategy = Business(ledger, agent("run_decide", runs=[run]), KEY)
-    steward = Business(ledger, agent("run_record", runs=[run]), KEY)
-    first = strategy.call("instruction_submit", {"run_id": run, "security": "159915", "side": "buy", "terms": terms,
+    author = Business(ledger, agent("strategy_decide", strategies=[strategy]), KEY)
+    steward = Business(ledger, agent("strategy_record", strategies=[strategy]), KEY)
+    first = author.call("instruction_submit", {"strategy_id": strategy, "security": "159915", "side": "buy", "terms": terms,
                                                  "request_id": "s-1"})
     reject = {"instruction_id": first["id"], "action": "reject", "expected_revision": first["revision"],
               "request_id": "r-1", "reason": "用户：今天不追高"}
-    assert code(lambda: strategy.call("instruction_transition", reject)) == "forbidden"
-    assert code(lambda: steward.call("instruction_submit", {"run_id": run, "security": "159915", "side": "buy",
+    assert code(lambda: author.call("instruction_transition", reject)) == "forbidden"
+    assert code(lambda: steward.call("instruction_submit", {"strategy_id": strategy, "security": "159915", "side": "buy",
                                                             "terms": terms, "request_id": "s-2"})) == "forbidden"
-    assert code(lambda: strategy.call("trade_record", {"run_id": run, "security": "159915", "side": "buy",
+    assert code(lambda: author.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy",
                                                        "quantity": 1, "price": "4", "effective_at": clock.at,
                                                        "request_id": "t-1", "instruction_id": first["id"]})) \
         == "forbidden"
     assert steward.call("instruction_transition", reject)["status"] == "rejected"
-    second = strategy.call("instruction_submit", {"run_id": run, "security": "159915", "side": "buy", "terms": terms,
+    second = author.call("instruction_submit", {"strategy_id": strategy, "security": "159915", "side": "buy", "terms": terms,
                                                   "request_id": "s-3"})
-    withdrawn = strategy.call("instruction_transition", {"instruction_id": second["id"], "action": "cancel",
+    withdrawn = author.call("instruction_transition", {"instruction_id": second["id"], "action": "cancel",
                                                          "expected_revision": second["revision"], "request_id": "c-1",
                                                          "reason": "信号消失"})
     assert withdrawn["status"] == "cancelled"
@@ -62,17 +62,17 @@ def test_2_a_strategy_withdraws_but_only_the_steward_records_the_persons_reply(l
 
 
 def test_3_claiming_a_fill_after_the_preview_requires_a_new_preview(ledger):
-    clock, account, _, run = setup_run(ledger)
-    writer = Business(ledger, agent("run_decide", "run_record", "trade_change", runs=[run]), KEY)
+    clock, account, strategy = setup_strategy(ledger)
+    writer = Business(ledger, agent("strategy_decide", "strategy_record", "trade_change", strategies=[strategy]), KEY)
     at = clock.advance()
-    trade = writer.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
+    trade = writer.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": "4", "effective_at": at, "request_id": "buy-1", "reason": "测试"})
     request = {"trade_id": trade["id"], "reason": "券商撤单"}
     preview = writer.call("trade_void_preview", request)
     revision = ledger.accounts(account)["ledger_revision"]
     fact = ledger.receive_trade_fact(account, {"security": "159915", "side": "buy", "count": 100, "price": "4",
                                                "effective_at": at}, source="broker", reason="回单", external_trade_id="b-1")
-    ledger.resolve_trade_fact(fact["id"], run, trade_id=trade["id"])
+    ledger.resolve_trade_fact(fact["id"], strategy, trade_id=trade["id"])
     assert ledger.accounts(account)["ledger_revision"] == revision  # the claim alone leaves the revision as is
     apply = {**request, "preview_id": preview["preview_id"], "request_id": "void-1"}
     assert code(lambda: writer.call("trade_void", apply)) == "revision_conflict"

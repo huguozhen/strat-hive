@@ -162,7 +162,7 @@ def test_market_only_deployment_needs_no_ledger(tmp_path):
     from mcp.client.streamable_http import streamablehttp_client
 
     db = tmp_path / "absent.sqlite3"
-    token = access.grant(access.load(), "quant", ["market_read", "run_read"])
+    token = access.grant(access.load(), "quant", ["market_read", "strategy_read"])
     listen = [f"127.0.0.1:{free_port('127.0.0.1')}"]
     assert json.loads(strathive("--db", str(db), "remote", "serve", "--listen", listen[0]).stdout)["error"]["code"] \
         == "not_initialized"
@@ -175,11 +175,11 @@ def test_market_only_deployment_needs_no_ledger(tmp_path):
                 await client.initialize()
                 names = {tool.name for tool in (await client.list_tools()).tools}
                 capabilities = await client.call_tool("data_capabilities", {})
-                refused = await client.call_tool("run_query", {})
+                refused = await client.call_tool("strategy_query", {})
                 return names, capabilities, refused
     try:
         names, capabilities, refused = asyncio.run(session())
-        assert "run_query" not in names and "data_capabilities" in names
+        assert "strategy_query" not in names and "data_capabilities" in names
         assert capabilities.structuredContent["result"]["ledger"] is False
         assert json.loads(refused.content[0].text)["code"] == "ledger_unavailable"
         assert json.loads(strathive("remote", "status").stdout)["data"]["ledger"] is None

@@ -93,7 +93,7 @@ def test_valuation_and_facts_unchanged(tmp_path):
     before = ledger.accounts()
     valued = ledger.valuation(account_id=account['id'])
     assert valued['total_assets'] == '2200.00'
-    assert valued['runs']['1']['priced_market_value'] == '1200.00'
+    assert valued['strategies']['1']['priced_market_value'] == '1200.00'
     assert ledger.accounts() == before
     ledger.data.providers['fake'].missing = ('SH.600000',)
     ledger.data.cache = PriceCache(tmp_path / 'empty.db')
@@ -109,22 +109,22 @@ def test_boundary_prices_retries_and_empty_completion(tmp_path):
     strategy = ledger.create_strategy('s')
     inputs = ('a', '1000', '0.0003', CUTOFF, holdings())
     opened = ledger.open_account(*inputs, request_id='opening')
-    assert opened['current']['runs']['1']['initial_capital'] == '1200.00'
+    assert opened['current']['strategies'][str(opened['carryover_strategy_id'])]['initial_capital'] == '1200.00'
     ledger.data.providers['fake'].price = '99'
     assert ledger.open_account(*inputs, request_id='opening') == opened
     assert ledger.accounts()[0]['current']['positions'][0]['unit_cost'] == '9.00000000'
-    target = ledger.create_run(strategy['id'], opened['id'], 'next')
+    target = strategy
     ledger.data.config['selection']['close'] = []
     ledger.data.cache = PriceCache(tmp_path / 'new.db')
-    closed = ledger.close_run(1, '2026-11-03T16:00:00+08:00', target['id'], request_id='close')
+    closed = ledger.close_strategy(opened['carryover_strategy_id'], '2026-11-03T16:00:00+08:00', target['id'], request_id='close')
     assert closed['current']['closing']['ending_value'] is None
     ledger.data.config['selection']['close'] = ['fake']
     completed = ledger.complete_valuation(target['id'])
     assert completed['current']['initial_capital'] == '9900.00'
     ledger.data.providers['fake'].price = '1'
     ledger.complete_valuation(target['id'])
-    assert ledger.runs(target['id'])['current']['initial_capital'] == '9900.00'
-    assert ledger.close_run(1, '2026-11-03T16:00:00+08:00', target['id'], request_id='close') == closed
+    assert ledger.strategies(target['id'])['current']['initial_capital'] == '9900.00'
+    assert ledger.close_strategy(opened['carryover_strategy_id'], '2026-11-03T16:00:00+08:00', target['id'], request_id='close') == closed
 
 
 def test_data_cli_without_ledger_and_configuration_keeps_secrets_private(tmp_path):
@@ -190,19 +190,19 @@ def test_performance_uses_canonical_prices_and_tracks_concentration(tmp_path):
     ledger.clock = lambda: NOW
     account = ledger.open_account('cash', '1000', '0.0003', CUTOFF)
     strategy = ledger.create_strategy('s')
-    run = ledger.create_run(strategy['id'], account['id'], 'r')
-    ledger.start_run(run['id'], '1000', FIRST)
+    run = strategy
+    ledger.start_strategy(run['id'], account["id"], '1000', FIRST)
     ledger.record_trade(run['id'], '600000', 'buy', 10, '9', FIRST, reason="测试")
-    raw = ledger.valuation(run_id=run['id'])
-    perf = ledger.run_performance(run['id'])
+    raw = ledger.valuation(strategy_id=run['id'])
+    perf = ledger.strategy_performance(run['id'])
     assert perf['current_value'] == raw['current']['total_assets'] == '1025.00'
     assert perf['profit'] == '25.00'
     saved = ledger.save_review(run['id'], kind='performance')
     assert saved['snapshot']['performance']['prices']['SH.600000']['provider'] == 'fake'
 
     ledger.configure_monitoring(run['id'], {'mode': 'off', 'max_position_weight': '0.10'})
-    issues = ledger.assess_run(run['id'])['issues']
+    issues = ledger.assess_strategy(run['id'])['issues']
     assert [item['code'] for item in issues] == ['concentration_above_limit']
     ledger.data.cache = PriceCache(tmp_path / 'none.db')
-    assert ledger.assess_run(run['id'], offline=True)['issues'][0]['code'] == 'concentration_unavailable'
+    assert ledger.assess_strategy(run['id'], offline=True)['issues'][0]['code'] == 'concentration_unavailable'
     assert ledger.reviews(review_id=saved['id'])['snapshot']['performance']['current_value'] == '1025.00'
