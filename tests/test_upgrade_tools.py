@@ -196,3 +196,33 @@ def test_skills_are_self_contained():
                 if not link.startswith("http"):
                     assert (page.parent / link).resolve().is_relative_to(skill.resolve()), (page, link)
                     assert (page.parent / link).exists(), (page, link)
+
+
+def test_bridge_unit_environment_file_is_a_bare_path(tmp_path, monkeypatch):
+    """Issue #38: systemd ignores a quoted EnvironmentFile= path."""
+    from strathive import schedule
+    root = tmp_path / "bridge dir%1"
+    root.mkdir()
+    (root / "feishu.env").write_text("FEISHU_APP_ID=x\n")
+    units = tmp_path / "units"
+    monkeypatch.setattr(schedule, "unit_directory", lambda: units)
+    monkeypatch.setattr(schedule, "systemctl", lambda *args: None)
+    check.register_service(root / "config.json", {"openclaw": "openclaw"})
+    text = (units / "strathive-bridge.service").read_text()
+    line = next(x for x in text.splitlines() if x.startswith("EnvironmentFile="))
+    assert line == f"EnvironmentFile={root}/feishu.env".replace("%", "%%")
+    assert '"' not in line
+
+
+def test_check_lists_free_talk_groups_and_rejects_desk(tmp_path):
+    cfg = {"desk": "oc_desk", "owner": "ou"}
+    oc = {"agents": {"entries": {"main": {}, "instruction": {"workspace": str(tmp_path / "workspaces" / "instruction")},
+                                 "sh-abc-2": {}}},
+          "bindings": [{"agentId": "instruction", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_desk"}}},
+                       {"agentId": "sh-abc-2", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_m"}}}],
+          "channels": {"feishu": {"allowFrom": ["ou"], "groupSenderAllowFrom": ["ou"], "requireMention": True,
+                                  "groups": {"oc_m": {"requireMention": False}}}}}
+    ok, detail = check._agents(cfg, tmp_path, oc)
+    assert ok and detail["free_talk"] == {"oc_m": "sh-abc-2"}
+    oc["channels"]["feishu"]["groups"]["oc_desk"] = {"requireMention": False}
+    assert not check._agents(cfg, tmp_path, oc)[0]

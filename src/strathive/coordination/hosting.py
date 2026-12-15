@@ -25,6 +25,8 @@ class Assignment:
     error: str = ""
     checked: int = 0
     issued: bool = False
+    # False lets the owner talk in the manager's group without @. Needs the Feishu "all group messages" scope.
+    mention: bool = True
 
     def schedules(self):
         jobs = {}
@@ -100,6 +102,16 @@ class Coordinator:
             self.registry.save(item)
             return self.sync(strategy)
 
+    def set_mention(self, strategy, required):
+        require(type(required) is bool, "true or false required")
+        with self.registry.lock:
+            item = self.registry.get(strategy)
+            require(item and item.mode == "managed", "only managed strategies have a group")
+            require(item.step != "transferring", "finish the pending handoff first")
+            item.mention = required
+            self.registry.save(item)
+            return self.sync(strategy)
+
     def _retire(self, item):
         name = self.registry.name(item.strategy)
         self.platform.revoke(name, item.strategy)
@@ -156,7 +168,8 @@ class Coordinator:
                             item.chat = self.platform.group(agent, sid, identity["name"])
                             self.registry.save(item)
                         item.step = "route"
-                        self.platform.bind(agent, item.chat)
+                        self.platform.bind(agent, item.chat, sid=sid, title=identity["name"],
+                                           mention=item.mention)
                         item.step = "session"
                         self.platform.session(agent, item.chat)
                         item.step = "schedule"

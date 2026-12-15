@@ -105,6 +105,8 @@ class Bridge:
                 return [dict(asdict(x), agent=self.host.registry.name(x.strategy)) for x in self.host.registry.all()]
             if op == "route":
                 return self.host.route(payload["strategy"])
+            if op == "mention":
+                return self.host.set_mention(payload["strategy"], payload.get("require_mention"))
             if op == "register":
                 # A remote request cannot switch an existing manager or select an arbitrary chat.
                 result = self.host.register(payload["strategy"], payload["mode"],

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from strathive.core.rules import LedgerError, require
 from .platform import Feishu, Platform, atomic, feishu_credentials, openclaw_config_path
 
-NEEDS_FEISHU = {"install", "serve", "register", "transfer", "bind"}
+NEEDS_FEISHU = {"install", "serve", "register", "transfer", "bind", "mention"}
 
 
 def load(path):
@@ -39,7 +39,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["install", "serve", "status", "check", "register", "transfer", "bind",
-                                           "permissions", "register-service"])
+                                           "permissions", "register-service", "mention"])
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--strategy", type=int)
     parser.add_argument("--mode", choices=["managed", "external"])
@@ -47,6 +47,8 @@ def main():
     parser.add_argument("--interval", type=int, help="register: check interval in seconds (managed only)")
     parser.add_argument("--report", help="register: daily report time HH:MM, Shanghai (managed only)")
     parser.add_argument("--level", choices=["daily", "admin"])
+    parser.add_argument("--require-mention", choices=["on", "off"],
+                        help="mention: off lets the owner talk in the manager group without @")
     parser.add_argument("--dry-run", action="store_true", help="install/permissions: list config changes only")
     args = parser.parse_args()
     try:
@@ -86,6 +88,11 @@ def main():
                 for item in bridge.host.registry.all():
                     print(item.strategy, bridge.host.registry.name(item.strategy), item.mode, item.status, item.step,
                           item.error, item.jobs)
+            elif args.action == "mention":
+                require(args.strategy and args.require_mention, "--strategy and --require-mention on|off required")
+                result = bridge.host.set_mention(args.strategy, args.require_mention == "on")
+                print(json.dumps(result, ensure_ascii=False))
+                return 1 if result["error"] else 0
             else:
                 require(args.strategy and args.mode, "--strategy and --mode required")
                 result = bridge.host.register(args.strategy, args.mode, chat=args.chat, interval=args.interval,
