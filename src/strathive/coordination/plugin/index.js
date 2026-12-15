@@ -30,11 +30,27 @@ export default {
         const data = await post({op:"reply", session:desk, sender:owner,
           message:ctx.messageId ?? event.messageId,
           parent:ctx.replyToIdFull ?? event.replyToIdFull ?? ctx.replyToId ?? event.replyToId});
+        if (data.result?.dispatch === true) return;
+        if (data.result?.duplicate === true) return {handled:true};
         return {handled:true, text:data.result ?? data.message ?? "处理未确认，请核对记录。"};
       } catch {
         return {handled:true, text:"未取得中台回执，请核对账本，勿重复提交。"};
       }
     });
+
+    api.registerTool(ctx => {
+      if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || ctx.backgroundRun) return null;
+      return {
+        name:"strathive_desk", label:"指令核对与预览",
+        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，成交填 security, side, quantity, price, effective_at, external_source, external_trade_id。不得代确认。",
+        parameters:schema({action:{type:"string",enum:["inspect","clarify","停止","备注","成交","更正","作废","待归属","认领"]},
+          turn:str, fields:str},["action"]),
+        async execute(id, {action,turn,fields}) {
+          return output(await post({op:"desk",session:desk,agent:"instruction",action,turn,
+            fields:JSON.parse(fields ?? "{}")}));
+        }
+      };
+    }, {name:"strathive_desk", optional:true});
 
     api.registerTool(ctx => {
       const session = ctx.sessionKey;

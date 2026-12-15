@@ -4,7 +4,7 @@
   "description": "Role-scoped StratHive tools and Feishu instruction replies",
   "categories": ["other"],
   "activation": {"onStartup": true},
-  "contracts": {"tools": ["strathive_call", "strathive_host"]},
+  "contracts": {"tools": ["strathive_call", "strathive_host", "strathive_desk"]},
   "configSchema": {
     "type": "object", "additionalProperties": false,
     "required": ["directory", "port", "owner", "chat"],

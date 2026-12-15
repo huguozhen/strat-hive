@@ -51,9 +51,12 @@ class Feishu:
         require(row["message_id"] == message and row["chat_id"] == chat and row["sender"]["id"] == self.owner
                 and row["sender"]["sender_type"] == "user" and not row.get("deleted"),
                 "sender or group mismatch", "forbidden")
-        require(row["msg_type"] == "text", "请用文字提交指令回复。")
+        require(row["msg_type"] in {"text", "image", "post"}, "请用文字或图片提供回单。")
         actual = row.get("parent_id") or None
         require(not parent or parent == actual, "引用与原消息不符，请重新核对。")
+        if row["msg_type"] != "text":
+            # Rich content can inform a draft, never authorize one.
+            return dict(parent=actual, text="")
         text = json.loads(row["body"]["content"])["text"]
         for mention in row.get("mentions") or []:
             text = text.replace(mention["key"], "")
@@ -153,9 +156,11 @@ class Platform:
             self.skill(path, "admin")
         desk_path = self.root / "workspaces" / "instruction"
         self.skill(desk_path, "instruction")
-        atomic(desk_path / "AGENTS.md", "指令中台仅由受信任的消息处理程序应答。返回 NO_REPLY。\n")
+        # The minimal profile has no filesystem tool to open SKILL.md.
+        skill = desk_path / "skills" / "strathive-instruction" / "SKILL.md"
+        atomic(desk_path / "AGENTS.md", skill.read_text().split("---", 2)[-1].strip() + "\n")
         entries["instruction"] = dict(name="指令中台", workspace=str(desk_path),
-                                      tools={"profile": "minimal", "agentToAgent": {"send": []}})
+                                      tools={"profile": "minimal", "alsoAllow": ["strathive_desk"], "agentToAgent": {"send": []}})
         plugins = cfg["plugins"]
         plugin = "strathive-bridge"
         add(plugins["allow"], plugin)

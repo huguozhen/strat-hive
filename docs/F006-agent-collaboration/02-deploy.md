@@ -80,17 +80,9 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 - 先执行 `strathive remote notify test desk`。检查飞书收到测试原文，测试消息不可用于操作指令。再执行[真实群验收](01-feishu-probe.md)。收不到消息先检查应用权限、群白名单、订阅密钥和游标，拒绝扩大群历史权限作为默认修复方式。
 - 助理建档后调用 strathive_host 的 register。参数示例为 `{"strategy":42,"mode":"managed","interval":3600,"report":"20:00"}`。更新时传完整计划，省略某项即关闭。草稿可汇报，运行中定时检查，暂停停检查，清仓使用退出任务，结束撤权、解除绑定并移除任务，保留历史。不删除群。上游业务状态是唯一依据。
 - 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。助手写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。网关可能等对话结束才载入配置。若暂时处于 session 步骤，等下一轮重查。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
-- 在指令群引用目标并 @ 机器人，发送「不做 原因」「备注 挂单中」「停止」或「成交」加空格和完整 JSON。未引用可用 `#42 不做 原因`，此时另行确认。旧条款、冲突编号、缺失字段须重新核对。独立发送 `确认 确认码`，十分钟内有效。只处理文字，无法识别时不会写账。例子如下。
-
-```text
-成交 {"security":"159915","side":"buy","quantity":100,"price":"3.40","effective_at":"2026-11-02T10:00:00+08:00","external_source":"broker","external_trade_id":"example-01"}
-更正 {"trade_id":10,"changes":{"quantity":110},"reason":"按回单核实"}
-作废 {"trade_id":10,"reason":"重复记录"}
-待归属 {"account_id":1,"source":"broker","external_trade_id":"example-02","reason":"待确认归属","payload":{"security":"159915","side":"buy","count":100,"price":"3.40","effective_at":"2026-11-02T10:00:00+08:00"}}
-认领 {"fact_id":2,"strategy_id":42}
-```
-
-- 只有成交示例引用目标。更正、作废、待归属和认领均单独发送。执行成交前要有券商成交编号和来源。相同回调可安全重试。确认结果未知时先查询账本，不能换请求号重做。收到的真实回单优先核对成交时间和当时条款。
+- 在中台群引用通知并 @ 机器人，或写明指令编号，例如「#42 这笔算了，行情不对」。说「刚买了五百，三块二左右」时应追问精确价格、实际时间和券商回单等缺项。追问后十分钟内可直接 @ 补充。图片识别取决于通道和模型，不能识别就补文字。
+- 核对预览中的指令、操作与数据后，单独 @ 发送预览给出的 `确认 确认码`，不要引用。每个群同时保留一份预览，十分钟后或新的普通反馈到达时失效。用户回复和回单会进入中台模型，请核对模型及数据保留配置。
+- 更正、作废、待归属和认领单独发起。确认结果未知时先查询账本，不能换请求号重做。收到真实回单优先核对成交时间和当时条款。升级时重新运行安装步骤同步插件、工作区和工具权限并重启网关及协调进程。
 - 外部接入使用 `{"strategy":42,"mode":"external","interval":3600}`。经可信通道交付登记凭证到外部经理。只安装经理 Skill，按同一策略 ID 连接业务服务。无直接委派、建群和调度。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`，先核实群成员与用途。转移前后核对旧令牌失效。
 - 失败时保留 hosting.db、desk.db、配置及凭证备份。若建群响应未知，检查实际群，确认后用 bind 恢复。若投递超时，先查 delivery 表中 message 为空的记录，核对飞书实际消息与原事件。停服务并备份后，仅在确认已投递时补录消息 ID，确认未发时才清除对应占位并重试。不要清空数据库。
 
@@ -109,4 +101,4 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 | 临时账本 + 本机 MCP 服务 + 模拟平台 | 角色越权、跨策略、旧 Cron 会话、汇报只读、签名推送和用户拒绝。覆盖工作区登记恢复、托管迁移、闭环、清仓和结束撤权 |
 | 构建 | Python 回归、Node 钩子测试、四套 Skill 校验、Debian 包内资源检查 |
 
-完整流程在隔离环境验证。正式部署前仍须按目标账户、机器人、监控频率演练。未在真实账本上执行任何指令。本版指令中台采用受限的文字命令和结构化回单，未开放自由文本推断成交、卡片按钮或自动下单。计划由 OpenClaw Cron 运行，同一任务由调度器管理，不承诺跨机器同时运行时只执行一次。外部经理必须自行停止旧计划。
+完整流程在隔离环境验证。正式部署前仍须按目标账户、机器人、监控频率演练。未在真实账本上执行任何指令。中台由 Agent 理解反馈、程序核验本人确认。卡片仅测试内部事件接口，未启用飞书按钮或自动下单。计划由 OpenClaw Cron 运行，同一任务由调度器管理，不承诺跨机器同时运行时只执行一次。外部经理必须自行停止旧计划。

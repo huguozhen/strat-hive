@@ -26,12 +26,19 @@ test("only the owner's assistant session can delegate, and the desk claims only 
     assert.equal(url, "http://127.0.0.1:8644/bridge");
     assert.equal(opts.headers.Authorization, "Bearer test");
     calls.push(JSON.parse(opts.body));
-    return {json: async () => ({result:"已记录"})};
+    return {json: async () => ({result:calls.length === 1 ? {dispatch:true} : "已记录"})};
   });
   const event = {senderId:"ou_a", messageId:"om_in", replyToId:"om_2", content:"untrusted"};
-  const desk = {sessionKey:"agent:instruction:feishu:group:oc_d"};
+  const desk = {agentId:"instruction",sessionKey:"agent:instruction:feishu:group:oc_d"};
   assert.equal(await hook(event, manager), undefined);
   assert.deepEqual(await hook({...event, senderId:"other"},desk), {handled:true});
-  assert.deepEqual(await hook(event,desk), {handled:true, text:"已记录"});
+  assert.equal(await hook(event,desk), undefined);
   assert.deepEqual(calls, [{op:"reply",session:desk.sessionKey,sender:"ou_a",message:"om_in",parent:"om_2"}]);
+  assert.equal(tools.strathive_desk(owner),null);
+  assert.equal(tools.strathive_desk({...desk,backgroundRun:{}}),null);
+  assert.equal(tools.strathive_call(desk),null);
+  await tools.strathive_desk(desk).execute("x",{action:"停止",turn:"abc",fields:'{"reason":"等待"}',op:"reply",message:"fake"});
+  assert.deepEqual(calls[1],{op:"desk",session:desk.sessionKey,agent:"instruction",action:"停止",
+    turn:"abc",fields:{reason:"等待"}});
+  assert.deepEqual(await hook({...event,messageId:"om_confirm"},desk), {handled:true,text:"已记录"});
 });

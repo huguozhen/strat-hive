@@ -86,8 +86,11 @@ class Bridge:
         cfg = self.platform.cfg
         op = payload["op"]
         session = payload["session"]
-        if op == "reply":
+        if op in {"reply", "desk"}:
             require(session == f"agent:instruction:feishu:group:{cfg['desk']}", "wrong group", "forbidden")
+            if op == "desk":
+                require(payload["agent"] == "instruction", "wrong agent", "forbidden")
+                return self.desk.propose(payload["action"], payload.get("fields", {}), payload.get("turn"))
             require(payload["sender"] == cfg["owner"], "wrong sender", "forbidden")
             # Only trust the original Feishu text. Model-facing bodies may
             # include quoted text, sender names or other supplemental context.

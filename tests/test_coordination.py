@@ -15,7 +15,8 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
     clock, _, sid = setup_strategy(ledger)
     p = host.platform
     p.feishu.token = lambda: "fake"
-    p.feishu.read_reply = lambda message, chat, parent: dict(parent=parent, text="不做")
+    original = "这笔先算了，今天行情不太对"
+    p.feishu.read_reply = lambda message, chat, parent: dict(parent=parent, text=original)
     p.cfg.update(mcp=url, owner="owner", instance="demo", subscription="test", webhook_secret=tmp_path/"secret")
     secret = notify.new_secret()
     (tmp_path/"secret").write_text(secret)
@@ -67,6 +68,18 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         reply = dict(op="reply", session="agent:instruction:feishu:group:oc_desk", text="不做",
                      message="om_reply", parent="om2")
         assert call(**reply, sender="intruder")["error"] == "forbidden"
+        result = call(**reply, sender="owner")
+        assert result["result"]["dispatch"]
+        assert call(**reply, sender="owner")["result"]["duplicate"]
+        desk = dict(op="desk", session=reply["session"], agent="instruction")
+        assert call(**dict(desk, session=dm["session"]), action="inspect")["error"] == "forbidden"
+        context = call(**desk, action="inspect")["result"]
+        assert context["text"] == original
+        assert context["instruction"]["id"] == plan["id"]
+        draft = call(**desk, action="停止", fields={"reason": "行情不对"}, turn=context["turn"])
+        assert ledger.instructions(plan["id"])["status"] == "pending"
+        original = draft["result"]["preview"].split("「")[1].split("」")[0]
+        reply.update(message="om_confirm", parent=None)
         result = call(**reply, sender="owner")
         assert "rejected" in result["result"]
         assert result == call(**reply, sender="owner")
