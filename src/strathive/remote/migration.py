@@ -49,8 +49,12 @@ def plan(config, report):
         elif grants & STRATEGY:
             targets = {runs[r] for r in entry.get("runs", ()) if r in runs}
             missing = [r for r in entry.get("runs", ()) if r not in runs]
-            for old in entry.get("strategies", ()):
-                targets.update(profiles.get(old, ()))
+            # A run scope says which strategy the agent operated; a profile scope only let it edit the method.
+            shared = {sid for old in entry.get("strategies", ()) for sid in profiles.get(old, ())}
+            if not entry.get("runs"):
+                targets = shared
+            elif shared - targets:
+                item["notes"].append(f"旧档案编辑权限不再延伸到同档案转换出的其他策略 {sorted(shared - targets)}。")
             if missing:
                 item["notes"].append(f"转换报告中找不到旧运行 {missing}，这些范围不再授予。")
             if entry.get("all_objects") or entry.get("accounts"):

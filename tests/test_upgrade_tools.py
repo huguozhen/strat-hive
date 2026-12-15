@@ -84,7 +84,7 @@ def test_migration_plan_maps_old_scopes_through_the_report():
         dict(legacy_strategy_id=4, run_id=None, strategy_id=9)]}}
     config = {"agents": {
         "steward": dict(grants=["run_record", "deployment", "account_write"], all_objects=True, token_sha256="a"),
-        "grid": dict(grants=["run_decide", "strategy", "market_read"], runs=[5], token_sha256="b"),
+        "grid": dict(grants=["run_decide", "strategy", "market_read"], runs=[5], strategies=[3], token_sha256="b"),
         "wide": dict(grants=["run_decide"], strategies=[3], token_sha256="c"),
         "quotes": dict(grants=["market_read"], token_sha256="d"),
         "new": dict(grants=list(access.ROLES["strategy"]), strategies=[9], format_version=2, token_sha256="e")},
@@ -95,7 +95,7 @@ def test_migration_plan_maps_old_scopes_through_the_report():
     assert [p["role"] for p in rows["steward"]["proposals"]] == ["assistant", "instruction"]
     assert rows["grid"]["proposals"] == [dict(agent="grid", role="strategy", strategy=5, command=
         "strathive remote agent grant grid --role strategy --strategy 5 --token-file <私有目录>/grid.token")]
-    assert not rows["grid"]["decision_needed"]
+    assert not rows["grid"]["decision_needed"] and "[8]" in rows["grid"]["notes"][0]
     assert [p["strategy"] for p in rows["wide"]["proposals"]] == [5, 8] and rows["wide"]["decision_needed"]
     assert plan["subscriptions"] == [dict(subscription="desk", agent="steward", keep_name=True, action="repoint",
         url="http://127.0.0.1:8644/webhooks/strathive", suggested_agent="steward-desk",
