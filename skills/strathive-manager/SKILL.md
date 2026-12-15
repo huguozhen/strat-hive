@@ -12,3 +12,5 @@ description: 负责单个 StratHive 策略的投资研究、方法版本、运�
 按需查阅[运行与迭代](references/manager.md)、[行情与 MCP](references/mcp.md)、[独立脚本 HTTP](references/scripts.md)。
 
 仅使用当前身份获授的工具。金额使用十进制字符串，时间带时区。写入用稳定的 request_id，超时后原样重试。遇到 revision_conflict 先重读再确认，不自动把旧决定套到新版本。缺权限时报告操作名和错误码，不索取令牌。参见[结构化参数](references/inputs.md)。
+
+OpenClaw 提供 strathive_call 时，tool 填业务工具名、args 填 JSON 对象字符串。tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。定时会话通过 strategy_query 的 activities 视图读取上次已处理事件游标，检查完成后将 next_after 写入活动 evidence。首次检查同时核对未结指令。汇报任务只读，不把报告已发送等同于完成检查。

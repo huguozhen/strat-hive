@@ -14,5 +14,6 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.7'
+      - run: node --test tests/openclaw-plugin.test.mjs
       - run: python3 scripts/skills/generate.py && git diff --exit-code -- skills
       - run: uv run --locked pytest -q

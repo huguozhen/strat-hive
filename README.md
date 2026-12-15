@@ -26,9 +26,9 @@ strathive setup
 向导完成后会给出两段说明：
 
 - 一段提示词，复制给服务机上负责运维的 Agent（例如 Hermes、OpenClaw、Codex 或 WorkBuddy），让它安装运维 Skill **`strathive-admin`**。
-- 策略 Agent 的接入方式：由运维 Agent 启动 MCP 服务并签发令牌，再为策略 Agent 安装策略 Skill **`strathive`**。
+- 策略 Agent 的接入方式：由运维 Agent 启动 MCP 服务并签发令牌，再为策略 Agent 安装投资经理 Skill **`strathive-manager`**。
 
-两个 Skill 都提供与当前版本匹配的 GitHub 目录，安装包内也有备用副本，位于 `/usr/share/strathive/skills/`。
+四套 Skill 都在当前版本的 GitHub 目录中，安装包内也有备用副本，位于 `/usr/share/strathive/skills/`。
 
 ## 从源码运行
 
@@ -92,9 +92,9 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 本期只提供 HTTP 传输。只支持 stdio 的客户端暂不能接入。
 
-可以先让策略 Agent 在测试账本上体验：
+可以先让助理在测试账本上体验：
 
-> 使用 $strathive，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动该策略，分配 2,000 元期初现金。
+> 使用 $strathive-assistant，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动该策略，分配 2,000 元期初现金。
 
 业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive-manager/references/mcp.md) 和 [结构化参数](skills/strathive-manager/references/inputs.md)。
 
@@ -130,7 +130,7 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 正式发布的 `.deb` 内含与该版本对应的制品地址和 SHA-256。离线时可从同一 Release 下载独立的 `strathive-history-*.tar.gz`，用 `data history install --bundle FILE` 安装；首次准备扩展仍需要网络或已有扩展缓存。源码开发或未发布构建须先生成制品及清单，并传入 `--manifest FILE --bundle FILE`，不会自动安装未经锁定的最新版。
 
-从 v0.3.0 起 Skill 分为两个：运维 Agent 使用 **`strathive-admin`**，管理服务、令牌、数据源、历史组件和定时任务；策略 Agent 使用 **`strathive`**，只通过 MCP 工作。安装向导提供与版本对应的链接和本机副本。此前的 `strathive` Skill 描述的是已移除的业务命令，需要按向导更新。
+升级时卸载旧通用 Skill，按角色安装完整目录。公共参数由 `python scripts/skills/generate.py` 从同一来源生成。四套 Skill 均可独立复制。
 
 ## 升级与回滚
 

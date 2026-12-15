@@ -15,7 +15,7 @@
 
 - 调整价量或有效期用 `instruction_revise`，立即生效，用户会收到修改通知。
 - 券商成交后用 `trade_record` 并带 `instruction_id` 入账，录入真实的价格、数量和成交时间。累计成交达到 `quantity_max` 时自动完结；已达到 `quantity_min` 但不再继续时，用 `instruction_transition(action="complete")`。
-- 指令的每次变化都会写入事件流，用 `event_feed(after=...)` 按游标读取，见[角色与指令闭环](roles.md)。
+- 指令的每次变化都会写入事件流，用 `event_feed(after=...)` 按游标读取，消费成功后保存 next_after。
 
 ## 待归属成交回单
 

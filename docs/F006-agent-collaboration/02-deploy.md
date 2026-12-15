@@ -1,0 +1,112 @@
+# 安装、验收与回退
+
+[设计](README.md) · [飞书联调](01-feishu-probe.md)
+
+只使用外部投资经理时，直接在服务机上授予单个策略的凭证并复制 `strathive-manager` 目录即可。以下步骤用于希望同时使用 OpenClaw 和飞书的部署。默认用助理私聊处理账户与生命周期，指令中台群处理本人回单，每条托管策略一个群。
+
+## 准备
+
+1. 先用测试账本和独立 OpenClaw profile 演练。协调进程、StratHive 服务和 OpenClaw CLI 在同一 Linux 用户下运行。协调进程必须使用与服务一致的 XDG 配置目录。它通过本机 MCP 访问业务，通过本机授权文件管理策略凭证，不直接读写账本。
+2. 使用已配好模型的专用 OpenClaw profile。开发机验收基线为 2026.12.11。使用标准 JSON 配置，显式声明 agents.entries.main 和绝对 workspace、plugins.allow、tools、bindings。为主 Agent 配好系统代理和模型继承。使用最小工具集，禁用任意命令、任意文件、通用发信和新建子 Agent。禁止向模型开放协调进程主目录或业务令牌。只在单一信任边界下复用操作系统用户。
+3. 飞书用一个自建机器人，启用消息长连接、收取本人私聊和群 @ 事件、读取单条消息、发送消息、建群及读取群信息的权限。预建只含本人和机器人的指令中台私有群。启用专用群前核验成员，不与旧实验插件或其他机器人共享路由。只有本人可发布商务回复。禁止保留旧管家或自动建群插件的授权。
+4. 使用独立的 OpenClaw 命令包装文件，固定该 profile、配置路径、状态目录和网关端口。CLI 需支持 `sessions --agent`、`gateway call sessions.create`、`cron list/add/rm`。启用网关配置热加载。以下为已有配置上的必需项，合并时保留现有模型和鉴权字段。
+
+```json
+{
+  "agents": {
+    "ownership": "explicit",
+    "defaults": {"systemAgent":{"agentId":"main"}, "authInheritance":{"agentId":"main"}},
+    "entries": {"main":{"workspace":"/srv/openclaw/main"}}
+  },
+  "talk": {"agentId":"main"},
+  "plugins": {"allow":["feishu","openai","codex"]},
+  "tools": {"profile":"minimal"},
+  "bindings": [{"agentId":"main","match":{"channel":"feishu","accountId":"*"}}],
+  "session": {"dmScope":"per-channel-peer"},
+  "channels": {"feishu":{
+    "enabled":true, "connectionMode":"websocket", "configWrites":false,
+    "appId":"${FEISHU_APP_ID}", "appSecret":"${FEISHU_APP_SECRET}",
+    "allowFrom":["ou_OWNER"], "groupSenderAllowFrom":["ou_OWNER"],
+    "dmPolicy":"allowlist", "groupPolicy":"allowlist", "groupAllowFrom":[], "requireMention":true
+  }}
+}
+```
+
+## 初次安装
+
+以下在仓库根目录执行。示例目录替换为实际的绝对路径。安装包用户可用 `/opt/strathive/python/bin/python3.14 -I -m strathive.coordination` 替换 `uv run --locked python -m strathive.coordination`，Skill 路径为 `/usr/share/strathive/skills`。
+
+```sh
+umask 077
+D="$HOME/.config/strathive-bridge"
+mkdir -p "$D"
+chmod 700 "$D"
+uv run --locked strathive remote agent grant assistant --role assistant --all-objects --token-file "$D/assistant.token"
+uv run --locked strathive remote agent grant desk --role instruction --all-objects --token-file "$D/desk.token"
+uv run --locked strathive remote notify add desk --agent desk --url http://127.0.0.1:8644/webhooks/strathive --secret-file "$D/webhook.secret"
+```
+
+在 `$D/config.json` 写入配置。实例名应固定，每个实例独占目录、profile、端口和订阅密钥。示例不包含密钥值。
+
+```json
+{
+  "instance":"demo", "subscription":"desk", "port":8644,
+  "mcp":"http://127.0.0.1:8765/mcp",
+  "owner":"ou_OWNER", "desk":"oc_DESK",
+  "assistant_token":"/home/USER/.config/strathive-bridge/assistant.token",
+  "instruction_token":"/home/USER/.config/strathive-bridge/desk.token",
+  "webhook_secret":"/home/USER/.config/strathive-bridge/webhook.secret",
+  "openclaw":"/home/USER/.local/bin/openclaw-strathive",
+  "openclaw_config":"/home/USER/.openclaw-strathive/openclaw.json",
+  "skills":"/srv/strat-hive/skills",
+  "admin_skill":true, "issue_credentials":true
+}
+```
+
+启动前通过私有环境文件向协调进程提供同一机器人的 FEISHU_APP_ID 和 FEISHU_APP_SECRET。禁止把文件放入工作区。备份 OpenClaw 配置后执行以下命令。
+
+```sh
+uv run --locked python -m strathive.coordination install --config "$D/config.json"
+openclaw-strathive config validate
+uv run --locked python -m strathive.coordination serve --config "$D/config.json"
+```
+
+安装会复制 Skill、注册插件、配置会话路由与单向委派。关闭运维共用时设置 `admin_skill=false`，移走旧助理目录中的运维 Skill，另行撤销运维工具。安装 Skill 本身不授予系统权限。关闭自动签发时设置 `issue_credentials=false`，由运维为登记的经理名称签发单策略令牌并放在 `$D/credentials/<agent>.token`。不要让多个进程并发修改授权和网关配置。
+
+生产值守时把最后一条命令交给 systemd 用户服务，指定绝对解释器路径和配置路径，使用 `UMask=0077`、`Restart=on-failure`、私有 `EnvironmentFile` 和与服务相同的用户。只启动一个协调进程。协调服务监听回环地址，内部桥接另校验随机凭证。不要反向代理内部接口。网关进程需要读桥接凭证，同机任意代码执行权限足以跨越该边界。
+
+## 日常操作与验收
+
+- 先执行 `strathive remote notify test desk`。检查飞书收到测试原文，测试消息不可用于操作指令。再执行[真实群验收](01-feishu-probe.md)。收不到消息先检查应用权限、群白名单、订阅密钥和游标，拒绝扩大群历史权限作为默认修复方式。
+- 助理建档后调用 strathive_host 的 register。参数示例为 `{"strategy":42,"mode":"managed","interval":3600,"report":"20:00"}`。更新时传完整计划，省略某项即关闭。草稿可汇报，运行中定时检查，暂停停检查，清仓使用退出任务，结束撤权、解除绑定并移除任务，保留历史。不删除群。上游业务状态是唯一依据。
+- 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。助手写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。网关可能等对话结束才载入配置。若暂时处于 session 步骤，等下一轮重查。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
+- 在指令群引用目标并 @ 机器人，发送「不做 原因」「备注 挂单中」「停止」或「成交」加空格和完整 JSON。未引用可用 `#42 不做 原因`，此时另行确认。旧条款、冲突编号、缺失字段须重新核对。独立发送 `确认 确认码`，十分钟内有效。只处理文字，无法识别时不会写账。例子如下。
+
+```text
+成交 {"security":"159915","side":"buy","quantity":100,"price":"3.40","effective_at":"2026-11-02T10:00:00+08:00","external_source":"broker","external_trade_id":"example-01"}
+更正 {"trade_id":10,"changes":{"quantity":110},"reason":"按回单核实"}
+作废 {"trade_id":10,"reason":"重复记录"}
+待归属 {"account_id":1,"source":"broker","external_trade_id":"example-02","reason":"待确认归属","payload":{"security":"159915","side":"buy","count":100,"price":"3.40","effective_at":"2026-11-02T10:00:00+08:00"}}
+认领 {"fact_id":2,"strategy_id":42}
+```
+
+- 只有成交示例引用目标。更正、作废、待归属和认领均单独发送。执行成交前要有券商成交编号和来源。相同回调可安全重试。确认结果未知时先查询账本，不能换请求号重做。收到的真实回单优先核对成交时间和当时条款。
+- 外部接入使用 `{"strategy":42,"mode":"external","interval":3600}`。经可信通道交付登记凭证到外部经理。只安装经理 Skill，按同一策略 ID 连接业务服务。无直接委派、建群和调度。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`，先核实群成员与用途。转移前后核对旧令牌失效。
+- 失败时保留 hosting.db、desk.db、配置及凭证备份。若建群响应未知，检查实际群，确认后用 bind 恢复。若投递超时，先查 delivery 表中 message 为空的记录，核对飞书实际消息与原事件。停服务并备份后，仅在确认已投递时补录消息 ID，确认未发时才清除对应占位并重试。不要清空数据库。
+
+## 切换与回退
+
+旧版本先停调度并停止新写入，备份账本、remote.json、订阅游标、未结指令和 OpenClaw 配置。复用原订阅名称与已核对的游标，将订阅 agent 切到新中台。先在副本测试，旧群缺失消息映射时只用明确编号。确认唯一接收端后撤销旧 steward 及其他宽授权，移除旧通用 Skill，再开放新入口。
+
+回退时停协调进程和新建 Cron，撤销新增凭证，恢复原程序、受信任的 profile 与原授权配置。按真实业务回执和投递记录核对切换期间的事件，保留已发生成交，不能直接覆盖账本。旧环境必须重新对齐游标后才可恢复发送。
+
+## 验收记录与边界
+
+| 环境 | 已核对 |
+|---|---|
+| 临时账本 + 真实飞书测试群 | 三条模拟通知、原文回读、重放去重、本人引用第二条的消息与修订定位。正式读取函数也对同一条入站消息做过只读复核 |
+| 隔离 OpenClaw 2026.12.11 | 插件加载、创建群会话、两次同步复用同一检查任务、移除检查任务。该 profile 禁用真实渠道 |
+| 临时账本 + 本机 MCP 服务 + 模拟平台 | 角色越权、跨策略、旧 Cron 会话、汇报只读、签名推送和用户拒绝。覆盖工作区登记恢复、托管迁移、闭环、清仓和结束撤权 |
+| 构建 | Python 回归、Node 钩子测试、四套 Skill 校验、Debian 包内资源检查 |
+
+完整流程在隔离环境验证。正式部署前仍须按目标账户、机器人、监控频率演练。未在真实账本上执行任何指令。本版指令中台采用受限的文字命令和结构化回单，未开放自由文本推断成交、卡片按钮或自动下单。计划由 OpenClaw Cron 运行，同一任务由调度器管理，不承诺跨机器同时运行时只执行一次。外部经理必须自行停止旧计划。

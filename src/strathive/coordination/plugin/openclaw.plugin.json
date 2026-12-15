@@ -1,0 +1,16 @@
+{
+  "id": "strathive-bridge",
+  "name": "StratHive",
+  "description": "Role-scoped StratHive tools and Feishu instruction replies",
+  "categories": ["other"],
+  "activation": {"onStartup": true},
+  "contracts": {"tools": ["strathive_call", "strathive_host"]},
+  "configSchema": {
+    "type": "object", "additionalProperties": false,
+    "required": ["directory", "port", "owner", "chat"],
+    "properties": {
+      "directory": {"type":"string"}, "port": {"type":"integer", "minimum":1,"maximum":65535},
+      "owner": {"type":"string"}, "chat":{"type":"string"}
+    }
+  }
+}
