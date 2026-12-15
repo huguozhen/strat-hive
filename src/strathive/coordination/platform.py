@@ -1,5 +1,4 @@
 """Local OpenClaw and Feishu adapters. Run under the service operator account."""
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import uuid
 
 import httpx
 
-from strathive.core.rules import require
+from strathive.core.rules import LedgerError, require
 from strathive.remote import access
 from strathive.remote.feishu import api_base
 
@@ -86,6 +85,27 @@ def _secret(value, env):
     return None if "${" in value else value
 
 
+def feishu_account(channel):
+    """The Feishu account OpenClaw uses for this bot. Bindings must name it: an omitted accountId means "default"."""
+    accounts = channel.get("accounts") or {}
+    if not accounts:
+        return "default"
+    chosen = channel.get("defaultAccount")
+    if chosen:
+        require(chosen in accounts, f"channels.feishu.defaultAccount {chosen!r} is not configured", "openclaw_config")
+        return chosen
+    if "default" in accounts:
+        return "default"
+    require(len(accounts) == 1, "several Feishu accounts; set channels.feishu.defaultAccount", "openclaw_config")
+    return next(iter(accounts))
+
+
+def feishu_scopes(channel):
+    """Places a Feishu setting may live: the channel, and the account that overrides it when it sets the key."""
+    account = (channel.get("accounts") or {}).get(feishu_account(channel))
+    return [channel] + ([account] if isinstance(account, dict) else [])
+
+
 def feishu_credentials(config_path):
     """Use the bot OpenClaw already has; never print or copy the values. Returns (app_id, secret, origin)."""
     if os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET"):
@@ -94,7 +114,10 @@ def feishu_credentials(config_path):
         channel = json.loads(Path(config_path).read_text())["channels"]["feishu"]
     except (OSError, ValueError, KeyError, TypeError):
         channel = {}
-    account = channel if channel.get("appId") else (channel.get("accounts") or {}).get("default", {})
+    try:
+        account = {**channel, **((channel.get("accounts") or {}).get(feishu_account(channel)) or {})}
+    except LedgerError:
+        account = channel
     env = {**_env_file(Path(config_path).parent / ".env"), **os.environ}
     app_id, secret = _secret(account.get("appId"), env), _secret(account.get("appSecret"), env)
     require(app_id and secret, "Feishu app credentials not found in the environment or the OpenClaw config; "
@@ -193,8 +216,11 @@ class Platform:
     def workspace(self, agent, sid):
         path = self.root / "workspaces" / agent
         self.skill(path, "manager")
-        atomic(path / "AGENTS.md", f"你是策略 #{sid} 的投资经理。按 strathive-manager 工作。"
-               "先用 strathive_call 查本策略。不得管理其他策略或操作系统。\n")
+        target = path / "AGENTS.md"
+        current = target.read_text() if target.exists() else ""
+        updated = agents_block(current, manager_brief(sid, path))
+        if updated != current:
+            atomic(target, updated)
 
     def group(self, agent, sid, title):
         # A lost create response must be reconciled manually before issuing another invitation.
@@ -225,11 +251,15 @@ class Platform:
         channel = cfg.get("channels", {}).get("feishu")
         require(isinstance(channel, dict) and channel.get("enabled", True) is not False,
                 "connect Feishu to this OpenClaw profile first", "feishu_missing")
-        for key in ("allowFrom", "groupSenderAllowFrom"):
-            require(set(channel.get(key) or []) <= {owner},
-                    f"channels.feishu.{key} admits other senders; StratHive needs an owner-only bot", "feishu_shared")
-            channel[key] = [owner]
-        channel.update(dmPolicy="allowlist", groupPolicy="allowlist", requireMention=True, configWrites=False)
+        policy = dict(dmPolicy="allowlist", groupPolicy="allowlist", requireMention=True, configWrites=False)
+        for scope in feishu_scopes(channel):
+            # A named account overrides the channel for every key it sets, so it must say the same.
+            for key in ("allowFrom", "groupSenderAllowFrom"):
+                if scope is channel or key in scope:
+                    require(set(scope.get(key) or []) <= {owner}, f"channels.feishu.{key} admits other senders; "
+                            "StratHive needs an owner-only bot", "feishu_shared")
+                    scope[key] = [owner]
+            scope.update({k: v for k, v in policy.items() if scope is channel or k in scope})
         channel.setdefault("groupAllowFrom", [])
         agents = cfg.setdefault("agents", {})
         entries = agents.setdefault("entries", {})
@@ -246,8 +276,11 @@ class Platform:
         catchall = [b for b in bindings if b.get("match", {}).get("channel") == "feishu" and not b["match"].get("peer")]
         require(all(b.get("agentId") == "main" for b in catchall), "Feishu direct messages are routed to another agent",
                 "openclaw_config")
-        if not catchall:
-            bindings.append(dict(agentId="main", match=dict(channel="feishu", accountId="*")))
+        # Explicit ownership routes nothing by default: keep every other channel on main, as before.
+        for name, conf in sorted((cfg.get("channels") or {}).items()):
+            if name != "defaults" and isinstance(conf, dict) and conf.get("enabled", True) is not False and not any(
+                    b.get("match", {}).get("channel") == name and not b["match"].get("peer") for b in bindings):
+                bindings.append(dict(agentId="main", match=dict(channel=name, accountId="*")))
         desk_path = self.root / "workspaces" / "instruction"
         existing = entries.get("instruction")
         require(not existing or existing.get("workspace") == str(desk_path), "agent collision: instruction",
@@ -272,6 +305,7 @@ class Platform:
         policy["enabled"] = True
         add(policy.setdefault("allow", []), "main")
         self._route(cfg, "instruction", desk)
+        ownership(cfg)
         return cfg
 
     def install(self, dry_run=False):
@@ -323,40 +357,52 @@ class Platform:
 
     def _route(self, cfg, agent, chat):
         peer = dict(kind="group", id=chat)
+        channel = cfg["channels"]["feishu"]
+        account = feishu_account(channel)
+        ours = []
         for b in cfg["bindings"]:
             match = b["match"]
             if match.get("channel") == "feishu" and match.get("peer") == peer:
                 require(b["agentId"] == agent, "group already bound")
-        add(cfg["channels"]["feishu"]["groupAllowFrom"], chat)
-        binding = dict(agentId=agent, match=dict(channel="feishu", peer=peer))
-        if binding not in cfg["bindings"]:
-            cfg["bindings"].insert(0, binding)
+                ours.append(b)
+        for scope in feishu_scopes(channel):
+            if scope is channel or "groupAllowFrom" in scope:
+                add(scope.setdefault("groupAllowFrom", []), chat)
+        # Without accountId the binding only matches an account literally named "default" (issue #41).
+        binding = dict(agentId=agent, match=dict(channel="feishu", accountId=account, peer=peer))
+        if ours != [binding]:
+            cfg["bindings"] = [binding] + [b for b in cfg["bindings"] if b not in ours]
 
     def bind(self, agent, chat, *, sid, title, mention=True):
         require(chat != self.cfg["desk"], "reserved group")
         original = self.config_path.read_text()
         cfg = json.loads(original)
         channel = cfg["channels"]["feishu"]
+        scopes = feishu_scopes(channel)
         # The only per-group override StratHive accepts is its own mention switch.
-        require(channel.get("groupPolicy") == "allowlist" and channel.get("groupSenderAllowFrom") == [self.feishu.owner]
-                and channel.get("groups", {}).get(chat) in (None, FREE_TALK), "verify group access")
+        require(all(scope.get("groupPolicy", "allowlist") == "allowlist"
+                    and scope.get("groupSenderAllowFrom", [self.feishu.owner]) == [self.feishu.owner]
+                    and (scope.get("groups") or {}).get(chat) in (None, FREE_TALK) for scope in scopes)
+                and channel.get("groupPolicy") == "allowlist", "verify group access")
         entries = cfg["agents"]["entries"]
         workspace = str(self.root / "workspaces" / agent)
-        require(agent not in entries or entries[agent]["workspace"] == workspace, "agent collision")
+        require(agent not in entries or entries[agent].get("workspace") == workspace, "agent collision")
         self.feishu.verify(chat)
-        entries[agent] = dict(name=manager_name(sid, title), workspace=workspace,
-                              tools={"profile": "minimal", "alsoAllow": ["strathive_call"],
-                                     "agentToAgent": {"send": []}})
+        entries[agent] = manager_entry(entries.get(agent), workspace, sid, title)
         self._route(cfg, agent, chat)
-        groups = channel.setdefault("groups", {})
-        if mention:
-            groups.pop(chat, None)
-        else:
-            groups[chat] = dict(FREE_TALK)
-        if not groups:
-            channel.pop("groups")
+        for scope in scopes:
+            if scope is not channel and "groups" not in scope:
+                continue
+            groups = scope.setdefault("groups", {})
+            if mention:
+                groups.pop(chat, None)
+            else:
+                groups[chat] = dict(FREE_TALK)
+            if not groups:
+                scope.pop("groups")
         add(cfg["tools"]["agentToAgent"]["allow"], agent)
         add(entries["main"]["tools"]["agentToAgent"]["send"], agent)
+        ownership(cfg)
         self._write(original, cfg)
 
     def detach(self, agent, chat):
@@ -371,16 +417,20 @@ class Platform:
             if agent in values:
                 values.remove(agent)
         cfg["bindings"] = [b for b in cfg["bindings"] if b["agentId"] != agent]
-        channel = cfg["channels"]["feishu"]
-        groups = channel["groupAllowFrom"]
-        if chat in groups:
-            groups.remove(chat)
-        if channel.get("groups", {}).get(chat) == FREE_TALK:
-            channel["groups"].pop(chat)
-            if not channel["groups"]:
-                channel.pop("groups")
-        entries[agent]["tools"]["alsoAllow"] = []
+        for scope in feishu_scopes(cfg["channels"]["feishu"]):
+            if chat in scope.get("groupAllowFrom", []):
+                scope["groupAllowFrom"].remove(chat)
+            if (scope.get("groups") or {}).get(chat) == FREE_TALK:
+                scope["groups"].pop(chat)
+                if not scope["groups"]:
+                    scope.pop("groups")
+        # The agent keeps its workspace and history; it just stops reaching the ledger.
+        tools = entries[agent].setdefault("tools", {})
+        tools["alsoAllow"] = [t for t in tools.get("alsoAllow", []) if t != "strathive_call"]
         self._write(original, cfg)
+
+    def account(self):
+        return feishu_account(json.loads(self.config_path.read_text())["channels"]["feishu"])
 
     def session(self, agent, chat):
         key = f"agent:{agent}:feishu:group:{chat}"
@@ -390,38 +440,61 @@ class Platform:
                                json.dumps({"key": key, "agentId": agent}))
             require(created.get("key") == key, "failed to initialize session")
 
-    def schedule(self, agent, chat, wanted):
+    def clear_jobs(self, agent):
+        """Remove the check and report jobs StratHive created before 0.5.2. Jobs the manager made stay."""
         prefix = "strathive." + agent + "."
-        desired = {}
-        for kind, value in wanted.items():
-            message = (f"策略 #{agent.split('-')[-1]}，先用 strathive_call 查策略状态、当前版本、未结指令和活动。"
-                       "状态不符时仅返回 NO_REPLY。按 strathive-manager 执行。")
-            if kind == "report":
-                message += "非已结束状态下向本人汇报进展，标明数据时间和缺口，不提交指令。"
-                hour, minute = value.split(":")
-                options = ["--cron", f"{minute} {hour} * * *", "--tz", "Asia/Shanghai",
-                           "--announce", "--channel", "feishu", "--account", "default", "--to", chat]
-            else:
-                message += ("仅清仓中检查退出和减仓。" if kind == "exit" else "仅运行中按方法检查。")
-                message += "处理新增事件，完成后记录 decision 或 no_signal 活动及 next_after，失败记录原因。"
-                options = ["--every", f"{value}s", "--no-deliver"]
-            fingerprint = hashlib.sha256(json.dumps([options, message]).encode()).hexdigest()[:12]
-            desired[prefix + kind + "." + fingerprint] = (kind, message, options)
-        jobs = {}
         for job in self.cli("cron", "list", "--all", "--agent", agent)["jobs"]:
-            name = job["name"]
-            if not name.startswith(prefix) or job.get("agentId") != agent:
-                continue
-            if name not in desired or not job["enabled"] or job.get("reauthorizationRequired"):
+            if str(job.get("name", "")).startswith(prefix) and job.get("agentId") == agent:
                 self.cli("cron", "rm", job["id"])
-            else:
-                kind, _, _ = desired.pop(name)
-                jobs[kind] = job["id"]
-        for name, (kind, message, options) in desired.items():
-            job = self.cli("cron", "add", "--agent", agent, "--name", name, "--session", "isolated",
-                           "--tools", "strathive_call", "--message", message, *options)
-            jobs[kind] = job["id"]
-        return jobs
+
+
+BEGIN, END = "<!-- strathive:begin -->", "<!-- strathive:end -->"
+
+
+def manager_brief(sid, path):
+    return (f"你是策略 #{sid} 的投资经理，负责这条策略的研究、开发迭代和运行。按 strathive-manager 工作，"
+            "先用 strathive_call 查本策略。\n\n"
+            f"工作目录是 {path}，开发文件、回测和脚本放在这里。像平常一样读写文件、执行命令、联网检索、使用 Skill，"
+            "需要定时看盘或汇报时自己安排定时任务。\n\n"
+            "业务边界：只操作本策略及其资金，账本只通过 strathive_call 读写，不碰其他策略、助理和系统的凭证与配置。")
+
+
+def agents_block(text, body):
+    """Own only the marked block of AGENTS.md, so notes the manager or owner add survive every sync."""
+    block = f"{BEGIN}\n{body}\n{END}"
+    if BEGIN in text and END in text:
+        head, rest = text.split(BEGIN, 1)
+        return head + block + rest.split(END, 1)[1]
+    if text.startswith("你是策略 #") and text.count("\n") <= 1:
+        return block + "\n"  # the one-line file 0.5.0 wrote
+    return block + "\n" + (("\n" + text) if text.strip() else "")
+
+
+def manager_entry(entry, workspace, sid, title):
+    """Merge what StratHive owns into the manager's agent entry; model, runtime, identity and the rest stay (#43).
+    Managers are complete agents (#45): entries 0.5.0 and 0.5.1 cut down to the minimal profile get full tools back."""
+    entry = dict(entry or {})
+    entry["workspace"] = workspace
+    if not entry.get("name") or str(entry["name"]).startswith("投资经理"):
+        entry["name"] = manager_name(sid, title)
+    own = dict(entry.get("tools") or {})
+    if own.get("profile") in (None, "minimal"):
+        own["profile"] = "full"
+    also = list(own.get("alsoAllow") or [])
+    add(also, "strathive_call")
+    own["alsoAllow"] = also
+    own.setdefault("agentToAgent", {"send": []})
+    entry["tools"] = own
+    return entry
+
+
+def ownership(cfg):
+    """OpenClaw refuses a roster of several agents without an owner rule (issue #40)."""
+    agents = cfg["agents"]
+    entries = agents.get("entries", {})
+    if len(entries) > 1 and "ownership" not in agents and not any(
+            isinstance(e, dict) and e.get("default") is True for e in entries.values()):
+        agents["ownership"] = "explicit"
 
 
 def add(values, value):

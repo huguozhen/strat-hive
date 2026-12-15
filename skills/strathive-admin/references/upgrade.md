@@ -197,6 +197,7 @@ strathive remote status
 - 盘点中与 StratHive 相关的旧 OpenClaw 定时任务、crontab 条目和旧接收脚本，逐一请用户决定删除或保留，并确保同一策略只有一个调度来源。`strathive-bridge check` 的 `openclaw.cron` 会列出残留任务。
 - 删除各 Agent 工作区中的旧通用 Skill `strathive`，改用按角色拆分的 Skill。查找方法：`find ~ -maxdepth 6 -type d -path '*skills/strathive'`。删除前请用户确认。
 - 映射中每条未结束的策略，由用户选择托管、外部或暂不安排。外部投资经理需要更新三处：新令牌、新策略编号，以及 `/usr/share/strathive/skills/strathive-manager` 中的 Skill。
+- **与 Hermes 等其他 Agent 共存时，只清理 StratHive 的部分。** 可以撤销或归档它持有的 StratHive 令牌，删除旧通用 Skill、StratHive 推送订阅和指向 StratHive 的 MCP 配置。如果 Hermes 还承载其他业务，不要停 `hermes-gateway.service`，也不要改它的飞书配置；需要停的只是指向 StratHive 的推送路由。Hermes 的推送接收默认也用 8644 端口，与协调进程冲突时，改协调进程的 `port` 和推送地址，不要停 Hermes。拿不准某个服务是否只为 StratHive 服务时，先问用户。
 - 旧群或旧消息中的指令没有消息映射。回复旧指令时，在指令中台群写明指令编号。
 
 ## 10. 验收与报告
@@ -211,7 +212,7 @@ strathive remote status
 | 权限 | `remote agent list`、`check` 的 `mcp.*` | 无旧角色。助理不能记成交，中台不能管生命周期 |
 | 服务 | `remote status`、`check` | 业务服务和协调进程各运行一个 |
 | 通知 | `notify list`、`notify test`、`check` 的 `notify.*` | 只有一个接收端，测试消息已到达指令中台群 |
-| 定时任务 | `schedule status all`、`check` 的 `openclaw.cron` | 没有残留、重复或未登记的任务 |
+| 定时任务 | `schedule status all`、`check` 的 `openclaw.cron` | 没有旧版遗留的任务，同一策略没有两个调度来源 |
 
 报告格式如下。报告中不包含令牌、密钥或账户明细，只写路径和数量：
 
@@ -268,7 +269,7 @@ strathive remote service enable
 3. 备份账本：`strathive db backup --file "$W/backup/ledger-before.sqlite3"`。备份 `~/.config/strathive-bridge` 时保持目录权限 700。
 4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。
 5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now strathive-bridge`；最后执行 `openclaw gateway restart`，让插件和 Skill 重新加载。
-6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。
+6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。从 0.5.0 或 0.5.1 升级时，这一步还会补上 `agents.ownership` 和群绑定的飞书账号，经理群在协调进程下一轮同步时修正。已托管的经理在下一轮同步时恢复完整能力，StratHive 原先替它们建的检查和汇报任务会被删除。请提醒用户：需要定时检查或汇报的，直接告诉对应经理自己安排。
 7. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。
 
 同格式升级可以回退：停止服务，安装原版本的 deb，恢复原服务单元后启动。回退前若有新写入，不要用备份覆盖账本。

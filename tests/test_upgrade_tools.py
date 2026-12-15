@@ -183,8 +183,7 @@ def test_receivers_and_jobs_are_single(tmp_path):
             return {"jobs": [dict(id="1", name="strathive.sh-a-1.check.x"), dict(id="2", name="lab strathive steward")]}
 
     ok, detail = check._cron(Jobs(), None, {})
-    assert not ok and detail["orphans"] == ["strathive.sh-a-1.check.x"] and detail["unmanaged_mentions"] == [
-        "lab strathive steward"]
+    assert not ok and detail["leftovers"] == ["strathive.sh-a-1.check.x"]
 
 
 def test_skills_are_self_contained():
@@ -216,7 +215,7 @@ def test_bridge_unit_environment_file_is_a_bare_path(tmp_path, monkeypatch):
 
 def test_check_lists_free_talk_groups_and_rejects_desk(tmp_path):
     cfg = {"desk": "oc_desk", "owner": "ou"}
-    oc = {"agents": {"entries": {"main": {}, "instruction": {"workspace": str(tmp_path / "workspaces" / "instruction")},
+    oc = {"agents": {"ownership": "explicit", "entries": {"main": {}, "instruction": {"workspace": str(tmp_path / "workspaces" / "instruction")},
                                  "sh-abc-2": {}}},
           "bindings": [{"agentId": "instruction", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_desk"}}},
                        {"agentId": "sh-abc-2", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_m"}}}],
@@ -226,3 +225,26 @@ def test_check_lists_free_talk_groups_and_rejects_desk(tmp_path):
     assert ok and detail["free_talk"] == {"oc_m": "sh-abc-2"}
     oc["channels"]["feishu"]["groups"]["oc_desk"] = {"requireMention": False}
     assert not check._agents(cfg, tmp_path, oc)[0]
+
+
+def test_named_feishu_account_routes_groups_and_is_checked(tmp_path):
+    """Issue #41: a group binding without accountId only matches an account named "default"."""
+    from strathive.coordination.platform import feishu_account
+    assert feishu_account({}) == "default"
+    assert feishu_account({"accounts": {"main": {}}}) == "main"
+    assert feishu_account({"accounts": {"a": {}, "b": {}}, "defaultAccount": "b"}) == "b"
+    with pytest.raises(LedgerError):
+        feishu_account({"accounts": {"a": {}, "b": {}}})
+    cfg = {"desk": "oc_desk", "owner": "ou"}
+    oc = {"agents": {"ownership": "explicit", "entries": {
+              "main": {}, "instruction": {"workspace": str(tmp_path / "workspaces" / "instruction")}}},
+          "bindings": [{"agentId": "instruction", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_desk"}}}],
+          "channels": {"feishu": {"allowFrom": ["ou"], "groupSenderAllowFrom": ["ou"], "requireMention": True,
+                                  "defaultAccount": "main", "accounts": {"main": {}}}}}
+    ok, detail = check._agents(cfg, tmp_path, oc)
+    assert not ok and detail["wrong_account"] == ["instruction"]
+    oc["bindings"][0]["match"]["accountId"] = "main"
+    assert check._agents(cfg, tmp_path, oc)[0]
+    del oc["agents"]["ownership"]
+    ok, detail = check._agents(cfg, tmp_path, oc)
+    assert not ok and "ownership" in detail

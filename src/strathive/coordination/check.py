@@ -12,7 +12,7 @@ from strathive import schedule
 from strathive.core.rules import require
 from strathive.remote import access, notify
 from .hosting import Registry
-from .platform import feishu_credentials, openclaw_command
+from .platform import feishu_account, feishu_credentials, openclaw_command
 
 UNIT = "strathive-bridge"
 ASSISTANT = {"strategy_create", "strategy_start", "account_open"}
@@ -103,6 +103,13 @@ def _agents(cfg, root, oc):
     desk = entries.get("instruction", {})
     bound = [b for b in oc.get("bindings", []) if b.get("match", {}).get("peer") == {"kind": "group", "id": cfg["desk"]}]
     channel = oc.get("channels", {}).get("feishu", {})
+    account = feishu_account(channel)
+    # A group binding only applies to the account it names; omitted means "default" (issue #41).
+    misrouted = sorted(b["agentId"] for b in oc.get("bindings", [])
+                       if b.get("match", {}).get("channel") == "feishu" and (b["match"].get("peer") or {}).get("kind") == "group"
+                       and b["match"].get("accountId", "default") not in (account, "*"))
+    multi = len(entries) > 1 and oc.get("agents", {}).get("ownership") != "explicit" and not any(
+        isinstance(e, dict) and e.get("default") is True for e in entries.values())
     ok = ("main" in entries and desk.get("workspace") == str(root / "workspaces" / "instruction")
           and [b["agentId"] for b in bound] == ["instruction"] and channel.get("allowFrom") == [cfg["owner"]]
           and channel.get("groupSenderAllowFrom") == [cfg["owner"]] and channel.get("requireMention") is True)
@@ -112,7 +119,12 @@ def _agents(cfg, root, oc):
     free = sorted(chat for chat, value in (channel.get("groups") or {}).items()
                   if isinstance(value, dict) and value.get("requireMention") is False)
     ok = ok and all(chat != cfg["desk"] and routes.get(chat, "").startswith("sh-") for chat in free)
-    detail = {"agents": sorted(entries), "desk_bindings": len(bound)}
+    ok = ok and not misrouted and not multi
+    detail = {"agents": sorted(entries), "desk_bindings": len(bound), "feishu_account": account}
+    if misrouted:
+        detail["wrong_account"] = misrouted
+    if multi:
+        detail["ownership"] = "missing: OpenClaw rejects several agents without agents.ownership"
     if free:
         detail["free_talk"] = {chat: routes.get(chat) for chat in free}
         detail["hint"] = "免 @ 需要飞书应用已开通接收群内全部消息的权限"
@@ -165,23 +177,10 @@ def _assignments(registry):
 
 
 def _cron(platform, registry, oc):
+    """StratHive no longer schedules anything: a job named strathive.* is left over from 0.5.0 or 0.5.1."""
     jobs = platform.cli("cron", "list", "--all")["jobs"]
-    known = {}
-    if registry:
-        for item in registry.all():
-            for kind, job in item.jobs.items():
-                known[job] = (registry.name(item.strategy), kind)
-    ours = [j for j in jobs if str(j.get("name", "")).startswith("strathive.")]
-    orphans = [j["name"] for j in ours if j["id"] not in known]
-    seen, duplicates = set(), []
-    for job in ours:
-        key = known.get(job["id"])
-        if key in seen:
-            duplicates.append(job["name"])
-        seen.add(key)
-    others = [j.get("name") for j in jobs if j not in ours and "strathive" in json.dumps(j, ensure_ascii=False).lower()]
-    return not orphans and not duplicates and not others, {
-        "managed_jobs": len(ours), "orphans": orphans, "duplicates": duplicates, "unmanaged_mentions": others}
+    leftovers = [j["name"] for j in jobs if str(j.get("name", "")).startswith("strathive.")]
+    return not leftovers, {"leftovers": leftovers} if leftovers else "none"
 
 
 def _single(root):

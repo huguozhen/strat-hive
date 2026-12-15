@@ -58,12 +58,11 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         assert call(**manager, tool="trade_record", args={})["error"] == "forbidden"
         assert "strategy_update" in call(**manager, tool="tools/list", args={})["result"]
         assert "trade_record" not in call(**dm, op="call", tool="tools/list", args={})["result"]
-        schedule = call(**dm, op="register", strategy=sid, mode="managed", interval=600, report="20:00")["result"]
-        report = dict(manager, session=f"agent:{manager['agent']}:cron:{schedule['jobs']['report']}:run:abc")
-        assert call(**report, tool="instruction_submit", args={})["error"] == "forbidden"
-        assert "result" in call(**report, tool="strategy_query", args={"strategy_id": sid})
-        stale = dict(manager, session=f"agent:{manager['agent']}:cron:deleted:run:abc")
-        assert call(**stale, tool="strategy_query", args={})["error"] == "forbidden"
+        # Checks the manager scheduled for itself run with its ordinary rights; other agents' sessions do not.
+        own = dict(manager, session=f"agent:{manager['agent']}:cron:mine:run:x")
+        assert call(**own, tool="strategy_query", args={"strategy_id": sid})["result"]["identity"]["id"] == sid
+        other = dict(manager, session="agent:main:cron:mine:run:x")
+        assert call(**other, tool="strategy_query", args={"strategy_id": sid})["error"] == "forbidden"
         assert call(**dm, op="call", tool="instruction_submit", args={})["error"] == "forbidden"
         reply = dict(op="reply", session="agent:instruction:feishu:group:oc_desk", text="不做",
                      message="om_reply", parent="om2")
