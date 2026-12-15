@@ -39,7 +39,7 @@ def test_2_a_strategy_withdraws_but_only_the_steward_records_the_persons_reply(l
     clock, account, strategy = setup_strategy(ledger)
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1, "quantity_max": 10}
     author = Business(ledger, agent("strategy_decide", strategies=[strategy]), KEY)
-    steward = Business(ledger, agent("strategy_record", strategies=[strategy]), KEY)
+    steward = Business(ledger, agent("instruction_record", strategies=[strategy]), KEY)
     first = author.call("instruction_submit", {"strategy_id": strategy, "security": "159915", "side": "buy", "terms": terms,
                                                  "request_id": "s-1"})
     reject = {"instruction_id": first["id"], "action": "reject", "expected_revision": first["revision"],
@@ -63,7 +63,7 @@ def test_2_a_strategy_withdraws_but_only_the_steward_records_the_persons_reply(l
 
 def test_3_claiming_a_fill_after_the_preview_requires_a_new_preview(ledger):
     clock, account, strategy = setup_strategy(ledger)
-    writer = Business(ledger, agent("strategy_decide", "strategy_record", "trade_change", strategies=[strategy]), KEY)
+    writer = Business(ledger, agent("strategy_decide", "instruction_record", "trade_change", strategies=[strategy]), KEY)
     at = clock.advance()
     trade = writer.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": "4", "effective_at": at, "request_id": "buy-1", "reason": "测试"})

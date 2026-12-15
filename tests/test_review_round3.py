@@ -84,7 +84,7 @@ def test_4_a_relink_preview_shows_both_instructions_before_and_after(ledger):  #
              "quantity_max": 100}
     a = ledger.submit_instruction(strategy, "159915", "buy", terms)["id"]
     b = ledger.submit_instruction(strategy, "159915", "buy", terms, request_id="b")["id"]
-    writer = Business(ledger, agent("strategy_decide", "strategy_record", "trade_change", strategies=[strategy]), KEY)
+    writer = Business(ledger, agent("strategy_decide", "instruction_record", "trade_change", strategies=[strategy]), KEY)
     trade = writer.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": "4", "effective_at": clock.advance(), "request_id": "buy-1",
                                          "instruction_id": a})

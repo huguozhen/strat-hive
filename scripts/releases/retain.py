@@ -7,7 +7,7 @@ import re
 import subprocess
 
 
-def plan(releases, keep, expected_latest):
+def plan(releases, keep, expected_latest, pinned=()):
     if keep < 1 or not re.fullmatch(r'v\d+\.\d+\.\d+', expected_latest):
         raise ValueError('Keep must be positive and latest must be a stable version tag.')
     stable = [r for r in releases if not r['draft'] and not r['prerelease']
@@ -17,7 +17,9 @@ def plan(releases, keep, expected_latest):
     stable.sort(key=lambda r: (datetime.fromisoformat(r['published_at'].replace('Z', '+00:00')), r['id']), reverse=True)
     if not stable or stable[0]['tag_name'] != expected_latest:
         raise ValueError('Latest published stable release does not match the expected version.')
-    return stable[:keep], stable[keep:]
+    # Pinned releases stay downloadable: v0.4.3 is the last build that upgrades pre-0007 ledgers.
+    retained = stable[:keep] + [r for r in stable[keep:] if r['tag_name'] in pinned]
+    return retained, [r for r in stable[keep:] if r['tag_name'] not in pinned]
 
 
 def api(repository, suffix, *, method='GET', paginate=False):
@@ -28,12 +30,12 @@ def api(repository, suffix, *, method='GET', paginate=False):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def run(repository, keep, expected_latest, apply=False):
+def run(repository, keep, expected_latest, apply=False, pinned=()):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
         raise ValueError('Repository must be owner/name.')
     pages = api(repository, 'releases?per_page=100', paginate=True)
     releases = [r for page in pages for r in page]
-    retained, candidates = plan(releases, keep, expected_latest)
+    retained, candidates = plan(releases, keep, expected_latest, pinned)
     deleted = []
     if apply:
         latest = api(repository, 'releases/latest')
@@ -58,8 +60,9 @@ def main():
     parser.add_argument('--expected-latest', required=True)
     parser.add_argument('--keep', type=int, default=3)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--pin', action='append', default=[], help='Stable tag to keep regardless of age.')
     args = parser.parse_args()
-    print(json.dumps(run(args.repository, args.keep, args.expected_latest, args.apply)))
+    print(json.dumps(run(args.repository, args.keep, args.expected_latest, args.apply, tuple(args.pin))))
 
 
 if __name__ == '__main__':

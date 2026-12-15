@@ -1,0 +1,86 @@
+
+from starlette.testclient import TestClient
+
+from strathive.coordination.service import Bridge, create_app
+from strathive.remote import access, notify
+from test_hosting import host
+from test_ledger import ledger
+from test_notify import submit
+from test_remote import service
+from test_strategy_management import setup_strategy
+
+
+def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
+    ledger, url = service
+    clock, _, sid = setup_strategy(ledger)
+    p = host.platform
+    p.feishu.token = lambda: "fake"
+    original = "这笔先算了，今天行情不太对"
+    p.feishu.read_reply = lambda message, chat, parent: dict(parent=parent, text=original)
+    p.cfg.update(mcp=url, owner="owner", instance="demo", subscription="test", webhook_secret=tmp_path/"secret")
+    secret = notify.new_secret()
+    (tmp_path/"secret").write_text(secret)
+    (tmp_path/"bridge.token").write_text("a"*40)
+    for role in ("assistant", "instruction"):
+        path = tmp_path / role
+        p.cfg[role+"_token"] = path
+        path.write_text(access.grant(access.load(), role, [], roles=[role], all_objects=True))
+    bridge = Bridge(p)
+    sent = []
+
+    def send(chat, text, token):
+        sent.append(text)
+        return f"om{len(sent)}"
+
+    bridge.inbox.send = send
+    with TestClient(create_app(bridge)) as client:
+        def delivery(url, body, headers):
+            return client.post("/webhooks/strathive", content=body, headers=headers).status_code
+
+        cfg = access.load()
+        notify.add(cfg, "test", agent="instruction", url="http://127.0.0.1:8644/webhooks/strathive", secret=secret)
+        assert notify.test(cfg, "test", send=delivery)["status"] == 200
+        worker = notify.Notifier(ledger, load_config=lambda: cfg, send=delivery)
+        worker.run_once()
+        plan = submit(ledger, clock, sid)
+        worker.run_once()
+        assert len(sent) == 2
+        assert client.post("/bridge", json={}).status_code == 403
+
+        def call(**payload):
+            return client.post("/bridge", headers={"Authorization": "Bearer " + bridge.auth}, json=payload).json()
+
+        dm = dict(agent="main", session="agent:main:feishu:direct:owner")
+        assert call(**dm, op="register", strategy=sid, mode="managed")["result"]["step"] == "ready"
+        route = call(**dm, op="route", strategy=sid)["result"]
+        manager = dict(agent=bridge.host.registry.name(sid), session=route, op="call")
+        assert call(**manager, tool="strategy_query", args={"strategy_id": sid})["result"]["identity"]["id"] == sid
+        assert call(**manager, tool="trade_record", args={})["error"] == "forbidden"
+        assert "strategy_update" in call(**manager, tool="tools/list", args={})["result"]
+        assert "trade_record" not in call(**dm, op="call", tool="tools/list", args={})["result"]
+        schedule = call(**dm, op="register", strategy=sid, mode="managed", interval=600, report="20:00")["result"]
+        report = dict(manager, session=f"agent:{manager['agent']}:cron:{schedule['jobs']['report']}:run:abc")
+        assert call(**report, tool="instruction_submit", args={})["error"] == "forbidden"
+        assert "result" in call(**report, tool="strategy_query", args={"strategy_id": sid})
+        stale = dict(manager, session=f"agent:{manager['agent']}:cron:deleted:run:abc")
+        assert call(**stale, tool="strategy_query", args={})["error"] == "forbidden"
+        assert call(**dm, op="call", tool="instruction_submit", args={})["error"] == "forbidden"
+        reply = dict(op="reply", session="agent:instruction:feishu:group:oc_desk", text="不做",
+                     message="om_reply", parent="om2")
+        assert call(**reply, sender="intruder")["error"] == "forbidden"
+        result = call(**reply, sender="owner")
+        assert result["result"]["dispatch"]
+        assert call(**reply, sender="owner")["result"]["duplicate"]
+        desk = dict(op="desk", session=reply["session"], agent="instruction")
+        assert call(**dict(desk, session=dm["session"]), action="inspect")["error"] == "forbidden"
+        context = call(**desk, action="inspect")["result"]
+        assert context["text"] == original
+        assert context["instruction"]["id"] == plan["id"]
+        draft = call(**desk, action="停止", fields={"reason": "行情不对"}, turn=context["turn"])
+        assert ledger.instructions(plan["id"])["status"] == "pending"
+        original = draft["result"]["preview"].split("「")[1].split("」")[0]
+        reply.update(message="om_confirm", parent=None)
+        result = call(**reply, sender="owner")
+        assert "rejected" in result["result"]
+        assert result == call(**reply, sender="owner")
+        assert ledger.instructions(plan["id"])["status"] == "rejected"

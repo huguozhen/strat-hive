@@ -1,4 +1,4 @@
-"""Push instruction events to the steward agent over signed webhooks.
+"""Push instruction events to the instruction desk over signed webhooks.
 
 Subscriptions are configured by the administrator in remote.json, never registered at run time. Each subscription
 keeps a durable cursor in the ledger; events are sent one at a time in order, retried with backoff under the same
@@ -97,7 +97,7 @@ def test(config, name, send=None):
     require(entry is not None, "unknown subscription", "not_found")
     now = datetime.now(timezone.utc)
     message_id = f"strathive-test-{int(now.timestamp())}"
-    body = json.dumps({"eventId": message_id, "name": "strathive.test", "timestamp": now.isoformat(),
+    body = json.dumps({"schema_version": 2, "eventId": message_id, "name": "strathive.test", "timestamp": now.isoformat(),
                        "cursor": None, "data": {"text": "【StratHive】推送测试：收到这条消息说明签名与投递配置正确。"}},
                       ensure_ascii=False, separators=(",", ":")).encode()
     stamp = str(int(now.timestamp()))
@@ -214,7 +214,7 @@ class Notifier:
         state = self.state.setdefault(name, {})
         state.pop("error", None)
         for event in batch["events"]:
-            # The steward's own actions are not echoed back to it.
+            # The desk's own actions are not echoed back to it.
             if event["source"] != agent and not self._send(name, entry, event):
                 with self.app.store.transaction(write=True) as tx:
                     self._move(tx, name, event["id"] - 1)

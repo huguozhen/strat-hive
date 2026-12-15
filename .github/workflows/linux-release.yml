@@ -32,7 +32,13 @@ jobs:
           trap 'rm -rf "$staged"' EXIT
           dpkg-deb --extract "$package" "$staged"
           test -x "$staged/usr/bin/strathive"
-          cmp skills/strathive/SKILL.md "$staged/usr/share/strathive/skills/strathive/SKILL.md"
+          test -x "$staged/usr/bin/strathive-bridge"
+          for file in skills/strathive-admin/references/*.md; do
+            cmp "$file" "$staged/usr/share/strathive/skills/strathive-admin/references/$(basename "$file")"
+          done
+          cmp skills/strathive-assistant/SKILL.md "$staged/usr/share/strathive/skills/strathive-assistant/SKILL.md"
+          cmp skills/strathive-instruction/SKILL.md "$staged/usr/share/strathive/skills/strathive-instruction/SKILL.md"
+          cmp skills/strathive-manager/SKILL.md "$staged/usr/share/strathive/skills/strathive-manager/SKILL.md"
           cmp skills/strathive-admin/SKILL.md "$staged/usr/share/strathive/skills/strathive-admin/SKILL.md"
           cmp dist/history-component.json "$staged/opt/strathive/python/lib/python3.14/site-packages/strathive/resources/history/component.json"
       - name: Select release verification mode
@@ -47,6 +53,8 @@ jobs:
         run: |
           sudo dpkg --install dist/strathive_*_amd64.deb
           /usr/bin/strathive --help
+          /usr/bin/strathive --version
+          /usr/bin/strathive-bridge --help
           component_bundle=$(python3 -c 'import json; print(json.load(open("dist/history-component.json"))["artifact"]["filename"])')
           component_state=$(mktemp -d)
           XDG_DATA_HOME="$component_state/data" XDG_CONFIG_HOME="$component_state/config" \
@@ -72,7 +80,9 @@ jobs:
               strathive security lookup SH.510300
               strathive db backup --file /home/smoke/backup.sqlite3
               strathive --db /home/smoke/restored.sqlite3 db restore --file /home/smoke/backup.sqlite3
-              test -f /usr/share/strathive/skills/strathive/SKILL.md
+              test -f /usr/share/strathive/skills/strathive-assistant/SKILL.md
+              test -f /usr/share/strathive/skills/strathive-instruction/SKILL.md
+              test -f /usr/share/strathive/skills/strathive-manager/SKILL.md
               test -f /usr/share/strathive/skills/strathive-admin/SKILL.md
               export EQUITYLAKE_EXTENSION_DIR=/extensions
               strathive data history install --bundle /release/strathive-history-*.tar.gz
@@ -99,6 +109,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: docs/releases
+          path: source
+      - run: mkdir -p release-notes && cp source/docs/releases/*.md release-notes/ 2>/dev/null || true
       - uses: actions/download-artifact@v4
         with:
           name: strathive-linux-amd64
@@ -112,5 +127,9 @@ jobs:
             test "$draft" = true
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --draft --generate-notes
+            notes=(--generate-notes)
+            if [ -f "release-notes/$GITHUB_REF_NAME.md" ]; then
+              notes=(--notes-file "release-notes/$GITHUB_REF_NAME.md")
+            fi
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --draft "${notes[@]}"
           fi

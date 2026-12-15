@@ -23,28 +23,28 @@ GRANTS = {
     # Strategy agents decide: propose, revise and withdraw instructions. They never record fills.
     "strategy_decide": frozenset({"strategy_activity_add", "instruction_submit", "instruction_revise", "instruction_note",
                              "instruction_transition"}),
-    # The steward records what the person did: fills, refusals, completion, strategy state and reviews.
-    "strategy_record": frozenset({"strategy_activity_add", "trade_record", "instruction_note", "instruction_transition",
-                             "strategy_set_state", "review_save"}),
+    "strategy_manage": frozenset({"strategy_activity_add", "strategy_set_state", "review_save"}),
+    "instruction_read": frozenset({"instruction_query", "event_feed", "trade_query", "pending_fill_query"}),
+    "instruction_record": frozenset({"trade_record", "instruction_note", "instruction_transition",
+                                    "pending_fill_receive", "pending_fill_resolve"}),
     "trade_change": frozenset({"trade_correct_preview", "trade_correct", "trade_void_preview", "trade_void"}),
     "account_read": frozenset({"account_query", "pending_fill_query", "reconciliation_query",
                                "reconciliation_compare"}),
     "account_write": frozenset({"account_update", "account_cash_flow", "strategy_start", "strategy_close",
-                                "strategy_liquidate", "strategy_monitoring_configure", "pending_fill_receive",
-                                "pending_fill_resolve", "reconciliation_record", "valuation_complete"}),
+                                "strategy_liquidate", "strategy_monitoring_configure", "reconciliation_record", "valuation_complete"}),
     "strategy_edit": frozenset({"strategy_update"}),
-    # Opening accounts and filing new strategies are deployment decisions: the steward files a strategy, its strategy
+    # Opening accounts and filing new strategies are deployment decisions: the assistant files a strategy, its strategy
     # agent then updates the definition.
     "deployment": frozenset({"account_open", "daily_report", "strategy_create", "strategy_fork"}),
 }
 TOOLS = frozenset().union(*GRANTS.values())
 # Instruction actions each grant may take through instruction_transition.
-TRANSITIONS = {"strategy_decide": frozenset({"cancel"}), "strategy_record": frozenset({"reject", "complete", "cancel"})}
-# The two agent roles. The steward talks to the person and keeps the books; a strategy agent develops and manages
-# one strategy. Object scope (--strategy, --account, --all-objects) is given alongside.
+TRANSITIONS = {"strategy_decide": frozenset({"cancel"}),
+               "instruction_record": frozenset({"reject", "complete", "cancel"})}
 ROLES = {
-    "steward": ("market_read", "strategy_read", "strategy_record", "trade_change", "account_read", "account_write",
-                "market_watch", "deployment"),
+    "assistant": ("market_read", "strategy_read", "strategy_manage", "account_read", "account_write",
+                  "market_watch", "deployment"),
+    "instruction": ("instruction_read", "instruction_record", "trade_change"),
     "strategy": ("market_read", "market_watch", "strategy_read", "strategy_decide", "strategy_edit"),
 }
 # Tools also served as plain HTTP (POST /api/v2/tools/<name>) for scripts: market data, watch lists, ledger reads
@@ -52,8 +52,6 @@ ROLES = {
 # fills and administration stay MCP-only.
 HTTP_GRANTS = frozenset({"market_read", "market_watch", "strategy_read", "account_read", "strategy_decide"})
 HTTP_TOOLS = frozenset().union(*(GRANTS[g] for g in HTTP_GRANTS))
-# The steward's bookkeeping is MCP-only even where a tool is also a strategy's HTTP tool (strategy_activity_add).
-MCP_ONLY_GRANTS = frozenset({"strategy_record"})
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -71,8 +69,8 @@ class Principal:
 
     @property
     def http_tools(self):
-        """HTTP tools this agent may call: a steward's strategy_activity_add and instruction_transition stay MCP."""
-        return frozenset().union(*(GRANTS[g] & HTTP_TOOLS for g in self.grants if g not in MCP_ONLY_GRANTS))
+        """HTTP tools this agent may call: role-specific writes stay MCP-only."""
+        return frozenset().union(*(GRANTS[g] for g in self.grants & HTTP_GRANTS))
 
     def transition(self, action):
         allowed = frozenset().union(*(TRANSITIONS.get(g, ()) for g in self.grants))
@@ -141,12 +139,23 @@ def preview_key(config):
     return bytes.fromhex(config["preview_key"])
 
 
+def _validate_scope(grants, strategies, accounts, all_objects, code):
+    if grants & {"strategy_edit", "strategy_decide"}:
+        require(len(strategies) == 1 and not accounts and not all_objects and grants <= set(ROLES["strategy"]),
+                "an investment manager needs one --strategy and only strategy grants", code)
+    if grants & {"instruction_record", "trade_change"}:
+        require(not grants & {"strategy_manage", "account_write", "deployment"},
+                "separate instruction and assistant credentials required", code)
+
+
 def principal(name, entry):
     require(entry.get("format_version") == 2 or set(entry["grants"]) <= {"market_read", "market_watch"},
             "legacy business token must be reissued", "invalid_config")
     unknown = set(entry["grants"]) - GRANTS.keys()
     require(not unknown, f"agent {name} has retired grants {', '.join(sorted(unknown))}; "
-            "grant it again with --role steward or --role strategy", "invalid_config")
+            "reissue separate assistant, instruction or strategy credentials", "invalid_config")
+    _validate_scope(set(entry["grants"]), set(entry.get("strategies", ())), entry.get("accounts"),
+                    entry.get("all_objects"), "invalid_config")
     return Principal(name, frozenset(entry["grants"]), frozenset(entry.get("strategies", ())),
                      frozenset(entry.get("accounts", ())), bool(entry.get("all_objects", False)))
 
@@ -172,10 +181,15 @@ def grant(config, name, grants, *, strategies=(), accounts=(), all_objects=False
     require(bool(NAME.fullmatch(name)), "agent name must be 1-64 letters, digits, '.', '_' or '-'")
     unknown_roles = set(roles) - ROLES.keys()
     require(not unknown_roles, f"unknown roles: {', '.join(sorted(unknown_roles))}")
+    require(len(set(roles)) <= 1, "choose one role per credential")
+    if roles:
+        require(set(grants) <= set(ROLES[roles[0]]), "extra grants outside the selected role")
     grants = [*grants, *(g for role in roles for g in ROLES[role])]
     unknown = set(grants) - GRANTS.keys()
     require(not unknown, f"unknown grants: {', '.join(sorted(unknown))}")
     require(bool(grants), "grant at least one permission")
+    strategies, accounts = set(strategies), set(accounts)
+    _validate_scope(set(grants), strategies, accounts, all_objects, "invalid_input")
     agents = config.setdefault("agents", {})
     entry = agents.get(name, {})
     token = None

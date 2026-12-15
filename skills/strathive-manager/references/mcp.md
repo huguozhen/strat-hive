@@ -32,13 +32,10 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 
 - 每次写入都生成新的 `request_id` 并保留；超时或断线后用同一编号和完全相同的参数重试。`request_conflict` 表示编号被不同参数用过，`revision_conflict` 表示对象已变化，需要重新读取。
 - 无信号或判断依据用 `strategy_activity_add` 记录，`evidence` 里写明所用行情的 `as_of`、来源和覆盖。策略 Agent 用 `instruction_submit` 提交需要用户执行的交易，提交即生效，服务会通知用户；结果用 `event_feed` 读取。
-- 只有拿到券商回单才调用 `trade_record`（管家），录入实际成交价、量和时间，可关联 `instruction_id`。不关联指令时必须填写用户说明的 `reason`。归属不明的回单交给有账户权限的人走待归属流程。
-- 作废成交先 `trade_void_preview`，改动证券、方向、数量、价格、费用、时间或指令关联先 `trade_correct_preview`。把返回的前后差异给用户确认，再携带 `preview_id` 调用 `trade_void` 或 `trade_correct`。只改备注可直接提交。
 
 ## 剧本：盘中观察与收盘复盘
 
 1. 开盘前：`strategy_query` 确认策略状态与版本；`market_watch_set` 登记计划跟踪的证券。
 2. 盘中每轮：批量 `market_snapshot`（同一轮的证券放在一次请求里），在分钟边界后用 `intraday_bars` 取最近已收 K 线。数据为 `stale`、缺分钟或来源报错时记为"数据不足"，不据此下结论。
 3. 有判断就记录：`strategy_activity_add`（无信号或观察）或 `instruction_submit`（计划），附行情时点。之后用 `event_feed` 读取成交、完结、不做或到期。
-4. 收到回单后（管家）：`trade_record`，再用 `trade_query` 和 `strategy_query(view="monitoring")` 核对持仓与问题项。
-5. 收盘后：`strategy_performance` 查看收益（`return_basis` 为自策略期初），`review_save` 保存复盘，`content.start` 设为本周起点，复盘会列出本周成交及其原计划与偏离。
+4. 收盘后用 `strategy_performance` 查看收益并向助理提交复盘材料。

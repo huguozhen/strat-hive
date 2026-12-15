@@ -94,21 +94,27 @@ def test_http_and_mcp_return_identical_results_and_errors(service):
     ledger, url = service
     base = url.removesuffix("/mcp")
     clock, account, strategy = setup_strategy(ledger)
-    token = access.grant(access.load(), "script", READS, strategies=[strategy], accounts=[account])
+    token = access.grant(access.load(), "script", [g for g in READS if g != "account_read"], strategies=[strategy])
     calls = every_http_tool(clock, account, strategy)
-    http_calls(base, token, calls)                 # warm caches: first reads report "refreshed"
-    over_mcp = mcp_calls(url, token, calls)
-    over_http = http_calls(base, token, calls)
-    for (tool, _), left, right in zip(calls, over_mcp, over_http):
-        assert left == right, tool
-    assert sum("result" in r for r in over_http) >= 18  # most calls succeed, the rest are refusals
+    reader = access.grant(access.load(), "reader", ["account_read"], accounts=[account])
+    successes = 0
+    for credential, tools in [(token, access.HTTP_TOOLS - access.GRANTS["account_read"]),
+                              (reader, access.GRANTS["account_read"])]:
+        subset = [call for call in calls if call[0] in tools]
+        http_calls(base, credential, subset)
+        over_mcp = mcp_calls(url, credential, subset)
+        over_http = http_calls(base, credential, subset)
+        for (tool, _), left, right in zip(subset, over_mcp, over_http):
+            assert left == right, tool
+        successes += sum("result" in r for r in over_http)
+    assert successes >= 18
 
 
 def test_http_serves_reads_and_strategy_decisions_and_keeps_mcp_defences(service):
     ledger, url = service
     base = url.removesuffix("/mcp")
     clock, account, strategy = setup_strategy(ledger)
-    token = access.grant(access.load(), "writer", ["strategy_read", "strategy_record"], strategies=[strategy])
+    token = access.grant(access.load(), "writer", ["strategy_read", "strategy_manage"], strategies=[strategy])
     auth = {"Authorization": f"Bearer {token}"}
     catalog = httpx.get(f"{base}/api/v2/tools", headers=auth).json()["tools"]
     assert {t["name"] for t in catalog} == access.GRANTS["strategy_read"]

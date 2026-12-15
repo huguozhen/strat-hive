@@ -1,0 +1,93 @@
+# 结构化参数
+
+各工具的完整参数结构见 `tools/list` 的 inputSchema；未知字段会以 `invalid_input` 拒绝，并给出字段路径，例如 `terms.valid_until`。金额、价格和费率用十进制字符串，如 `"10.25"`（传数字也会按原文转换）；数量是整数，股票为股，ETF 为份。时间用 ISO 8601，不带时区时按北京时间处理。用户提供的文件由你读取后作为参数提交，服务机看不到你的文件。
+
+## 佣金费率
+
+`account_open` 必须提供 `stock_rate`，例如 `"0.0003"`；`etf_rate` 省略时与股票相同。`account_update` 可只修改其中一类。成交按证券品种自动选用费率并保存；之后修改账户费率，更正原成交价量时仍使用原成交费率。跨品种更正证券时，使用账户当前对应品种的费率。
+
+## 期初持仓
+
+`account_open` 的 `positions` 记录券商截止时点的持仓，`position_date` 可省略。全部期初持仓归存量承接策略；结果中返回承接策略 ID、期初估值和未分配现金。
+
+```json
+{"title": "券商", "cash": "10000", "stock_rate": "0.0003", "as_of": "2026-11-01T09:00:00+08:00",
+ "request_id": "open-1",
+ "positions": [{"security": "SH.600000", "quantity": 100, "unit_cost": "10.25"}]}
+```
+
+纯现金账户省略 `positions`。建账后用 `strategy_create` 和 `strategy_start` 启动正式策略。
+
+## 策略定义
+
+`strategy_update` 的 `definition` 可包含 `body`（Markdown 正文）、`parameters` 和 `resources`。`strategy_update` 提交的是完整定义；只改正文时，也要带上其余字段。
+
+```json
+{"body": "Agent 提出计划，我决定是否交易。对我自己提出的意图，Agent 只提供复核意见。",
+ "parameters": {"signal": {"model": "signal-model"}, "pre_trade_review": {"model": "review-model"}},
+ "resources": [{"purpose": "交易前复核", "uri": "file:review.md", "revision": "r1"}]}
+```
+
+## 交易指令
+
+`instruction_submit` 的 `terms` 填写数量区间、可选价格上下限和有效期，有效期需覆盖预期的执行区间。
+
+```json
+{"quantity_min": 100, "quantity_max": 300, "price_max": "4.50",
+ "valid_from": "2026-12-07T09:30:00+08:00", "valid_until": "2026-12-07T15:00:00+08:00"}
+```
+
+指令提交即生效，状态依次为 `pending`（待执行）、`executing`（已有成交）、`completed`（完结）；也可能结束于 `rejected`（用户不做）、`cancelled`（撤回）或 `expired`（到期）。策略暂停期间指令暂停执行，恢复后自动恢复有效，期间的成交会标为越权偏离。
+
+- 调整价量或有效期用 `instruction_revise`，立即生效，用户会收到修改通知。
+- 券商成交后用 `trade_record` 并带 `instruction_id` 入账，录入真实的价格、数量和成交时间。累计成交达到 `quantity_max` 时自动完结；已达到 `quantity_min` 但不再继续时，用 `instruction_transition(action="complete")`。
+- 指令的每次变化都会写入事件流，用 `event_feed(after=...)` 按游标读取，消费成功后保存 next_after。
+
+## 活动、监督与复盘
+
+`strategy_monitoring_configure` 用 `expected_policy_revision` 校验监督修订号（初始 0），用 `configuration` 设置预期活动、超时和对账时效，时间单位为秒；人工确认周期可省略。外部执行的开始、结束和失败事件用同一个 `execution_id` 配对。
+
+```json
+{"mode": "external", "interval_seconds": 3600, "grace_seconds": 300, "timeout_seconds": 900,
+ "reconciliation_seconds": 86400}
+```
+
+交易前复核可用 `strategy_activity_add(kind="pre_trade_review", summary=...)` 留痕。`review_save` 保存复盘：`content` 可写 `observation`、`conclusion`、`next_action` 和 `evidence`；加 `start` 时，复盘会列出窗口内的成交及其原计划和偏离。固化绩效报告用 `review_save(kind="performance")`，修订已有报告时用 `previous_id` 引用原报告。
+
+## 待归属成交回单
+
+建账后无法直接归属到策略的真实成交，用 `pending_fill_receive` 保留原始事实，确定归属后用 `pending_fill_resolve` 入账。这两个工具需要账户权限。
+
+```json
+{"security": "SH.600000", "side": "sell", "count": 100, "price": "10.25", "effective_at": "2026-12-07T10:30:00+08:00"}
+```
+
+## 结束与持仓交接
+
+清仓用 `strategy_liquidate`，不可逆。核清成交和挂单后，空仓用 `strategy_close` 归还现金并结束。若决定将持仓直接交给另一个策略，在进入清仓前使用 `strategy_close` 的 `handoff` 参数。提供目标草稿编号、修订号和拨款金额，可选手工估值。两端共用交接时点。
+
+```json
+{"handoff":{"strategy_id":57,"expected_revision":1,"cash":"0","valuations":[{"security":"SH.600000","price":"12.00","source":"用户提供的交接时点收盘价"}]}}
+```
+
+## 成交更正
+
+`trade_correct_preview` 的 `changes` 只填写要改的字段，可选 `security`、`side`、`quantity`、`price`、`effective_at`、`overrides`、`instruction_id`、`reason`、`note`。`overrides` 可包含 `commission`、`stamp_duty` 和 `transfer_fee`；`{"overrides": {"commission": null}}` 表示佣金恢复自动计算。把预览中的前后差异交给用户确认后，再带返回的 `preview_id` 调用 `trade_correct`。作废用 `trade_void_preview` 和 `trade_void`。只改 `note` 时可以不预览，直接提交。
+
+## 券商快照
+
+`reconciliation_compare` 和 `reconciliation_record` 接受两种写法：`cash` 加 `positions`，或者把券商导出的 UTF-8 CSV 原文放进 `csv_text`。现金取券商账面现金，数量取账户持仓总量；缺少成本时，`unit_cost` 可以留空。
+
+```csv
+type,cash,security,quantity,unit_cost
+cash,1000.00,,,
+position,,SH.600000,100,10.25
+```
+
+确认券商与账本的成本口径一致时，传 `cost_basis="moving_average_v1"`。
+
+## 自动取价与估值
+
+建账和交接时，只需提供真实的数量、成本和生效时间，系统会自动取价并在结果中回显。盘前用上一已完成交易日的收盘价，盘后用当日收盘价；对应日历或价格不可用时显示待估值，不拿其他日期的价格代替。
+
+参考市值用 `valuation_query` 查询，可指定账户或策略，`offline=true` 时只读缓存。向用户说明价格日期、来源和降级情况。缺价时总资产为空不代表资产为零；开户或交接返回 `valuation_warning` 表示记账成功，向用户说明缺价标的、估值日期、已知错误和收益暂不可用，不要重复记账。服务启动时及之后每轮结束 15 分钟后会尝试回补，用 `strategy_query` 查看最新状态。`valuation_complete` 按原生效日期补齐空缺市值；已采用的价格不会因补齐或行情刷新而改变。

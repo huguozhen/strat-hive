@@ -13,7 +13,7 @@ from test_strategy_management import setup_strategy
 
 
 def test_steward_funds_same_draft_and_agent_commits_once(ledger):
-    steward = Business(ledger, agent(*ROLES["steward"], all_objects=True), KEY)
+    steward = Business(ledger, agent(*ROLES["assistant"], all_objects=True), KEY)
     account = ledger.open_account("券商", "1200", "0.0003", CUTOFF)
     draft = steward.call("strategy_create", {"title": "自由探索", "request_id": "create"})
     ident = draft["id"]
@@ -46,7 +46,7 @@ def test_exit_is_irreversible_and_limits_total_open_sales(ledger, paused, monkey
     if paused:
         ledger.transition(ident, "paused")
     clock.advance()
-    service = Business(ledger, agent(*ROLES["steward"], all_objects=True), KEY)
+    service = Business(ledger, agent(*ROLES["assistant"], all_objects=True), KEY)
     args = dict(strategy_id=ident, expected_revision=ledger.strategies(ident)["revision"],
                 reason="结束探索", request_id="exit")
     decision = service.call("strategy_liquidate", args)

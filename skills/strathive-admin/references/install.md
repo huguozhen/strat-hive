@@ -1,0 +1,229 @@
+# 安装、升级与 OpenClaw 协作
+
+本指南供服务机上的 Agent 使用。适用于 Ubuntu 24.04 x86-64 与 StratHive v0.5.0 及以后的正式版。用户只说"安装"或"升级到最新正式版"时，按本文从第 1 步开始。升级旧账本的停写、转换和切换见[升级](upgrade.md)。
+
+## 规则
+
+- 只执行用户授权的操作。下列步骤要先说明影响，取得同意后再执行：安装或替换软件包、停止或启动服务、改动 OpenClaw 配置、签发或撤销凭证、切换账本、删除定时任务。
+- 需要 `sudo`、飞书后台操作、银河账号密码或业务判断时，停下来请用户处理或回答。不要猜测。
+- 不在对话、报告或命令行参数中输出令牌、密钥、银河密码和飞书 App Secret。只引用文件路径。令牌和密钥文件权限为 600，目录为 700。
+- 每完成一步，在工作目录的 `progress.md` 记一行，写明步骤、时间、结果和产生的文件。中断后从这份记录继续。
+- 所有 `strathive` 命令返回 JSON。`ok` 为 `false` 时，按 `error.code` 处理，不要绕过检查。
+
+## 1. 识别环境
+
+```sh
+uname -m; . /etc/os-release; echo "$ID $VERSION_ID"
+dpkg-query -W -f='${Version}\n' strathive 2>/dev/null || echo "未安装"
+command -v strathive openclaw
+openclaw --version 2>/dev/null
+ls -la "${XDG_CONFIG_HOME:-$HOME/.config}/strathive" 2>/dev/null
+```
+
+要求 `x86_64` 和 `ubuntu 24.04`，否则停止并告知用户。
+
+| 现场 | 结论 | 去向 |
+|---|---|---|
+| 没有安装包，也没有 `~/.config/strathive` | 新装 | 第 2 步，然后第 3、4 步 |
+| 已装版本低于目标版本，或有配置目录但命令不存在 | 升级 | 先按[升级](upgrade.md)完成盘点、停写和备份，再回第 2 步 |
+| 已装目标版本，`strathive db inspect` 的 `format` 为 `strategy` | 已升级 | 读取 `progress.md`，补完未完成的步骤，执行第 5 步验收 |
+| `strathive` 来自源码目录或其他路径 | 无法判断 | 停止，询问用户 |
+
+`strathive --version` 从 v0.5.0 起可用。旧版没有这个命令，以 `dpkg-query` 的结果为准。
+
+## 2. 获取并校验安装包
+
+工作目录统一放在 `~/strathive-upgrade/<日期时间>/`，权限 700。用户提供了已下载的发布目录时，直接使用该目录，跳过下载。
+
+```sh
+W="$HOME/strathive-upgrade/$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$W/release"; cd "$W/release"
+TAG=$(curl -fsSL https://api.github.com/repos/huguozhen/strat-hive/releases/latest \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+curl -fLO "https://github.com/huguozhen/strat-hive/releases/download/$TAG/strathive_${TAG#v}_amd64.deb"
+curl -fLO "https://github.com/huguozhen/strat-hive/releases/download/$TAG/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+dpkg-deb -f "strathive_${TAG#v}_amd64.deb" Package Version Architecture
+```
+
+`sha256sum` 必须对 `.deb` 输出 `OK`。包名应为 `strathive`，架构 `amd64`，版本与标签一致。任一不符就删除下载的文件并停止。
+
+安装前先读包内与该版本匹配的指南。若与你正在使用的这份不同，以包内为准：
+
+```sh
+dpkg-deb -x strathive_*_amd64.deb "$W/package"
+ls "$W/package/usr/share/strathive/skills/strathive-admin/references/"
+```
+
+请用户授权安装。可以由用户在终端执行，也可以在用户批准后由你执行：
+
+```sh
+sudo apt install "$W/release/strathive_${TAG#v}_amd64.deb"
+strathive --version
+```
+
+升级时，在用户授权前必须已完成[升级](upgrade.md)的第 1 至 3 步。
+
+## 3. 新装：账本、数据源和服务
+
+有银河星耀数智账号时，请用户在终端运行 `strathive setup`，自行输入账号密码。没有账号时，可用公开证券目录：
+
+```sh
+strathive setup --ledger "$HOME/.local/share/strathive/ledger.sqlite3" --new --source public
+strathive db inspect
+```
+
+`--ledger` 打开已有的单策略账本，加 `--new` 则新建。`--source keep` 保留现有数据源。银河账号只能在交互向导中输入。历史组件可选，需要时另行执行 `strathive data history install`。
+
+启动业务服务。只给本机 Agent 使用时只监听回环地址：
+
+```sh
+strathive remote service register --listen 127.0.0.1:8765
+strathive remote service enable
+strathive remote service status
+```
+
+没有图形登录的服务机需要 `loginctl enable-linger "$USER"`，用户服务才能开机运行。命令提示需要授权时，请用户执行。
+
+只用外部投资经理、不用 OpenClaw 时，到此为止。为每条策略签发单策略凭证即可，见 [服务、授权与账本维护](service.md)。
+
+## 4. OpenClaw 协作
+
+### 前提，由用户完成
+
+1. 已安装 OpenClaw，已完成 `openclaw onboard`，主 Agent 能正常对话。模型、鉴权和飞书设置会原样保留。
+2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取本人私聊和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。
+3. 用户自己建一个私有群，作为"指令中台"。群里只有用户本人和这个机器人。
+
+由你查出两个编号，请用户确认：
+
+```sh
+openclaw directory self --channel feishu                 # 用户本人 open_id，形如 ou_…
+openclaw directory groups list --channel feishu          # 指令中台群 chat_id，形如 oc_…
+```
+
+查不到时，请用户从飞书开放平台或群设置中提供，不要猜测。
+
+### 业务凭证与推送
+
+```sh
+D="$HOME/.config/strathive-bridge"; install -d -m 700 "$D"
+strathive remote agent grant assistant --role assistant --all-objects --token-file "$D/assistant.token"
+strathive remote agent grant desk --role instruction --all-objects --token-file "$D/desk.token"
+strathive remote notify add desk --agent desk --url http://127.0.0.1:8644/webhooks/strathive --secret-file "$D/webhook.secret"
+```
+
+升级时，凭证和订阅名称按[升级](upgrade.md)第 8 步的换发计划确定。保留原订阅名，账本中的推送进度才能沿用。
+
+### 协调进程配置
+
+写入 `$D/config.json`。文件中只有路径和编号，没有密钥。
+
+```json
+{
+  "instance": "home", "subscription": "desk", "port": 8644,
+  "mcp": "http://127.0.0.1:8765/mcp",
+  "owner": "ou_用户本人", "desk": "oc_指令中台群",
+  "assistant_token": "/home/<用户>/.config/strathive-bridge/assistant.token",
+  "instruction_token": "/home/<用户>/.config/strathive-bridge/desk.token",
+  "webhook_secret": "/home/<用户>/.config/strathive-bridge/webhook.secret",
+  "openclaw": "openclaw",
+  "skills": "/usr/share/strathive/skills",
+  "admin_skill": true, "issue_credentials": true
+}
+```
+
+- `instance` 由小写字母、数字和连字符组成。设定后不要更改，策略的 Agent 名称由它派生。
+- 使用默认 OpenClaw profile 时，不填 `openclaw_profile` 和 `openclaw_config`。使用独立 profile 时，填 `"openclaw_profile": "名称"`。
+- 协调进程默认使用 OpenClaw 中已配置的飞书应用凭证，不需要再次提供。若 OpenClaw 用其他方式保存凭证，`check` 会报告 `feishu.credentials` 失败。此时请用户把 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 写入 `$D/feishu.env`，权限 600。不要让用户把密钥发到对话里。
+- `admin_skill` 为 `false` 时，不给助理安装运维 Skill。`issue_credentials` 为 `false` 时，投资经理凭证由运维手工签发。
+
+### 安装到 OpenClaw
+
+先预演，把 `changes` 列表展示给用户确认。主要变更包括：飞书只允许本人私聊、群里需 @ 机器人、私聊按人分会话、新增指令中台 Agent、加载 StratHive 插件。
+
+```sh
+strathive-bridge install --config "$D/config.json" --dry-run
+```
+
+`feishu_shared` 表示飞书白名单里还有其他人。请用户决定：移除其他人，或者另建一个专用的 OpenClaw profile 和机器人。确认后安装并检查：
+
+```sh
+strathive-bridge install --config "$D/config.json"
+openclaw config validate
+strathive-bridge register-service --config "$D/config.json"
+openclaw gateway restart
+```
+
+安装会先备份 OpenClaw 配置到 `$D/backups/`，再写入改动。之后它把助理 Skill 和运维 Skill 复制到主 Agent 工作区，把指令中台 Skill 复制到中台工作区。
+
+### 安排策略
+
+每条未结束的策略需要用户选定一种方式：
+
+- **托管（managed）**：由 OpenClaw 投资经理负责，自动建一个只有用户和机器人的私有群。可设检查间隔（秒）和每日汇报时间。
+- **外部（external）**：由其他平台的投资经理负责，只签发单策略凭证。凭证文件为 `$D/credentials/<Agent 名>.token`，由用户转交给该平台。
+- **暂不安排**：不做任何操作。
+
+在协调服务启动之前登记，或者先停止服务（`systemctl --user stop strathive-bridge`）再登记：
+
+```sh
+strathive-bridge register --config "$D/config.json" --strategy 5 --mode managed --interval 3600 --report 20:00
+strathive-bridge register --config "$D/config.json" --strategy 8 --mode external
+strathive-bridge status --config "$D/config.json"
+```
+
+重复执行不会重复建群、签发凭证或创建定时任务，只补缺失的部分。`step` 停在 `group` 且报 `group_uncertain` 时，表示建群结果未知。请用户在飞书中查看是否已有这个群：有的话用 `bind --chat oc_…` 绑定，没有的话再重试。服务运行后，助理在飞书私聊中也可以用 `strathive_host` 登记。
+
+### 启动
+
+```sh
+systemctl --user enable --now strathive-bridge
+strathive remote notify test desk
+```
+
+请用户确认指令中台群收到了测试消息。测试消息不能用来回复指令。
+
+## 5. 验收
+
+```sh
+strathive --version
+strathive db inspect --summary
+strathive remote status
+strathive remote agent list
+strathive remote notify list
+strathive schedule status all
+strathive-bridge check --config "$D/config.json"
+```
+
+`check` 返回的 `ok` 必须为 `true`。各项含义如下：
+
+| 检查项 | 失败时 |
+|---|---|
+| `file.*` | 文件缺失或权限过宽。用 `chmod 600` 修正，不要查看文件内容 |
+| `feishu.credentials` | 见上文 `feishu.env` 的说明 |
+| `openclaw.validate`、`openclaw.plugin`、`openclaw.agents` | 重新执行 `install --dry-run` 查看差异。`stale_paths` 列出旧版本插件路径，需请用户确认后移除 |
+| `mcp.assistant`、`mcp.instruction` | 业务服务未运行或凭证角色不对。用 `remote status`、`remote agent list` 核对 |
+| `notify.subscription`、`notify.single_receiver` | 指令推送必须有且只有一个接收端，地址为本机 8644 端口 |
+| `hosting.assignments` | `failing` 列出失败的策略和步骤，按上一节重试 |
+| `openclaw.cron` | `orphans`、`duplicates` 和 `unmanaged_mentions` 都必须为空，否则会重复调度。请用户确认后用 `openclaw cron rm ID` 删除旧任务 |
+| `coordinator.single` | 协调进程未运行 |
+| `coordinator.service`、`strathive.service` | 警告：服务未启用自动运行 |
+| `openclaw.main_tools` | 警告：助理仍能执行本机命令，见下节 |
+
+验收报告按[升级](upgrade.md)末尾的格式输出。
+
+## 6. 权限边界
+
+| 阶段 | 需要的权限 |
+|---|---|
+| 安装与升级 | 主 Agent 能执行本机命令。`openclaw onboard` 默认的 `tools.profile=full` 即可。`apt install` 和 `loginctl enable-linger` 由用户授权执行 |
+| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台只有 `strathive_desk`。每位投资经理只有 `strathive_call`，只能管理一条策略 |
+
+验收完成并输出报告后，询问用户是否收紧助理的权限。这是最后一步：执行后，当前会话可能立即失去执行命令的能力。
+
+```sh
+strathive-bridge permissions --config "$D/config.json" --level daily --dry-run
+strathive-bridge permissions --config "$D/config.json" --level daily
+```
+
+以后需要维护时，由用户在终端执行 `strathive-bridge permissions --config ~/.config/strathive-bridge/config.json --level admin`，暂时恢复安装时的权限，完成后再改回 `daily`。安装运维 Skill 本身不授予任何系统权限。

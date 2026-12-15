@@ -24,6 +24,13 @@ def test_plan_keeps_three_by_publication_and_ignores_unpublished_versions():
     assert [r['id'] for r in removed] == [1]
 
 
+def test_plan_keeps_pinned_bridge_release():
+    versions = [release(n) for n in range(1, 7)]
+    kept, removed = retention.plan(versions, 3, 'v0.2.6', ('v0.2.2',))
+    assert [r['id'] for r in kept] == [6, 5, 4, 2]
+    assert [r['id'] for r in removed] == [3, 1]
+
+
 @pytest.mark.parametrize('versions,keep,latest', [
     ([release(1)], 0, 'v0.2.1'),
     ([release(1)], 3, 'v0.2.1-rc1'),

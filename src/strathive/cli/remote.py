@@ -1,4 +1,5 @@
 """Server-side management of the business MCP service, its systemd unit and agent tokens."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -156,7 +157,7 @@ def install(root, output):
     @agent.command("grant", help="创建 Agent 或替换其授权；签发令牌（新 Agent 或 --rotate）时写入 --token-file，不在终端显示。")
     def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
               grants: list[str] = typer.Option([], "--grant", help="授权组，可重复。"),
-              role: list[str] = typer.Option([], "--role", help="角色预设：steward（管家）或 strategy（策略 Agent），展开为对应授权组，可与 --grant 叠加。"),
+              role: list[str] = typer.Option([], "--role", help="角色预设：assistant（助理）、instruction（指令中台）或 strategy（单策略投资经理）。"),
               account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
               strategy: list[int] = typer.Option([], "--strategy", help="可访问的策略 ID，可重复。"),
               all_objects: bool = typer.Option(False, help="授权本部署全部账户和策略。"),
@@ -187,6 +188,12 @@ def install(root, output):
 
         access.revoke(access.load(), name)
         output({"agent": name, "revoked": True})
+
+    @agent.command("migration-plan", help="只读：按 db convert-strategies 的报告，列出旧凭证的换发建议与推送订阅的处理方式。")
+    def migration_plan(report: Path = typer.Option(..., help="保存的转换报告 JSON。")):
+        from strathive.remote import access, migration
+
+        output(migration.plan(access.load(), json.loads(report.read_text(encoding="utf-8"))))
 
     @agent.command("grants", help="列出授权组及其包含的业务工具。")
     def grants_help():

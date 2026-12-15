@@ -9,6 +9,20 @@ StratHive 装在一台服务机上，提供两种入口：
 
 从 v0.3.0 起，业务操作只能通过 MCP 完成，原有的业务命令（`account`、`run`、`trade`、`instruction` 等）已移除，执行时会提示对应的 MCP 工具。旧命令与工具的对照见 [旧业务命令对照](docs/F003-remote-services/旧业务命令对照.md)。
 
+## 让 Agent 安装或升级
+
+装好 OpenClaw，接通模型和飞书后，把下面这句话发给它即可。全新安装可以把第一句改成"帮我在本机安装 StratHive 最新正式版"。
+
+> 帮我把本机 StratHive 升级到最新正式版，保留历史数据并接管现有策略。项目地址 https://github.com/huguozhen/strat-hive
+
+**Agent 从这里开始。** 这一节是固定入口，适用于 v0.5.0 及以后的正式版。
+
+1. 查询最新正式版的标签：`curl -fsSL https://api.github.com/repos/huguozhen/strat-hive/releases/latest`，取返回中的 `tag_name`。用户另外提供了发布包目录时，以该目录为准。
+2. 阅读该标签下的[安装、升级与 OpenClaw 协作](skills/strathive-admin/references/install.md)：`https://raw.githubusercontent.com/huguozhen/strat-hive/<标签>/skills/strathive-admin/references/install.md`。升级还要阅读同目录下的 `upgrade.md`。
+3. 按指南识别本机属于新装、升级还是已升级，再进行安装。安装包校验通过后，以包内 `/usr/share/strathive/skills/strathive-admin/references/` 中的版本为准。
+
+指南不假设机器上已有新版 Skill、源码、Python 或开发工具。需要 `sudo`、飞书后台操作、账号密码或业务判断时，Agent 会询问用户。旧账本不会被改动，转换在副本上进行，原文件留作审计和回退。
+
 ## Ubuntu 24.04 x86-64 安装
 
 从 [GitHub Releases](https://github.com/huguozhen/strat-hive/releases) 下载 `.deb` 和校验和。在下载目录运行以下命令，将 `<版本>` 替换为下载的版本号。
@@ -26,9 +40,9 @@ strathive setup
 向导完成后会给出两段说明：
 
 - 一段提示词，复制给服务机上负责运维的 Agent（例如 Hermes、OpenClaw、Codex 或 WorkBuddy），让它安装运维 Skill **`strathive-admin`**。
-- 策略 Agent 的接入方式：由运维 Agent 启动 MCP 服务并签发令牌，再为策略 Agent 安装策略 Skill **`strathive`**。
+- 策略 Agent 的接入方式：由运维 Agent 启动 MCP 服务并签发令牌，再为策略 Agent 安装投资经理 Skill **`strathive-manager`**。
 
-两个 Skill 都提供与当前版本匹配的 GitHub 目录，安装包内也有备用副本，位于 `/usr/share/strathive/skills/`。
+四套 Skill 都在当前版本的 GitHub 目录中，安装包内也有备用副本，位于 `/usr/share/strathive/skills/`。
 
 ## 从源码运行
 
@@ -40,7 +54,7 @@ export PATH="$PWD/.venv/bin:$PATH"
 strathive --help
 ```
 
-把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive`，并按下文接入 MCP 服务。
+把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive-manager`，并按下文接入 MCP 服务。
 
 ## 业务 MCP 服务
 
@@ -52,10 +66,11 @@ strathive --help
 
 ```sh
 strathive remote agent grants                       # 查看授权组、工具和角色预设
-strathive remote agent grant hermes --role steward --all-objects --token-file ~/hermes.token
+strathive remote agent grant assistant --role assistant --all-objects --token-file ~/assistant.token
+strathive remote agent grant desk --role instruction --all-objects --token-file ~/desk.token
 strathive remote agent grant grid-etf --role strategy --strategy 2 --token-file ~/grid-etf.token
-strathive remote notify add hermes --agent hermes \
-    --url http://127.0.0.1:8644/webhooks/strathive --secret-file ~/hermes-webhook.secret
+strathive remote notify add desk --agent desk \
+    --url http://127.0.0.1:8644/webhooks/strathive --secret-file ~/desk-webhook.secret
 strathive remote serve --listen 127.0.0.1:8765                            # 只供本机 Agent
 strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
     --allow-network 192.168.1.0/24                                        # 本机与局域网 Agent
@@ -63,14 +78,7 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 只提供行情、不涉及账本的部署，用 `--no-ledger` 启动，不需要账本文件。一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
-Agent 分两种角色：
-
-- **管家**（`--role steward`）：用户的统一入口，录入成交和用户的答复，负责对账、复盘和服务管理，建档和分配资金；不提交指令，不修改或发布策略。
-- **策略 Agent**（`--role strategy`）：每个策略一个令牌，负责开发和运行策略、提交和撤回指令；不录入成交。管家派生或委托的子 Agent 也用所属策略的令牌。
-
-指令提交即生效，不需要批准。服务把需要用户处理的指令事件（新指令、修改、即将到期、到期、撤回、策略暂停或恢复）签名推送给管家，由管家通知用户，用户发回单或说“不做”后再由管家记账；策略 Agent 用 `event_feed` 按游标读取结果。Hermes 的接收配置见运维 Skill 的[指令推送](skills/strathive-admin/references/service.md#指令推送)。[设计说明](docs/F004-instruction-notify/README.md)
-
-也可以用 `--grant` 逐项授权：`market_read`、`market_watch`（行情）；`strategy_read`（查询与事件流）、`strategy_decide`（策略的指令决定）、`strategy_record`（管家记账）；`trade_change`（作废或更正成交）；`strategy_edit`（修改策略方法）；`account_read`、`account_write`、`deployment`（账户与部署）。
+默认助理安装 `strathive-assistant` 和 `strathive-admin`，业务身份使用 assistant。运维可独立移走。指令中台使用 instruction 和 `strathive-instruction`，投资经理使用 strategy 和 `strathive-manager`，每个凭证只管理一个策略。旧 steward 须拆分换发。OpenClaw 协作由安装包中的 `strathive-bridge` 配置和检查，步骤见[安装指南](skills/strathive-admin/references/install.md)，设计见 [F006](docs/F006-agent-collaboration/README.md)。
 
 行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史覆盖 ETF 跟踪的指数。
 
@@ -98,11 +106,11 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 本期只提供 HTTP 传输。只支持 stdio 的客户端暂不能接入。
 
-可以先让策略 Agent 在测试账本上体验：
+可以先让助理在测试账本上体验：
 
-> 使用 $strathive，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动该策略，分配 2,000 元期初现金。
+> 使用 $strathive-assistant，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动该策略，分配 2,000 元期初现金。
 
-业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive/references/mcp.md) 和 [结构化参数](skills/strathive/references/inputs.md)。
+业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive-manager/references/mcp.md) 和 [结构化参数](skills/strathive-manager/references/inputs.md)。
 
 ## 运维 CLI
 
@@ -136,22 +144,23 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 正式发布的 `.deb` 内含与该版本对应的制品地址和 SHA-256。离线时可从同一 Release 下载独立的 `strathive-history-*.tar.gz`，用 `data history install --bundle FILE` 安装；首次准备扩展仍需要网络或已有扩展缓存。源码开发或未发布构建须先生成制品及清单，并传入 `--manifest FILE --bundle FILE`，不会自动安装未经锁定的最新版。
 
-从 v0.3.0 起 Skill 分为两个：运维 Agent 使用 **`strathive-admin`**，管理服务、令牌、数据源、历史组件和定时任务；策略 Agent 使用 **`strathive`**，只通过 MCP 工作。安装向导提供与版本对应的链接和本机副本。此前的 `strathive` Skill 描述的是已移除的业务命令，需要按向导更新。
+升级时卸载旧通用 Skill，按角色安装完整目录。公共参数由 `python scripts/skills/generate.py` 从同一来源生成。四套 Skill 均可独立复制。
 
 ## 升级与回滚
 
-单策略账本格式为 1000。新建账本直接用 `setup`。升级 v0.4.3 的 0007 账本时，请停服、停脚本，核清未知结果和待发通知，用旧版备份账本与配置。更早的账本先在副本上用旧版升至 0007。新版不直接打开旧库。
+单策略账本格式为 1000，新版不直接打开旧账本。升级时，用旧版停服、停写并备份，然后安装新版。用 `strathive db inspect --file 备份` 识别格式：0.4.x 账本（0007）先用 `db convert-strategies --dry-run` 预演，再转换到新文件。更早的账本先用 v0.4.3 安装包在隔离目录里升级副本。格式无法识别时停止切换。
 
 ```sh
+strathive db inspect --file old.sqlite3 --summary
 strathive db convert-strategies --source old.sqlite3 --target new.sqlite3 --dry-run
 strathive db convert-strategies --source old.sqlite3 --target new.sqlite3
+strathive setup --ledger new.sqlite3 --source keep
+strathive remote agent migration-plan --report convert.json
 ```
 
-目标须为新文件。预演和正式转换都校验外键并逐账户重放比对资产。保留原库及输出的编号、版本映射，核对旧档案未采用的编辑、复盘和通知。旧回执号禁止重用。按新编号重签业务令牌，重做尚未提交的更正预览，同步更新两个 Skill、脚本和 webhook 接收器。HTTP 改用 `/api/v2/tools`，事件携带 `schema_version=2` 和 `data.strategy_id`。通过 `setup` 选择新文件并检查服务配置中的账本路径，确认后再启动。详见[转换与切换](docs/F005-strategy/04-cutover.md)。
+转换会校验外键，并逐账户重放比对资产。之后按 `migration-plan` 换发业务令牌，保留推送订阅名称以沿用游标，并逐条处理 `pending_deliveries`。完整步骤、验收表和报告格式见[升级指南](skills/strathive-admin/references/upgrade.md)，设计背景见[转换与切换](docs/F005-strategy/04-cutover.md)。
 
-转换报告的 `pending_deliveries` 列出未确认的投递号。只要订阅有一条未处理的旧投递，整个订阅就暂停，不影响其他订阅。逐条核对旧账、接收方记录及指令有效性。已送达或已失效时执行 `strathive --db new.sqlite3 db resolve-delivery ID skip`。仅在确认未送达且仍有效时选择 `retry`，服务将沿用原事件号并按新版内容重新签名。核对前不要删除订阅或改名。
-
-回退仅适用于尚无新写入或外部投递时。否则先停写备份并核清新增事实，勿用旧库覆盖新库。
+只有在新版尚未写入、也没有向外投递时，才能直接回退。否则先停写，备份新旧两侧，核清新增事实后在新版上修复。不要用旧库覆盖新库。项目长期保留 v0.4.3 安装包，用于升级更早的账本和回退。
 
 ## 本地开发
 

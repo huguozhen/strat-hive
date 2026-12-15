@@ -34,18 +34,27 @@ uv pip install --python "$bundled" --target "$target" --no-deps "$work/wheels/"*
 find "$runtime/bin" -maxdepth 1 -type f ! -name python3.14 -delete
 find "$runtime/bin" -xtype l -delete
 rm -rf "$target/bin"
-cp -r skills/strathive skills/strathive-admin "$stage/usr/share/strathive/skills/"
+cp -r skills/strathive-* "$stage/usr/share/strathive/skills/"
 # The main package carries only trusted artifact metadata, not the heavy wheel bundle.
 if [[ -f dist/history-component.json ]]; then
     install -Dm644 dist/history-component.json "$target/strathive/resources/history/component.json"
 fi
 install -Dm644 README.md "$stage/usr/share/doc/strathive/README.md"
+if [[ -f "docs/releases/v$version.md" ]]; then
+    install -Dm644 "docs/releases/v$version.md" "$stage/usr/share/doc/strathive/RELEASE.md"
+fi
 
 cat > "$stage/usr/bin/strathive" <<'LAUNCHER'
 #!/bin/sh
 exec /opt/strathive/python/bin/python3.14 -I -m strathive "$@"
 LAUNCHER
 chmod 755 "$stage/usr/bin/strathive"
+# OpenClaw coordinator: plugin, installer, checks and service for the assistant, desk and managers.
+cat > "$stage/usr/bin/strathive-bridge" <<'LAUNCHER'
+#!/bin/sh
+exec /opt/strathive/python/bin/python3.14 -I -m strathive.coordination "$@"
+LAUNCHER
+chmod 755 "$stage/usr/bin/strathive-bridge"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: strathive
 Version: $version
@@ -64,6 +73,9 @@ CONTROL
     export XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_CONFIG_HOME="$work/config"
     "$bundled" -I -m strathive db init
     "$bundled" -I -m strathive security lookup SH.510300
+    "$bundled" -I -m strathive db inspect
+    "$bundled" -I -c 'import strathive.coordination.check, strathive.remote.migration'
+    test -f "$target/strathive/coordination/plugin/index.js"
     "$bundled" -I -c 'import ensurepip; print(ensurepip.version())'
 )
 mkdir -p dist

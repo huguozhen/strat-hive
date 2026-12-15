@@ -21,7 +21,7 @@ from strathive.sources.sync import SOURCE_NAMES, synchronize
 app = typer.Typer(help="策略蜂巢服务机管理：账本维护、数据源、历史组件、定时任务与 MCP 服务。业务操作经 MCP 完成。",
                   no_args_is_help=True, add_completion=False)
 GROUP_HELP = {
-    "db": "初始化、备份和恢复账本。",
+    "db": "初始化、识别、转换、备份和恢复账本。",
     "security": "查询、导入或同步证券目录。",
 }
 File = Annotated[Path, typer.Option("--file", "-f", help="输入文件路径。")]
@@ -54,21 +54,37 @@ def output(value):
     typer.echo(json.dumps({"ok": True, "data": value}, ensure_ascii=False))
 
 
+def show_version(value: bool):
+    if value:
+        from importlib.metadata import version
+        output({"version": version("strathive")})
+        raise typer.Exit()
+
+
 @app.callback()
 def root(ctx: typer.Context, db: Path | None = typer.Option(None, help="指定本地账本文件。"),
-         json_output: bool = typer.Option(False, "--json", hidden=True)):
+         json_output: bool = typer.Option(False, "--json", hidden=True),
+         _: bool = typer.Option(False, "--version", callback=show_version, is_eager=True, help="显示版本。")):
     ctx.obj = Session(db)
 
 
-@app.command("setup", help="选择账本、配置数据源、可选组件和每日同步。")
-def setup(ctx: typer.Context):
+@app.command("setup", help="选择账本、配置数据源、可选组件和每日同步。给出 --ledger 时不交互，供 Agent 使用。")
+def setup(ctx: typer.Context,
+          ledger: Annotated[Path | None, typer.Option(help="不交互：打开这个单策略账本（配合 --new 新建）。")] = None,
+          new: Annotated[bool, typer.Option("--new", help="不交互：在 --ledger 新建账本，文件须不存在。")] = False,
+          source: Annotated[str, typer.Option(help="不交互：keep 保留现有来源，public 公开目录，galaxy 使用已保存的银河连接。",
+                                              click_type=click.Choice(["keep", "public", "galaxy"]))] = "keep",
+          history: Annotated[bool, typer.Option("--history", help="不交互：同时安装历史组件。")] = False):
     from strathive.remote.runtime import current
-    from .setup import run
+    from .setup import run, unattended
 
     record = current()
     require(record is None, f"StratHive MCP 服务（进程 {record and record['pid']}）正在运行；先停止服务再运行向导。",
             "service_running")
-
+    if ledger is not None:
+        output(unattended(ctx.obj.store.catalog, ledger, new=new, source=source, history=history))
+        return
+    require(not new and source == "keep" and not history, "--new, --source and --history require --ledger")
     run(ctx.obj.store.catalog)
 
 
@@ -78,6 +94,14 @@ def init(ctx: typer.Context):
 
     refuse_maintenance(ctx.obj.store.path, "初始化或升级")
     output(ctx.obj.store.initialize())
+
+
+@groups["db"].command("inspect", help="只读识别账本格式、完整性和记录数，用于选择安装或升级路径。")
+def inspect_ledger(ctx: typer.Context, file: Annotated[Path | None, typer.Option("--file", "-f", help="账本或备份文件；默认当前账本。")] = None,
+                   summary: bool = typer.Option(False, "--summary", help="附账户现金、持仓与策略（或旧运行）概要，用于转换前后比对。")):
+    from strathive.adapters.inspect import inspect
+
+    output(inspect(file or ctx.obj.db or settings.ledger_path(), summary=summary))
 
 
 @groups["db"].command("convert-strategies", help="离线核对并转换 0007 账本，目标必须是新文件。")

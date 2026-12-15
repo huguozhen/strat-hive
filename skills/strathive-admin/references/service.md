@@ -2,7 +2,7 @@
 
 ## 安装与升级
 
-全新安装后运行 `strathive setup`：选择或新建账本，配置数据源（推荐银河；没有账号时用公开证券目录），并决定是否安装历史组件。服务运行期间向导会拒绝执行，需要先停止服务。升级旧版须先停服、备份并核对未决通知。使用 `db convert-strategies --source OLD --target NEW --dry-run` 预演 0007 转换，确认后去掉 --dry-run 写新文件。核对编号映射，重签业务令牌并更新脚本及接收器后才启用新库。保留旧文件供审计。旧版业务令牌无法访问新库，重签时提供新的 --token-file 路径。
+安装、升级、接管现有策略和配置 OpenClaw，按[安装、升级与 OpenClaw 协作](install.md)和[升级](upgrade.md)执行。服务运行期间向导会拒绝执行，需要先停止服务。旧版业务令牌无法访问新库，必须按转换报告重新签发。
 
 转换报告 pending_deliveries 中的未确认投递会暂停整个订阅。先核对旧账和接收方记录，再执行 `strathive --db NEW db resolve-delivery ID skip` 跳过已送达或失效的事件。确认未送达且仍有效才能改用 retry，保留原事件号。全部核清后订阅继续。
 
@@ -17,12 +17,11 @@
 
 ## Agent 授权
 
-`strathive remote agent grants` 列出授权组、包含的工具和角色预设。Agent 只有两种角色，用 `--role` 签发：
-
-- **管家**用 `--role steward --all-objects` 管理策略档案、资金、成交和监督。管家不编写策略方法，不提交指令。
-- **策略 Agent** 用 `--role strategy --strategy ID` 负责一个策略的定义、决策和指令。草稿启动后编号和授权不变。策略派生后需要另行授权。
-
-只看行情的脚本可以只给 `market_read`、`market_watch`。`--grant` 可以与 `--role` 叠加。作废或更正成交（`trade_change`）、账户授权（`--account`、`account_*`）和部署级授权（`--all-objects`、`deployment`）都要用户明确同意。旧版业务令牌须按新范围重新签发。
+`strathive remote agent grants` 列出授权组、包含的工具和角色预设。默认助理兼运维，安装两套 Skill，业务凭证和运维授权分别管理。分离时撤销助理的运维工具和访问路径。
+- 助理用 `--role assistant --all-objects` 管理账户和策略生命周期。
+- 指令中台用 `--role instruction --all-objects` 处理回单和用户答复。
+- 投资经理用 `--role strategy --strategy ID`，一份凭证只授一条策略。外部平台同样适用。
+- 旧 steward 和 strategy_record 凭证退役。切换时核对订阅游标、未结指令和旧任务，撤销旧权限再启用新入口。行情脚本可用单项授权。
 
 - **签发**：`remote agent grant NAME (--role ROLE | --grant …) [--account ID] [--strategy ID] --token-file PATH`。令牌只写入这个文件（权限 600），不在终端显示，也不要读出或复述到对话里。文件已存在时拒绝覆盖。同机的策略 Agent 可以直接从文件读取令牌，跨机时请用户自己把文件内容转交给策略机。
 - **调整授权**：用相同 NAME 重新执行 `grant`，可省略 `--token-file`，令牌保持不变。
@@ -31,37 +30,20 @@
 
 ## 指令推送
 
-策略 Agent 提交的指令需要用户执行。服务会把需要用户处理的事件推送给管家，由管家通知用户。这些事件包括新指令、修改、即将到期（默认提前 30 分钟，可用 `remote.json` 的 `notify_options.expiring_lead_seconds` 调整）、到期、撤回、策略暂停和恢复。推送采用 Standard Webhooks 签名（`webhook-id`、`webhook-timestamp`、`webhook-signature`），同一事件重试时 ID 不变。
+策略 Agent 提交的指令需要用户执行。服务会把需要用户处理的事件推送给指令中台，由指令中台通知用户。这些事件包括新指令、修改、即将到期（默认提前 30 分钟，可用 `remote.json` 的 `notify_options.expiring_lead_seconds` 调整）、到期、撤回、策略暂停和恢复。推送采用 Standard Webhooks 签名（`webhook-id`、`webhook-timestamp`、`webhook-signature`），同一事件重试时 ID 不变。
 
-- **添加**：`remote notify add NAME --agent 管家名 --url http://127.0.0.1:8644/webhooks/strathive --secret-file PATH`。
+- **添加**：`remote notify add NAME --agent 指令中台名 --url http://127.0.0.1:8644/webhooks/strathive --secret-file PATH`。
   - `--secret-file` 不存在时，会生成 `whsec_` 开头的密钥写入该文件（权限 600）。把这个密钥配置到接收方，不要读出或复述到对话里。
   - 地址只允许本机或内网 IP。
   - `--events` 可改变推送范围，默认推送需要用户处理的事件。
-  - 管家自己的操作不会推回给它，推送范围按管家的授权过滤。
+  - 指令中台自己的操作不会推回给它，推送范围按指令中台的授权过滤。
   - 新订阅从当前事件开始，不补发历史；运行中的服务在下一轮读取新配置。
 - **核对**：`remote notify test NAME` 发送一条签名的测试消息，用来检查接收方的签名和投递配置。`remote notify list` 列出订阅，不含密钥。`remote notify remove NAME` 删除订阅。
 - **运行状况**：`remote status` 的 `notify` 部分给出各订阅的游标、最近一次投递结果和配置错误。
   - 投递失败时按退避重试，30 分钟或指令到期后放弃，并在策略监督中报 `notification_failed`。
-  - 接收方返回 4xx（例如签名不符时 Hermes 返回 404）会立即判为失败，需要检查密钥和路由。
+  - 接收方返回 4xx（408、425、429 除外）会立即判为失败，需要检查密钥和路由。
 
-**Hermes**：在 `~/.hermes/config.yaml` 的 webhook 平台下添加一条路由，用直发模式把卡片原文发到用户的聊天窗口，不调用模型；同时抄送到该聊天的会话，用户回复时 Hermes 知道指的是哪条。`secret` 填写上面生成的同一密钥。
-
-```yaml
-platforms:
-  webhook:
-    enabled: true
-    extra:
-      host: 127.0.0.1
-      port: 8644
-      routes:
-        strathive:
-          secret: "whsec_..."
-          deliver: telegram          # 或 wecom、weixin、feishu 等
-          deliver_extra: {chat_id: "<用户会话>"}
-          deliver_only: true
-          mirror_to_session: true
-          prompt: "{data.text}"
-```
+只启用一个正式接收端。使用原文投递，按飞书群和消息 ID 保存关联。切换前检查游标和旧消息，结果不明时先核对再补发。
 
 ## 定时任务
 
@@ -83,5 +65,5 @@ platforms:
 | 行情工具报 `source_unavailable` | 用 `data status` 查看来源配置，用 `remote status` 查看 `market.sources` 中会话的运行状态和重启次数；凭据问题通过 `setup` 处理，不要在对话中索取密码 |
 | `db init` 返回 `service_running` | 先 `remote service disable`，或停止手动启动的 `serve` |
 | `busy` | 有维护或其他写入正在进行，稍后重试 |
-| 令牌返回 `invalid_config` | 授权组已在新版删除，用 `--role steward` 或 `--role strategy` 重新签发 |
+| 令牌返回 `invalid_config` | 授权组已在新版删除，用 `--role assistant、--role instruction` 或 `--role strategy` 重新签发 |
 | 用户收不到指令推送 | `remote notify test` 检查签名和路由；`remote status` 查看 `notify` 的最近结果；监督中的 `notification_failed` 给出失败的事件和错误 |

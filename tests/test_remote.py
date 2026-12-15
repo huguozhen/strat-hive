@@ -58,7 +58,7 @@ def test_tools_and_objects_follow_the_grant(ledger):
     reject = {"instruction_id": plan["id"], "action": "reject", "expected_revision": plan["revision"],
               "request_id": "reject-1", "reason": "用户：不做"}
     assert code(lambda: scoped.call("instruction_transition", reject)) == "forbidden"
-    steward = Business(ledger, agent("strategy_record", strategies=[strategy]), KEY)
+    steward = Business(ledger, agent("instruction_record", strategies=[strategy]), KEY)
     assert steward.call("instruction_transition", reject)["status"] == "rejected"
     assert [e["name"] for e in scoped.call("event_feed", {"after": 0})["events"]] == \
         ["instruction.submitted", "instruction.rejected"]
@@ -72,7 +72,7 @@ def test_fill_retry_is_recorded_once_and_stays_in_its_run(ledger):
     clock, account, a, b = two_strategies(ledger)
     ledger.record_trade(a, "159915", "buy", 300, "4", clock.advance(), reason="测试")
     ledger.record_trade(b, "159915", "buy", 200, "4", clock.advance(), reason="测试")
-    writer = Business(ledger, agent("strategy_decide", "strategy_record", strategies=[a]), KEY)
+    writer = Business(ledger, agent("strategy_decide", "instruction_record", strategies=[a]), KEY)
     sell = {"strategy_id": a, "security": "159915", "side": "sell", "quantity": 100, "price": "4.1",
             "effective_at": clock.advance(), "request_id": "sell-1", "reason": "止盈"}
     first = writer.call("trade_record", sell)
@@ -90,7 +90,7 @@ def test_fill_retry_is_recorded_once_and_stays_in_its_run(ledger):
 
 def test_void_preview_apply_conflict_and_retry(ledger):
     clock, account, strategy = setup_strategy(ledger)
-    writer = Business(ledger, agent("strategy_decide", "strategy_record", "trade_change", strategies=[strategy]), KEY)
+    writer = Business(ledger, agent("strategy_decide", "instruction_record", "trade_change", strategies=[strategy]), KEY)
     trade = writer.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": "4", "effective_at": clock.advance(), "request_id": "buy-1", "reason": "测试"})
     request = {"trade_id": trade["id"], "reason": "券商撤单"}
@@ -124,7 +124,7 @@ def test_void_preview_apply_conflict_and_retry(ledger):
     # A note-only correction needs no preview.
     writer.call("trade_correct", {"trade_id": second["id"], "changes": {"note": "已核"}, "reason": "补注",
                                   "request_id": "note-1"})
-    assert code(lambda: Business(ledger, agent("strategy_decide", "strategy_record", strategies=[strategy]), KEY).call("trade_void_preview", request)) \
+    assert code(lambda: Business(ledger, agent("strategy_decide", "instruction_record", strategies=[strategy]), KEY).call("trade_void_preview", request)) \
         == "forbidden"
 
 
@@ -138,7 +138,7 @@ def test_weekly_review_traces_fill_to_last_weeks_plan(ledger):
     fill = ledger.record_trade(strategy, "159915", "buy", 10, "4.50", clock.at, instruction_id=plan["id"])
     clock.advance(3600)
 
-    reviewer = Business(ledger, agent("strategy_read", "strategy_record", strategies=[strategy]), KEY)
+    reviewer = Business(ledger, agent("strategy_read", "strategy_manage", strategies=[strategy]), KEY)
     review = reviewer.call("review_save", {"strategy_id": strategy, "request_id": "week-46", "offline": True,
                                            "content": {"start": "2026-11-09T00:00:00+08:00"}})
     snapshot = review["snapshot"]
@@ -165,16 +165,16 @@ def test_agent_tokens_are_managed_on_the_server(tmp_path):
     token = path.read_text().strip()
     assert issued["token_issued"] and issued["strategies"] == [3] and "token" not in issued
     assert path.stat().st_mode & 0o777 == 0o600 and access.authenticate(access.load(), token).strategies == {3}
-    changed = grant("bot", "--grant", "strategy_decide")
+    changed = grant("bot", "--grant", "strategy_decide", "--strategy", "3")
     assert not changed["token_issued"] and access.authenticate(access.load(), token).grants == {"strategy_decide"}
-    steward = grant("bot", "--role", "steward")
-    assert set(steward["grants"]) == set(access.ROLES["steward"])
+    steward = grant("bot", "--role", "assistant")
+    assert set(steward["grants"]) == set(access.ROLES["assistant"])
     # The steward files new strategies; only a strategy's own agent edits it.
     steward_tools = access.principal("bot", access.load()["agents"]["bot"]).tools
     assert "strategy_create" in steward_tools and not steward_tools & {"strategy_update", "strategy_publish"}
     assert isinstance(grant("bot", "--role", "admin"), LedgerError)
     assert isinstance(grant("other", "--grant", "strategy_read", "--token-file", str(path)), LedgerError)
-    rotated = grant("bot", "--grant", "strategy_decide", "--rotate", "--token-file", str(path))
+    rotated = grant("bot", "--grant", "strategy_decide", "--strategy", "3", "--rotate", "--token-file", str(path))
     assert rotated["token_issued"] and access.authenticate(access.load(), token) is None
     token = path.read_text().strip()
     listed = runner.invoke(cli, ["remote", "agent", "list"]).stdout
@@ -210,7 +210,7 @@ def test_mcp_client_sees_only_granted_tools(service):
     ledger, url = service
     clock, account, strategy = setup_strategy(ledger)
     config = access.load()
-    token = access.grant(config, "hermes", ["strategy_read", "strategy_record"], strategies=[strategy])
+    token = access.grant(config, "hermes", ["strategy_read", "strategy_manage"], strategies=[strategy])
 
     async def session():
         async with streamablehttp_client(url, headers={"Authorization": f"Bearer {token}"}) as (read, write, _):
@@ -229,7 +229,7 @@ def test_mcp_client_sees_only_granted_tools(service):
     error = lambda result: result.isError and json.loads(result.content[0].text)
     assert error(typo)["code"] == "invalid_input" and "evidnce" in error(typo)["message"]
     assert error(hidden)["code"] == "forbidden"
-    assert names == access.GRANTS["strategy_read"] | access.GRANTS["strategy_record"]
+    assert names == access.GRANTS["strategy_read"] | access.GRANTS["strategy_manage"]
     assert not added.isError and added.structuredContent["result"]["source"] == "hermes"
     assert error(denied)["code"] == "forbidden"
 
@@ -347,7 +347,7 @@ def test_market_only_business_refuses_ledger_tools(ledger):
 
 
 def test_the_steward_files_a_strategy_and_its_agent_writes_it(ledger):
-    steward = Business(ledger, agent(*access.ROLES["steward"], all_objects=True), KEY)
+    steward = Business(ledger, agent(*access.ROLES["assistant"], all_objects=True), KEY)
     filed = steward.call("strategy_create", {"title": "网格-ETF", "description": "510300 网格", "request_id": "s-1"})
     assert code(lambda: steward.call("strategy_update", {"strategy_id": filed["id"], "expected_revision": filed["revision"],
                                                          "definition": {"body": "x"}, "request_id": "u-0"})) == "forbidden"
