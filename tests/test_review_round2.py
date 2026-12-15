@@ -12,16 +12,16 @@ from strathive.remote.business import Business
 from test_intraday import ETF, SESSIONS, Clock, Source, minute
 from test_ledger import ledger
 from test_remote import KEY, agent, code, service
-from test_strategy_management import setup_run
+from test_strategy_management import setup_strategy
 
 
 def test_1_changing_the_target_instruction_after_the_preview_requires_a_new_one(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1,
              "quantity_max": 100}
-    ident = ledger.submit_instruction(run, "159915", "buy", terms)["id"]
-    writer = Business(ledger, agent("run_decide", "run_record", "trade_change", runs=[run]), KEY)
-    trade = writer.call("trade_record", {"run_id": run, "security": "159915", "side": "buy", "quantity": 100,
+    ident = ledger.submit_instruction(strategy, "159915", "buy", terms)["id"]
+    writer = Business(ledger, agent("strategy_decide", "strategy_record", "trade_change", strategies=[strategy]), KEY)
+    trade = writer.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": "4", "effective_at": clock.advance(), "request_id": "buy-1", "reason": "测试"})
     request = {"trade_id": trade["id"], "changes": {"instruction_id": ident}, "reason": "关联指令"}
     preview = writer.call("trade_correct_preview", request)
@@ -141,7 +141,7 @@ def test_6_oversized_bodies_are_refused_while_streaming(service):
     base = url.removesuffix("/mcp")
     token = access.grant(access.load(), "big", ["market_read"])
     auth = {"Authorization": f"Bearer {token}"}
-    target = f"{base}/api/v1/tools/data_capabilities"
+    target = f"{base}/api/v2/tools/data_capabilities"
     declared = httpx.post(target, headers={**auth, "Content-Type": "application/json"}, content=b"{" + b" " * (1 << 20) + b"}")
     assert declared.status_code == 413 and declared.json()["error"]["code"] == "request_too_large"
 

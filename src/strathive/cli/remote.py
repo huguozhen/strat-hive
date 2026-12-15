@@ -157,21 +157,20 @@ def install(root, output):
     def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
               grants: list[str] = typer.Option([], "--grant", help="授权组，可重复。"),
               role: list[str] = typer.Option([], "--role", help="角色预设：steward（管家）或 strategy（策略 Agent），展开为对应授权组，可与 --grant 叠加。"),
-              run: list[int] = typer.Option([], "--run", help="可访问的实践 ID，可重复。"),
               account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
-              strategy: list[int] = typer.Option([], "--strategy", help="可修改和发布版本的策略 ID，可重复。"),
-              all_objects: bool = typer.Option(False, help="授权本部署全部账户和实践。"),
+              strategy: list[int] = typer.Option([], "--strategy", help="可访问的策略 ID，可重复。"),
+              all_objects: bool = typer.Option(False, help="授权本部署全部账户和策略。"),
               rotate: bool = typer.Option(False, help="签发新令牌，旧令牌立即失效。"),
               token_file: Path | None = typer.Option(None, help="写入新令牌的文件，权限 600。")):
         from strathive.remote import access
 
         config = access.load()
-        issuing = rotate or name not in config.get("agents", {})
+        issuing = rotate or config.get("agents", {}).get(name, {}).get("format_version") != 2
         require(not issuing or token_file is not None, "issuing a token needs --token-file PATH")
         written = {}
         deliver = (lambda token: written.update(token_file=write_token(token_file, token, replace=rotate))) \
             if issuing else None
-        access.grant(config, name, grants, runs=run, accounts=account, strategies=strategy, all_objects=all_objects,
+        access.grant(config, name, grants, accounts=account, strategies=strategy, all_objects=all_objects,
                      rotate=rotate, roles=role,
                      deliver=deliver)
         output({"agent": name, **_public(config["agents"][name]), "token_issued": issuing, **written})
@@ -205,5 +204,5 @@ def _systemd(call):
 
 
 def _public(entry):
-    return {"strategies": [], **{key: entry[key] for key in ("grants", "runs", "accounts", "strategies", "all_objects")
+    return {"strategies": [], **{key: entry[key] for key in ("grants", "accounts", "strategies", "all_objects")
                                  if key in entry}}

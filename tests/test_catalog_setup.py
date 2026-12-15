@@ -23,10 +23,9 @@ def test_split_legacy_catalog_and_restore_without_cache(tmp_path, monkeypatch):
     store.catalog.prepare(CATALOG)
     old_holdings(store, "0002")
     catalog_file_path = ledger.store.catalog.path
-    catalog_file_path.unlink()
-
-    result = store.initialize(existing=True)
-    assert Path(result["migration_backup"]).is_file()
+    from strathive.adapters.convert import convert
+    convert(store.path, tmp_path / "new.db")
+    ledger, store = build(tmp_path / "new.db")
     with store.transaction() as tx:
         assert [row["symbol"] for row in tx.find("instrument")] == ["SH.600000"]
     assert ledger.instrument("SZ.159915")["kind"] == "etf"

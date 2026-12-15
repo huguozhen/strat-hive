@@ -4,8 +4,8 @@
 
 ## 规则
 
-- 地址是 MCP 地址去掉 `/mcp`，改为 `/api/v1/tools/<工具名>`，用 POST 发送 JSON 参数，带 `Authorization: Bearer <令牌>`。`GET /api/v1/tools` 列出当前令牌在 HTTP 上可用的工具及其参数结构。
-- HTTP 开放行情、观察清单、账本只读查询、事件流，以及策略的指令决定：`run_activity_add`、`instruction_submit`、`instruction_revise`、`instruction_note`，和用于撤回的 `instruction_transition(action="cancel")`。录入成交、记录用户不做和管理类工具只走 MCP，由管家完成。
+- 地址是 MCP 地址去掉 `/mcp`，改为 `/api/v2/tools/<工具名>`，用 POST 发送 JSON 参数，带 `Authorization: Bearer <令牌>`。`GET /api/v2/tools` 列出当前令牌在 HTTP 上可用的工具及其参数结构。
+- HTTP 开放行情、观察清单、账本只读查询、事件流，以及策略的指令决定：`strategy_activity_add`、`instruction_submit`、`instruction_revise`、`instruction_note`，和用于撤回的 `instruction_transition(action="cancel")`。录入成交、记录用户不做和管理类工具只走 MCP，由管家完成。
 - 脚本使用所属策略的令牌（`--role strategy` 签发），从环境变量读取（如 `STRATHIVE_TOKEN`），不写进脚本或日志。
 - 先用 `market_watch_set` 登记要监控的证券，服务端会保持这些证券的盘口和分钟最新；未登记的证券每次过期都会回源，较慢，也会加重上游负担。清单默认当日收盘到期，可设 `expires_at`（最长 7 天），到期前续期，并带上 `expected_revision`。
 - 盘口约 3 秒一帧，轮询间隔取 3 秒左右即可，更快没有收益。每个 Agent 每分钟最多调用 600 次（运维可调整），MCP 与 HTTP 合计，超出返回 `rate_limited`。
@@ -20,7 +20,7 @@
 import os, time
 import httpx
 
-BASE = os.environ.get("STRATHIVE_URL", "http://127.0.0.1:8765") + "/api/v1/tools/"
+BASE = os.environ.get("STRATHIVE_URL", "http://127.0.0.1:8765") + "/api/v2/tools/"
 client = httpx.Client(headers={"Authorization": f"Bearer {os.environ['STRATHIVE_TOKEN']}"}, timeout=30)
 
 
@@ -70,13 +70,13 @@ while True:
 ```python
 cursor = load_cursor() or call("event_feed")["next_after"]   # 首次取当前位置，之后用保存的值
 
-plan = call("instruction_submit", run_id=3, security="510300", side="buy", request_id="grid-20261214-1",
+plan = call("instruction_submit", strategy_id=3, security="510300", side="buy", request_id="grid-20261214-1",
             reason="跌破网格下沿 3.52",
             terms={"quantity_min": 1000, "quantity_max": 2000, "price_max": "3.50",
                    "valid_from": "2026-12-14T09:30:00+08:00", "valid_until": "2026-12-14T14:57:00+08:00"})
 
 while True:
-    feed = call("event_feed", after=cursor, run_id=3)
+    feed = call("event_feed", after=cursor, strategy_id=3)
     for event in feed["events"]:
         data = event["data"]
         if event["name"] == "instruction.filled":
@@ -95,7 +95,7 @@ while True:
 ## curl 范例
 
 ```sh
-curl -s -X POST "$STRATHIVE_URL/api/v1/tools/market_snapshot" \
+curl -s -X POST "$STRATHIVE_URL/api/v2/tools/market_snapshot" \
   -H "Authorization: Bearer $STRATHIVE_TOKEN" -H 'Content-Type: application/json' \
   -d '{"securities": ["510300"], "depth": 5}'
 ```

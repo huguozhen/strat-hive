@@ -16,7 +16,6 @@ from sqlalchemy import create_engine, delete, insert, inspect, select, update
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 
-from strathive.core.replay import rebuild
 from strathive.core.rules import LedgerError, require
 
 from .schema import instructions, instruments, metadata, opening, trades
@@ -109,7 +108,7 @@ class SQLiteStore:
                 self.configure(connection)
                 connection.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
                 require(MigrationContext.configure(connection).get_current_revision() == self.head,
-                        "upgrade the ledger with db init", "migration_required")
+                        "legacy ledger requires offline db convert-strategies", "migration_required")
                 yield Transaction(connection)
                 connection.commit()
         except OperationalError as exc:
@@ -118,7 +117,7 @@ class SQLiteStore:
             raise
 
     def initialize(self, *, existing=None):
-        """创建或升级账本，旧版目录先移入可独立重建的目录库。"""
+        """创建新账本或核对当前格式。"""
         self.check_sqlite()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.lock(exclusive=True):
@@ -149,46 +148,15 @@ class SQLiteStore:
             self.configure(connection)
             previous = MigrationContext.configure(connection).get_current_revision()
             if exists:
-                base = {"account", "strategy", "trade", "instrument", "run", "ledger_event", "opening_position"}
-                required = (base | {"pool"} if previous == "0001" else
-                            set(metadata.tables) if previous == self.head else base | {"strategy_version", "write_request"})
-                require(previous in self.revisions and required <= set(inspect(connection).get_table_names()),
-                        "file is not a compatible StratHive ledger", "invalid_ledger")
+                require(previous == self.head and set(metadata.tables) <= set(inspect(connection).get_table_names()),
+                        "incompatible ledger; convert v0.4.3 with db convert-strategies", "invalid_ledger")
             connection.commit()
-            backup = None
-            if previous is not None and previous != self.head:
-                backup = self.path.with_name(f"{self.path.name}.pre-{self.head}-{time_ns()}.bak")
-                self._copy_database(self.path, backup, {previous})
-                rows = connection.execute(select(instruments)).mappings().all()
-                if rows:
-                    self.catalog.prepare(rows)
-                connection.commit()
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
-            connection.commit()
-            # SQLite must allow replacing a referenced table during a migration. Verify
-            # all references before commit while the exclusive maintenance lock is held.
-            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
             connection.commit()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             try:
                 self.migrations.attributes["connection"] = connection
                 command.upgrade(self.migrations, "head")
-                if previous is not None and previous != self.head:
-                    # 重放迁移后的事实；校验失败时 SQLite 会回滚整个升级。
-                    tx = Transaction(connection)
-                    for account in tx.find("account"):
-                        before = account["current"]
-                        after = rebuild(tx, account["id"])["current"]
-                        require(all(before[field] == after[field] for field in ("cash", "unallocated_cash", "positions")),
-                                "migration changed account assets", "migration_conflict")
-                        if previous in {"0002", "0003", "0004", "0005"}:
-                            require(before["runs"] == after["runs"], "migration changed run assets", "migration_conflict")
-                        run_ids = self.migrations.attributes.get("legacy_run_ids", {})
-                        for old_id, old_assets in before.get("pools", {}).items():
-                            run_id = run_ids.get(int(old_id))
-                            new_assets = after["runs"].get(str(run_id), {"cash": "0.00", "positions": []})
-                            require(all(old_assets[field] == new_assets[field] for field in ("cash", "positions")),
-                                    f"migration changed run assets: {run_id or old_id}", "migration_conflict")
                 require(not connection.exec_driver_sql("PRAGMA foreign_key_check").first(),
                         "migration left invalid references", "migration_conflict")
                 connection.commit()
@@ -196,8 +164,7 @@ class SQLiteStore:
                 connection.rollback()
                 self.configure(connection)
                 self.migrations.attributes.pop("connection", None)
-                self.migrations.attributes.pop("legacy_run_ids", None)
-            return backup
+            return None
 
     def backup(self, destination):
         require(self.path.is_file(), "initialize the ledger with db init", "not_initialized")

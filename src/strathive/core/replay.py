@@ -7,7 +7,7 @@ from .rules import Balance, money_text, require, to_cents, timestamp
 
 
 @dataclass
-class RunAssets:
+class StrategyAssets:
     """运行当前资产与单独计量的期初投入、期末归还。"""
 
     balance: Balance
@@ -33,21 +33,21 @@ class RunAssets:
                 "closing": self.closing}
 
 
-def close(event, runs, unallocated):
+def close(event, strategies, unallocated):
     """交接只改变运行归属，账户级证券数量和成本不参与此次更新。"""
-    source = runs[event["run_id"]]
+    source = strategies[event["strategy_id"]]
     cash = source.balance.cash
     unallocated.change_cash(cash)
     source.balance.cash = 0
     details = event["details"]
-    successor_id = details["successor_run_id"]
+    successor_id = event["successor_strategy_id"]
     positions = []
     missing = []
     outgoing_value = Decimal(0)
     if successor_id is None:
         require(not source.balance.positions, "sell or hand off all holdings before closing", "ledger_conflict")
     else:
-        target = runs[successor_id]
+        target = strategies[successor_id]
         starting_cash = event["amount"]
         unallocated.change_cash(-starting_cash)
         target.balance.change_cash(starting_cash)
@@ -63,7 +63,7 @@ def close(event, runs, unallocated):
             positions.append({"symbol": symbol, "quantity": position.quantity,
                               "book_cost": format(position.basis, "f"), "valuation": mark})
         source.balance.positions.clear()
-    source.closing = {"returned_cash": money_text(cash), "successor_run_id": successor_id,
+    source.closing = {"returned_cash": money_text(cash), "successor_strategy_id": successor_id,
                       "positions": positions, "unpriced": missing,
                       "ending_value": None if missing else money_text(cash + to_cents(outgoing_value))}
 
@@ -87,15 +87,14 @@ def _snapshot(tx, account_id, as_of):
         require(as_of >= account["opened_at"], "snapshot precedes the account opening", "ledger_conflict")
     account_balance = Balance(cash=account["initial_cash"])
     unallocated = Balance(cash=account["initial_cash"])
-    runs = {row["id"]: RunAssets(Balance(cash=row["opening_cash"]), row["opening_cash"])
-            for row in tx.find("run", account_id=account_id)}
-    for run in runs.values():
-        unallocated.change_cash(-run.initial_cash)
-    for row in tx.find("opening_position", run_id=list(runs)):
+    strategies = {row["id"]: StrategyAssets(Balance(cash=0), 0)
+                  for row in tx.find("strategy", account_id=account_id)
+                  if as_of is None or row["started_at"] <= as_of}
+    for row in tx.find("opening_position", strategy_id=list(strategies)):
         symbol, count = row["symbol"], row["quantity"]
         basis = Decimal(row["unit_cost"]) * count
         account_balance.buy(symbol, count, basis)
-        runs[row["run_id"]].add_opening(symbol, count, basis, row["valuation_price"])
+        strategies[row["strategy_id"]].add_opening(symbol, count, basis, row["valuation_price"])
     events = [event for event in tx.find("ledger_event", account_id=account_id)
               if as_of is None or event["effective_at"] <= as_of]
     trades = {row["id"]: row for row in tx.find("trade", id=[e["id"] for e in events if e["kind"] == "trade"])}
@@ -107,25 +106,25 @@ def _snapshot(tx, account_id, as_of):
             account_balance.change_cash(delta)
             unallocated.change_cash(delta)
         elif kind in {"start", "legacy_allocate", "legacy_release"}:
-            run = runs[event["run_id"]]
-            require(run.closing is None, "funding cannot follow the close event", "ledger_conflict")
+            strategy = strategies[event["strategy_id"]]
+            require(strategy.closing is None, "funding cannot follow the close event", "ledger_conflict")
             delta = -amount if kind == "legacy_release" else amount
             unallocated.change_cash(-delta)
-            run.balance.change_cash(delta)
+            strategy.balance.change_cash(delta)
             if kind == "start":
-                run.initial_cash = delta
+                strategy.initial_cash = delta
             else:
-                run.legacy_funding = True
+                strategy.legacy_funding = True
         elif kind == "close":
-            close(event, runs, unallocated)
+            close(event, strategies, unallocated)
         elif kind == "trade":
             trade = trades[event["id"]]
-            run = runs[event["run_id"]]
-            require(run.closing is None, "trade cannot follow the close event", "ledger_conflict")
+            strategy = strategies[event["strategy_id"]]
+            require(strategy.closing is None, "trade cannot follow the close event", "ledger_conflict")
             count, symbol = trade["quantity"], trade["symbol"]
             gross = to_cents(Decimal(trade["price"]) * count)
             fees = sum(trade["fees"].values())
-            for balance in (account_balance, run.balance):
+            for balance in (account_balance, strategy.balance):
                 if trade["side"] == "buy":
                     balance.change_cash(-gross - fees)
                     balance.buy(symbol, count, Decimal(gross + fees).scaleb(-2))
@@ -133,4 +132,4 @@ def _snapshot(tx, account_id, as_of):
                     balance.sell(symbol, count)
                     balance.change_cash(gross - fees)
     return {**account_balance.snapshot(), "unallocated_cash": money_text(unallocated.cash),
-               "runs": {str(key): run.snapshot() for key, run in runs.items()}}
+               "strategies": {str(key): strategy.snapshot() for key, strategy in strategies.items()}}

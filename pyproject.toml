@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "strathive"
 version = "0.4.3"
-description = "A local strategy-run ledger"
+description = "A local strategy ledger"
 requires-python = ">=3.14,<3.15"
 dependencies = [
   "alembic>=1.14,<2",

@@ -54,7 +54,7 @@ Maintainer: StratHive maintainers
 Section: utils
 Priority: optional
 Depends: libc6 (>= 2.39), libstdc++6, libgssapi-krb5-2, zlib1g, ca-certificates, tzdata
-Description: StratHive personal strategy-run ledger
+Description: StratHive personal strategy ledger
  Local ledger and security directory with a CLI and an Agent Skill.
 CONTROL
 

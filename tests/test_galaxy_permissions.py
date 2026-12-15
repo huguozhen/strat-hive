@@ -58,7 +58,7 @@ def test_watch_status_shows_subscription_denial_instead_of_waiting_forever():
     intraday = Intraday([adapter], clock_source=lambda: now)
     adapter.sink = intraday
     adapter._pushed('source_error', DENIED, now.isoformat())
-    watch = dict(watch_id='test', revision=1, expires_at='2026-12-14T15:00:00+08:00', run_id=None,
+    watch = dict(watch_id='test', revision=1, expires_at='2026-12-14T15:00:00+08:00', strategy_id=None,
                  updated_at='2026-12-14T10:00:00+08:00', items=[{'symbol': 'SZ.300750', 'kinds': ['snapshot']}])
     result = readiness(intraday, watch, now)['items'][0]['snapshot']
     assert result['state'] == 'permission_denied'

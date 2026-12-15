@@ -1,6 +1,6 @@
 # 策略蜂巢（StratHive）
 
-记录券商账户、策略实践、成交和资产交接，与券商账面对账，并为策略 Agent 提供盘中盘口和分钟行情。一次策略实践归属一个策略和一个资金账户，独立记录资金、持仓和绩效。策略版本可以在实践内切换，资金归属由建账、启动、结束和交接操作管理。
+一个策略从草稿到结束始终使用同一个编号。启动时绑定一个券商账户并分配现金，独立记录资产、决策和绩效。正式修改方法时版本立即生效。用 `strategy_fork` 复制方法到独立草稿，用交接转移真实持仓。决定终止探索时可进入不可逆的清仓阶段，清空核对后显式结束。详见 [F005](docs/F005-strategy/README.md)。
 
 StratHive 装在一台服务机上，提供两种入口：
 
@@ -19,7 +19,7 @@ sudo apt install ./strathive_<版本>_amd64.deb
 strathive setup
 ```
 
-向导可打开已有 StratHive 账本，或在默认目录 `~/.local/share/strathive/` 及自选目录新建账本。账本文件保存账户、成交和策略实践等业务记录，建议定期备份到另一块磁盘或其他存储介质。证券目录另存到 `~/.cache/strathive/reference/`，可以重新同步。
+向导可打开已有 StratHive 账本，或在默认目录 `~/.local/share/strathive/` 及自选目录新建账本。账本文件保存账户、成交和策略等业务记录，建议定期备份到另一块磁盘或其他存储介质。证券目录另存到 `~/.cache/strathive/reference/`，可以重新同步。
 
 推荐使用银河星耀数智。请先联系中国银河证券客户经理申请账号和密码，向导会安装 SDK 并测试连接。暂时没有账号时可选择公开证券目录。首次同步后，两种来源都按北京时间 09:15 每日刷新。没有 systemd 用户会话时，向导会给出手动启用和 cron 配置提示。
 
@@ -46,14 +46,14 @@ strathive --help
 
 服务机持有账本、行情会话和可选历史组件，在 `http://<地址>:<端口>/mcp` 提供服务。策略 Agent 只需要这个地址和自己的访问令牌，不必安装 StratHive 或银河 SDK，也不必挂载服务机目录。
 
-供脚本调用的普通 HTTP 接口在同一地址上：`POST /api/v1/tools/<工具名>`，请求体为 JSON 参数，`GET /api/v1/tools` 列出可用工具。工具、参数、结果、授权和错误码与 MCP 完全一致。HTTP 开放行情、观察清单、账本只读查询、事件流和策略的指令决定（提交、修改、撤回）；录入成交、记录用户答复和管理只走 MCP。轮询时，盘口用 `changed_since`/`epoch` 只取有变化的证券，分钟线用 `after`/`next_after` 只取新收的 K 线。每个 Agent 每分钟最多调用 600 次（MCP 与 HTTP 合计），可在 `agents.json` 的 `market.rate_per_minute` 调整。
+供脚本调用的普通 HTTP 接口在同一地址上：`POST /api/v2/tools/<工具名>`，请求体为 JSON 参数，`GET /api/v2/tools` 列出可用工具。工具、参数、结果、授权和错误码与 MCP 完全一致。HTTP 开放行情、观察清单、账本只读查询、事件流和策略的指令决定（提交、修改、撤回）；录入成交、记录用户答复和管理只走 MCP。轮询时，盘口用 `changed_since`/`epoch` 只取有变化的证券，分钟线用 `after`/`next_after` 只取新收的 K 线。每个 Agent 每分钟最多调用 600 次（MCP 与 HTTP 合计），可在 `agents.json` 的 `market.rate_per_minute` 调整。
 
 **服务机**为每个 Agent 签发令牌，并启动服务。令牌写入 `--token-file` 指定的文件（权限 600），不在终端显示；服务机只保存令牌的哈希。`--rotate` 换发新令牌；`revoke` 撤销令牌，立即生效，无需重启服务。
 
 ```sh
 strathive remote agent grants                       # 查看授权组、工具和角色预设
 strathive remote agent grant hermes --role steward --all-objects --token-file ~/hermes.token
-strathive remote agent grant grid-etf --role strategy --strategy 2 --run 3 --token-file ~/grid-etf.token
+strathive remote agent grant grid-etf --role strategy --strategy 2 --token-file ~/grid-etf.token
 strathive remote notify add hermes --agent hermes \
     --url http://127.0.0.1:8644/webhooks/strathive --secret-file ~/hermes-webhook.secret
 strathive remote serve --listen 127.0.0.1:8765                            # 只供本机 Agent
@@ -65,12 +65,12 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 Agent 分两种角色：
 
-- **管家**（`--role steward`）：用户的统一入口，录入成交和用户的答复，负责对账、复盘和服务管理，新建策略档案和实践；不提交指令，不修改或发布策略。
+- **管家**（`--role steward`）：用户的统一入口，录入成交和用户的答复，负责对账、复盘和服务管理，建档和分配资金；不提交指令，不修改或发布策略。
 - **策略 Agent**（`--role strategy`）：每个策略一个令牌，负责开发和运行策略、提交和撤回指令；不录入成交。管家派生或委托的子 Agent 也用所属策略的令牌。
 
-指令提交即生效，不需要批准。服务把需要用户处理的指令事件（新指令、修改、即将到期、到期、撤回、实践暂停或恢复）签名推送给管家，由管家通知用户，用户发回单或说“不做”后再由管家记账；策略 Agent 用 `event_feed` 按游标读取结果。Hermes 的接收配置见运维 Skill 的[指令推送](skills/strathive-admin/references/service.md#指令推送)。[设计说明](docs/F004-instruction-notify/README.md)
+指令提交即生效，不需要批准。服务把需要用户处理的指令事件（新指令、修改、即将到期、到期、撤回、策略暂停或恢复）签名推送给管家，由管家通知用户，用户发回单或说“不做”后再由管家记账；策略 Agent 用 `event_feed` 按游标读取结果。Hermes 的接收配置见运维 Skill 的[指令推送](skills/strathive-admin/references/service.md#指令推送)。[设计说明](docs/F004-instruction-notify/README.md)
 
-也可以用 `--grant` 逐项授权：`market_read`、`market_watch`（行情）；`run_read`（查询与事件流）、`run_decide`（策略的指令决定）、`run_record`（管家记账）；`trade_change`（作废或更正成交）；`strategy_read`、`strategy`（查看、修改并发布策略）；`account_read`、`account_write`、`deployment`（账户与部署）。
+也可以用 `--grant` 逐项授权：`market_read`、`market_watch`（行情）；`strategy_read`（查询与事件流）、`strategy_decide`（策略的指令决定）、`strategy_record`（管家记账）；`trade_change`（作废或更正成交）；`strategy_edit`（修改策略方法）；`account_read`、`account_write`、`deployment`（账户与部署）。
 
 行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史覆盖 ETF 跟踪的指数。
 
@@ -100,7 +100,7 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 可以先让策略 Agent 在测试账本上体验：
 
-> 使用 $strathive，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动一次实践，分配 2,000 元期初现金。
+> 使用 $strathive，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动该策略，分配 2,000 元期初现金。
 
 业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive/references/mcp.md) 和 [结构化参数](skills/strathive/references/inputs.md)。
 
@@ -108,7 +108,7 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 运维 CLI 在服务机上运行，返回 JSON，不经过 MCP，服务停止时也能使用。默认使用向导选定的账本，全局 `--db PATH` 可以指定单次操作的账本。
 
-- `strathive db backup --file backup.sqlite3` 创建一致性备份。`strathive --db recovered.sqlite3 db restore --file backup.sqlite3` 恢复到新账本，恢复后可通过 `strathive setup` 选用这个文件。打开旧版账本时，向导会在迁移前生成备份。
+- `strathive db backup --file backup.sqlite3` 创建一致性备份。`strathive --db recovered.sqlite3 db restore --file backup.sqlite3` 恢复到新账本，恢复后可通过 `strathive setup` 选用这个文件。旧账本须先按下文执行离线转换。
 - `strathive security sync` 手动刷新证券目录，`security sync-status` 查看最近一次尝试和成功时间，`security import --file securities.csv` 把 CSV 导入独立的证券目录库。`security lookup` 用于核对证券。
 - `strathive schedule register|enable|disable|status <任务|all>` 管理证券目录和历史同步定时器。register 安装或更新定义，并保留原有的启停状态；disable 停止后续触发，正在执行的同步会正常结束。
 - `strathive data status|doctor|configure|quote|bars` 管理数据源并核对行情，历史组件命令见下节。
@@ -140,11 +140,18 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 ## 升级与回滚
 
-v0.4.0 取消了指令批准：指令提交即生效，账本迁移到 0007（新增事件与推送记录表）。授权组 `run_write`、`instruction_approve` 已删除，使用这两个授权组的 Agent 令牌会被拒绝，升级后需要用 `--role steward` 或 `--role strategy` 重新签发（`--rotate` 可省略，令牌不变）。没有关联指令的成交须填写理由。迁移不可逆，回滚到 v0.3.0 前须用升级前的备份恢复。
+单策略账本格式为 1000。新建账本直接用 `setup`。升级 v0.4.3 的 0007 账本时，请停服、停脚本，核清未知结果和待发通知，用旧版备份账本与配置。更早的账本先在副本上用旧版升至 0007。新版不直接打开旧库。
 
-v0.3.0 移除了业务 CLI。依赖 `strathive account …`、`trade …` 等命令的脚本需要在升级前改为 MCP 客户端；账本结构不变，回滚到 v0.2.9 后可继续使用同一账本。
+```sh
+strathive db convert-strategies --source old.sqlite3 --target new.sqlite3 --dry-run
+strathive db convert-strategies --source old.sqlite3 --target new.sqlite3
+```
 
-升级前执行 `systemctl --user stop strathive-security-sync.timer strathive-security-sync.service` 并备份账本。安装新版后运行 `strathive setup`，打开现有账本并重新启用每日同步。回滚时用 `sudo apt install --allow-downgrades ./strathive_<旧版本>_amd64.deb`，如需恢复迁移前状态，使用相应备份恢复到新文件。
+目标须为新文件。预演和正式转换都校验外键并逐账户重放比对资产。保留原库及输出的编号、版本映射，核对旧档案未采用的编辑、复盘和通知。旧回执号禁止重用。按新编号重签业务令牌，重做尚未提交的更正预览，同步更新两个 Skill、脚本和 webhook 接收器。HTTP 改用 `/api/v2/tools`，事件携带 `schema_version=2` 和 `data.strategy_id`。通过 `setup` 选择新文件并检查服务配置中的账本路径，确认后再启动。详见[转换与切换](docs/F005-strategy/04-cutover.md)。
+
+转换报告的 `pending_deliveries` 列出未确认的投递号。只要订阅有一条未处理的旧投递，整个订阅就暂停，不影响其他订阅。逐条核对旧账、接收方记录及指令有效性。已送达或已失效时执行 `strathive --db new.sqlite3 db resolve-delivery ID skip`。仅在确认未送达且仍有效时选择 `retry`，服务将沿用原事件号并按新版内容重新签名。核对前不要删除订阅或改名。
+
+回退仅适用于尚无新写入或外部投递时。否则先停写备份并核清新增事实，勿用旧库覆盖新库。
 
 ## 本地开发
 
@@ -179,7 +186,11 @@ strathive data quote --security SH.600000 --security SZ.159915 --refresh
 
 停止服务时，先停止接收本机 SDK 请求，等待已接收的同步请求和当前采集批次完成，再注销会话。systemd 的停止预算为 210 秒；已有用户服务需用 `remote service register` 按原监听参数更新单元后生效。
 
-带持仓建账、持仓交接会按生效日期自动获取收盘价并回显；行情不可用时事实仍可入账，市值标为待估值。配置恢复后，可通过 MCP 的 `valuation_complete` 补齐空缺市值，已保存的价格保持原值。期初及交接价格随账本备份，不依赖行情缓存恢复。
+带持仓建账、持仓交接会按生效日期自动获取收盘价并回显；行情不可用时仍可入账，返回的 `valuation_warning` 会列出缺价标的、估值交易日（日历不可用时为空）和已知错误。此时相关收益暂不可用，请勿重复记账。
+
+启用账本的远程服务启动时会扫描已有账本，此后每轮结束 15 分钟后重试。服务按原生效日期补齐缺价并重算账户和策略，保留已保存的价格（包括手工交接价）。也可通过 MCP 的 `valuation_complete` 立即尝试补齐。用 `strategy_query` 查看最新状态，重复提交原请求只会返回当时的回执。期初及交接价格随账本备份，不依赖行情缓存恢复。
+
+清仓时以报价返回后的决定时刻为界，拒绝未来报价。盘中缺价仅在决定后 30 分钟内自动重试，只采纳同交易日、决定时刻及此前 5 分钟内的有效缓存报价。超时后可用 `valuation_complete` 手动重查。无法核实的阶段盈亏保持空值。盘后决定仍可按当日收盘价补齐。
 
 历史数据的范围、复权、聚合和资源约定见 [F001 阶段 D](docs/F001-data-service/D阶段历史数据.md)。
 

@@ -26,7 +26,7 @@ PROFILES = frozenset({"standard-webhooks"})
 GIVE_UP_SECONDS = 1800
 BACKOFF = (5, 15, 30, 60, 120, 300)
 BATCH = 20
-# Events which ask the person to act lose their point once the instruction has run out.
+# Events which ask the person to act lose their point once the instruction has expired.
 ACTIONABLE = frozenset({"instruction.submitted", "instruction.revised", "instruction.resumed", "instruction.expiring"})
 RETRYABLE_STATUS = frozenset({408, 425, 429})
 
@@ -118,11 +118,11 @@ def http_send(url, body, headers):
                       trust_env=False).status_code
 
 
-def visible_runs(tx, principal):
+def visible_strategies(tx, principal):
     if principal.all_objects:
         return None
-    owned = tx.find("run", account_id=sorted(principal.accounts)) if principal.accounts else []
-    return set(principal.runs) | {row["id"] for row in owned}
+    owned = tx.find("strategy", account_id=sorted(principal.accounts)) if principal.accounts else []
+    return set(principal.strategies) | {row["id"] for row in owned}
 
 
 def later(at, seconds):
@@ -203,9 +203,13 @@ class Notifier:
         require(agent in config.get("agents", {}), f"agent {agent} of subscription {name} is not configured",
                 "invalid_config")
         principal = access.principal(agent, config["agents"][agent])
+        principal.allow("event_feed")
         cursor = self._cursor(name)
         with self.app.store.transaction() as tx:
-            batch = events.read(tx, after=cursor, runs=visible_runs(tx, principal), names=entry["events"],
+            held = tx.find("notification_delivery", subscriber=name, status="legacy_pending")
+            require(not held, f"subscription {name} paused for legacy delivery review (db resolve-delivery)",
+                    "migration_conflict")
+            batch = events.read(tx, after=cursor, strategies=visible_strategies(tx, principal), names=entry["events"],
                                 limit=BATCH)
         state = self.state.setdefault(name, {})
         state.pop("error", None)

@@ -7,12 +7,14 @@ from typing import Literal
 
 from strathive.adapters.files import broker_text
 from strathive.application import Application
+from strathive.core.instructions import OPEN
+from strathive.core.liquidation import exit_mark, handoff_chain
 from strathive.core.requests import recoverable_write
 from strathive.core.rules import require
 
 from .access import Principal, TOOLS
 from .market import MARKET_TOOLS, Market, MarketTools
-from .schemas import (Amount, BrokerPosition, FillFact, Fees, HandoffValuation, InstructionTerms, MonitoringPolicy,
+from .schemas import (Amount, BrokerPosition, FillFact, Fees, Handoff, InstructionTerms, MonitoringPolicy,
                       OpeningPosition, ReviewContent, StrategyDefinition, TradeChanges, arguments)
 
 
@@ -42,7 +44,7 @@ class Business(MarketTools):
         self.preview_key = preview_key
 
     def call(self, tool, arguments):
-        """Single entry for every adapter: check the action grant, then run the use case."""
+        """Single entry for every adapter: check the action grant, then execute the use case."""
         values = self.check(tool, arguments)
         return getattr(self, tool)(**values)
 
@@ -61,62 +63,96 @@ class Business(MarketTools):
         app.prepare_references()
         return app
 
-    def _write(self, operation, request_id, inputs, apply):
+    def _write(self, operation, request_id, inputs, apply, prepare=None):
         require(isinstance(request_id, str) and 0 < len(request_id.strip()) <= 128, "invalid request ID")
         def commit(tx, **kwargs):
             app = self._scoped(tx)
-            return dict(actor=self.principal.name, request_id=request_id, operation=operation, result=apply(app, tx))
+            return dict(actor=self.principal.name, request_id=request_id, operation=operation, result=apply(app, tx, **context))
         # Keep caller and request visible in the durable ledger receipt.
         key = json.dumps([self.principal.name, request_id], ensure_ascii=False)
-        return recoverable_write(self.app.store, operation, commit, hashlib.sha256(key.encode()).hexdigest(),
-                                 actor=self.principal.name, business_request_id=request_id, **inputs)['result']
+        receipt_id = hashlib.sha256(key.encode()).hexdigest()
+        data = dict(actor=self.principal.name, business_request_id=request_id, protocol_version=2, **inputs)
+        context = {}
+        if prepare:
+            previous = self.app._recover(operation, data, receipt_id)
+            if previous is not None:
+                return previous["result"]
+            context = prepare()
+        return recoverable_write(self.app.store, operation, commit, receipt_id, **data)["result"]
 
-    def _run(self, run_id):
+    def _strategy(self, strategy_id):
         with self.app.store.transaction() as tx:
-            return self.principal.run(tx, run_id)
+            return self.principal.strategy(tx, strategy_id)
 
-    def run_query(self, run_id: int | None = None,
-                  view: Literal['detail', 'activities', 'versions', 'monitoring'] = 'detail',
-                  as_of: str | None = None, offline: bool = False):
-        """List granted runs, or one run's detail, activities, version timeline or supervision status.
-        as_of and offline apply to the monitoring view."""
-        if run_id is None:
-            return [r for r in self.app.runs() if self.principal.all_objects or
-                    r['id'] in self.principal.runs or r['account_id'] in self.principal.accounts]
-        run = self._run(run_id)
-        require(view == 'monitoring' or (as_of is None and not offline), "as_of and offline apply to the monitoring view")
+    def strategy_query(self, strategy_id: int | None = None,
+                       view: Literal['detail', 'definition', 'activities', 'versions', 'monitoring', 'history'] = 'detail',
+                       version: int | None = None, as_of: str | None = None, offline: bool = False):
+        """List accessible strategies or read one by ID. Methods and versions have separate views."""
+        require(view == 'monitoring' or (as_of is None and not offline), "as_of and offline require monitoring")
+        require(view == 'versions' or version is None, "version requires versions view")
+        if strategy_id is None:
+            require(view == "detail", "choose a strategy")
+            return [self._identity(r) for r in self.app.strategies() if self.principal.all_objects or
+                    r['id'] in self.principal.strategies or r['account_id'] in self.principal.accounts]
+        strategy = self._strategy(strategy_id)
         if view == 'activities':
-            return self.app.activities(run_id)
+            return self.app.activities(strategy_id)
+        if view == 'definition':
+            return strategy['definition']
         if view == 'versions':
-            return self.app.run_versions(run_id)
+            return self.app.versions(strategy_id, version)
         if view == 'monitoring':
-            return self._monitoring_view(run, self.app.assess_run(run_id, as_of, offline=offline))
-        result = self.app.runs(run_id)
-        return {**result, 'monitoring': self._monitoring_view(run, result['monitoring'])}
+            return self._monitoring_view(strategy, self.app.assess_strategy(strategy_id, as_of, offline=offline))
+        result = self.app.strategies(strategy_id)
+        if view == "history":
+            return {"versions": result["version_timeline"], "states": result["state_history"]}
+        origin = result["origin"]
+        if origin and not self.principal.all_objects and origin["source_strategy_id"] not in self.principal.strategies:
+            origin = {"snapshot_digest": origin["snapshot_digest"]}
+        from strathive.core.strategies import method_digest
+        history = result["version_timeline"]
+        return dict(identity=self._identity(result), assets=self._assets_view(strategy, result["current"]), origin=origin, exit=result["exit"],
+                    method=dict(version=(result["version"] or {}).get("number"), digest=method_digest(result["definition"]),
+                                effective_at=history[-1]["effective_at"] if history else None),
+                    monitoring=self._monitoring_view(strategy, result["monitoring"]),
+                    opening_valuations=result["opening_valuations"], incoming_valuations=result["incoming_valuations"])
 
-    def _monitoring_view(self, run, status):
-        """Reconciliation and unassigned broker fills are account-wide; run-only agents see their own issues."""
-        if self._account_view(run):
+    def _assets_view(self, strategy, assets):
+        closing = (assets or {}).get("closing")
+        if closing and not self._account_view(strategy) and closing.get("successor_strategy_id") not in self.principal.strategies:
+            return {**assets, "closing": {k: v for k, v in closing.items() if k != "successor_strategy_id"}}
+        return assets
+
+    def _identity(self, strategy):
+        keys = ["id", "name", "description", "status", "revision", "purpose", "started_at", "closed_at"]
+        if self._account_view(strategy):
+            keys.append("account_id")
+        return {**{k: strategy[k] for k in keys}, "version": (strategy["version"] or {}).get("number")}
+
+    def _monitoring_view(self, strategy, status):
+        """Reconciliation and unassigned broker fills are account-wide; strategy-only agents see their own issues."""
+        if self._account_view(strategy):
             return status
-        issues = [i for i in status['issues'] if 'reconciliation_id' not in i and 'fact_id' not in i]
-        return {**{k: v for k, v in status.items() if k != 'ledger_trust'}, 'issues': issues}
+        issues = [{k: v for k, v in i.items() if k != "account_id"} for i in status["issues"]
+                  if "reconciliation_id" not in i and "fact_id" not in i]
+        return {**{k: v for k, v in status.items() if k not in ('ledger_trust', 'account_id')}, 'issues': issues}
 
-    def run_activity_add(self, run_id: int, kind: str, request_id: str, summary: str = '',
+    def strategy_activity_add(self, strategy_id: int, kind: str, request_id: str, summary: str = '',
                          evidence: dict | None = None, occurred_at: str | None = None,
                          execution_id: str | None = None, external_event_id: str | None = None):
-        self._run(run_id)
-        args = dict(run_id=run_id, kind=kind, source=self.principal.name, summary=summary, evidence=evidence,
+        self._strategy(strategy_id)
+        args = dict(strategy_id=strategy_id, kind=kind, source=self.principal.name, summary=summary, evidence=evidence,
                     occurred_at=occurred_at, execution_id=execution_id, external_event_id=external_event_id)
-        return self._write('run.activity.add', request_id, args, lambda app, tx: app.add_activity(**args))
+        return self._write('strategy.activity.add', request_id, args, lambda app, tx: app.add_activity(**args))
 
-    def trade_record(self, run_id: int, security: str, side: Literal['buy','sell'], quantity: int,
+    def trade_record(self, strategy_id: int, security: str, side: Literal['buy','sell'], quantity: int,
                      price: Amount, effective_at: str, request_id: str, overrides: Fees | None = None,
                      reason: str = '', note: str = '', instruction_id: int | None = None,
                      instruction_revision_id: int | None = None, external_source: str | None = None,
                      external_trade_id: str | None = None):
         """Record a verified fill from a broker receipt."""
-        self._run(run_id)
-        args = dict(run_id=run_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
+        self._strategy(strategy_id)
+        args = dict(strategy_id=strategy_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
                     overrides=overrides, reason=reason, note=note, instruction_id=instruction_id,
                     instruction_revision_id=instruction_revision_id, external_source=external_source,
                     external_trade_id=external_trade_id)
@@ -125,18 +161,24 @@ class Business(MarketTools):
     def _trade_scope(self, tx, trade_id):
         audit = tx.find('trade_audit', trade_id=trade_id)
         row = audit[-1] if audit else self.principal.lookup(tx, 'trade', trade_id)
-        return self.principal.run(tx, row['run_id'])
+        return self.principal.strategy(tx, row['strategy_id'])
 
-    def trade_query(self, run_id: int | None = None, trade_id: int | None = None,
+    def trade_query(self, strategy_id: int | None = None, trade_id: int | None = None,
                     view: Literal['detail','audit']='detail'):
-        require((run_id is None) != (trade_id is None), "choose one target")
+        require((strategy_id is None) != (trade_id is None), "choose one target")
         if trade_id is not None:
             with self.app.store.transaction() as tx:
                 self._trade_scope(tx, trade_id)
             return self.app.trade_audit(trade_id) if view == 'audit' else self.app.trade(trade_id)
         require(view == 'detail', "audit requires trade_id")
-        self._run(run_id)
-        return self.app.trades(run_id)
+        self._strategy(strategy_id)
+        return self.app.trades(strategy_id)
+
+    def _affected_strategies(self, tx, strategy):
+        affected = handoff_chain(tx, strategy["id"])
+        for ident in affected:
+            self.principal.strategy(tx, ident)
+        return affected
 
     def _change(self, trade_id, reason, changes, preview_id=None, request_id=None):
         require(bool(reason.strip()), "change requires a reason")
@@ -144,11 +186,11 @@ class Business(MarketTools):
             require(bool(changes) and changes.keys() <= {'security','side','quantity','price','effective_at',
                     'overrides','instruction_id','instruction_revision_id','reason','note'}, "invalid corrections")
         with self.app.store.transaction() as tx:
-            self._trade_scope(tx, trade_id)
+            self._affected_strategies(tx, self._trade_scope(tx, trade_id))
         inputs = dict(trade_id=trade_id, reason=reason, changes=changes)
         def execute(app, tx):
-            run = self._trade_scope(tx, trade_id)
-            account = tx.get('account', run['account_id'])
+            strategy = self._trade_scope(tx, trade_id)
+            account = tx.get('account', strategy['account_id'])
             # A correction may link the trade to another instruction: the preview shows and binds that one too,
             # so approving or changing it after the preview requires a new preview.
             targets = set()
@@ -163,14 +205,27 @@ class Business(MarketTools):
             linked = [t['instruction_revision_id'] for t in tx.find('trade', id=trade_id) if t['instruction_revision_id']]
             instructions = sorted({tx.get('instruction_revision', r)['instruction_id'] for r in linked} | targets)
 
+            for ident in instructions:
+                require(self.principal.lookup(tx, "instruction", ident)["strategy_id"] == strategy["id"],
+                        "instruction outside strategy", "forbidden")
+            affected = self._affected_strategies(tx, strategy)
+            # Even an unlinked fill can suspend other sell orders in the exit phase.
+            exiting = [i for i in affected if tx.get("strategy", i)["status"] == "liquidating"]
+            if exiting:
+                orders = tx.find("instruction", strategy_id=exiting, status=sorted(OPEN))
+                instructions = sorted(set(instructions) | {o["id"] for o in orders})
+
             def state():
-                return dict(assets=tx.get('account', account['id'])['current']['runs'][str(run['id'])],
+                assets = tx.get("account", account["id"])["current"]["strategies"]
+                return dict(assets=assets[str(strategy['id'])],
+                            affected_strategies={str(i): assets[str(i)] for i in affected},
+                            exit_marks={str(i): mark for i in affected if (mark := exit_mark(tx, i))},
                             instructions=[app.instructions(i) for i in instructions],
                             fact_ids=[f['id'] for f in tx.find('trade_fact', resolved_trade_id=trade_id)])
             before = state()
             # The preview covers everything the user saw: the account revision alone misses a pending fill
             # claimed into this trade, or an instruction change, after the preview.
-            material = [self.principal.name, account['id'], account['ledger_revision'], inputs,
+            material = [2, self.principal.name, account['id'], account['ledger_revision'], inputs,
                         tx.find('trade', id=trade_id), before]
             marker = hmac.new(self.preview_key, json.dumps(material, sort_keys=True, default=str).encode(),
                               'sha256').hexdigest()
@@ -179,7 +234,7 @@ class Business(MarketTools):
                         'preview again before applying', 'revision_conflict')
             result = (app.delete_trade(trade_id, reason=reason) if changes is None else
                       app.edit_trade(trade_id, changes, correction_reason=reason))
-            return dict(run_id=run['id'], before=before, after=state(), result=result, preview_id=marker)
+            return dict(strategy_id=strategy['id'], before=before, after=state(), result=result, preview_id=marker)
         if request_id is not None:
             return self._write('trade.void' if changes is None else 'trade.edit', request_id,
                                {**inputs, 'preview_id': preview_id}, execute)
@@ -215,14 +270,15 @@ class Business(MarketTools):
         return [a for a in self.app.accounts() if self.principal.all_objects or a['id'] in self.principal.accounts]
 
     def account_open(self, title: str, cash: Amount, stock_rate: Amount, request_id: str, as_of: str | None = None,
-                     positions: list[OpeningPosition] | None = None, etf_rate: Amount | None = None):
-        """Open an account; existing holdings go to its carryover run."""
+                     positions: list[OpeningPosition] | None = None, etf_rate: Amount | None = None,
+                     opening_cash: Amount | None = None):
+        """Open an account; existing holdings go to its carryover strategy."""
         self._global()
         args = dict(title=title, cash=cash, rate=None, as_of=as_of, positions=positions or [], allocations=[],
-                    stock_rate=stock_rate, etf_rate=etf_rate)
-        prices = self.app.opening_prices(as_of, args['positions'])
+                    stock_rate=stock_rate, etf_rate=etf_rate, opening_cash=opening_cash)
         return self._write('account.open', request_id, args,
-                           lambda app, tx: app._open_account_presented(tx, **args, market_prices=prices))
+                           lambda app, tx, quote: app._open_account_presented(tx, **args, quote=quote),
+                           prepare=lambda: dict(quote=self.app.opening_quote(as_of, args['positions'])))
 
     def account_update(self, account_id: int, request_id: str, title: str | None = None,
                        stock_rate: Amount | None = None, etf_rate: Amount | None = None):
@@ -235,108 +291,111 @@ class Business(MarketTools):
         self.principal.account(account_id)
         return self._command('move', request_id, account_id=account_id, kind=kind, amount=amount, effective_at=effective_at)
 
-    def strategy_query(self, strategy_id: int | None = None, versions: bool = False, version: int | None = None):
-        """Strategies named in the grant (all with a deployment-wide grant), or one strategy and its versions."""
-        if strategy_id is None:
-            require(not versions, "choose a strategy")
-            return [s for s in self.app.strategies() if self.principal.all_objects or s['id'] in self.principal.strategies]
-        self.principal.strategy(strategy_id)
-        if versions:
-            return self.app.versions(strategy_id, version)
-        return self.app.strategies(strategy_id)
-
-    def strategy_create(self, title: str, request_id: str, description: str = '',
-                        definition: StrategyDefinition | None = None):
-        """New strategies are a deployment decision and need a deployment-wide grant."""
+    def strategy_create(self, title: str, request_id: str, description: str = ''):
+        """File a draft only. The steward leaves methods to its agent. Assign cash with strategy_start."""
         self._global()
-        return self._command('create_strategy', request_id, title=title, description=description, definition=definition)
+        return self._command('create_strategy', request_id, title=title, description=description)
+
+    def strategy_fork(self, source_strategy_id: int, title: str, request_id: str,
+                      from_version: int | None = None, from_revision: int | None = None, description: str = ''):
+        """Copy one method snapshot into an independent draft. No assets, history or grants transfer."""
+        self._global()
+        self.principal.allow("strategy_query")
+        self._strategy(source_strategy_id)
+        return self._command('fork_strategy', request_id, source_strategy_id=source_strategy_id, title=title,
+                             from_version=from_version, from_revision=from_revision, description=description)
 
     def strategy_update(self, strategy_id: int, expected_revision: int, request_id: str,
                         title: str | None = None, description: str | None = None,
-                        definition: StrategyDefinition | None = None):
-        self.principal.strategy(strategy_id)
-        return self._command('edit_strategy', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
-                             title=title, description=description, definition=definition)
+                        definition: StrategyDefinition | None = None, restore_version: int | None = None,
+                        reason: str = "", review_id: int | None = None):
+        """Changed methods take effect immediately as a new version. Restore copies an earlier definition."""
+        self.principal.edit_scope(strategy_id)
+        result = self._command('edit_strategy', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
+                             title=title, description=description, definition=definition, reason=reason,
+                             restore_version=restore_version, review_id=review_id)
+        return self._strategy_result(result)
 
-    def strategy_publish(self, strategy_id: int, expected_revision: int, request_id: str, reason: str = '',
-                         first: bool = False, review_id: int | None = None):
-        self.principal.strategy(strategy_id)
-        return self._command('create_version', request_id, strategy_id=strategy_id, expected_revision=expected_revision,
-                             reason=reason, first=first, review_id=review_id)
-
-    def run_create(self, account_id: int, strategy_id: int, title: str, request_id: str, version: int | None = None):
+    def strategy_start(self, strategy_id: int, account_id: int, cash: Amount, effective_at: str,
+                       expected_revision: int, request_id: str):
+        """Bind the draft to an account and allocate cash once."""
         self.principal.account(account_id)
-        return self._command('create_run', request_id, account_id=account_id, strategy_id=strategy_id,
-                             title=title, version=version)
+        self.principal.edit_scope(strategy_id)
+        return self._command('start_strategy', request_id, strategy_id=strategy_id, account_id=account_id,
+                             cash=cash, effective_at=effective_at, expected_revision=expected_revision)
 
-    def run_start(self, run_id: int, cash: Amount, effective_at: str, expected_revision: int, request_id: str):
-        self.principal.account(self._run(run_id)['account_id'])
-        return self._command('start_run', request_id, run_id=run_id, cash=cash, effective_at=effective_at,
-                             expected_revision=expected_revision)
-
-    def run_set_state(self, run_id: int, status: Literal['active','paused'], expected_revision: int,
+    def strategy_set_state(self, strategy_id: int, status: Literal['active','paused'], expected_revision: int,
                       request_id: str, reason: str = ''):
-        self._run(run_id)
-        return self._command('transition', request_id, run_id=run_id, status=status, expected_revision=expected_revision,
+        self._strategy(strategy_id)
+        result = self._command('transition', request_id, strategy_id=strategy_id, status=status, expected_revision=expected_revision,
                              reason=reason)
+        return self._strategy_result(result)
 
-    def run_apply_version(self, run_id: int, version: int, expected_revision: int, request_id: str,
-                          effective_at: str | None = None, reason: str = '', review_id: int | None = None):
-        self._run(run_id)
-        return self._command('apply_run_version', request_id, run_id=run_id, version=version, reason=reason,
-                             expected_revision=expected_revision, effective_at=effective_at, review_id=review_id)
+    def _strategy_result(self, result):
+        if self._account_view(result):
+            return result
+        return {k: v for k, v in result.items() if k != "account_id"}
 
-    def run_close(self, run_id: int, effective_at: str, expected_revision: int, request_id: str,
-                  successor_run_id: int | None = None, successor_cash: Amount = '0',
-                  valuations: list[HandoffValuation] | None = None,
-                  cancel_open_instructions: bool = False):
-        self.principal.account(self._run(run_id)['account_id'])
-        if successor_run_id is not None:
-            self._run(successor_run_id)
-        args = dict(run_id=run_id, effective_at=effective_at, successor_run_id=successor_run_id,
-                    successor_cash=successor_cash, valuations=valuations or [],
+    def strategy_liquidate(self, strategy_id: int, expected_revision: int, request_id: str, reason: str):
+        """Irreversibly end exploration. Confirm with user. Only reductions allowed until explicit close."""
+        self.principal.account(self._strategy(strategy_id)['account_id'])
+        args = dict(strategy_id=strategy_id, expected_revision=expected_revision, reason=reason)
+        return self._write('strategy.liquidate', request_id, args, lambda app, tx, plan: app._liquidate(tx, **args, **plan),
+                           prepare=lambda: dict(plan=self.app.liquidation_plan(strategy_id)))
+
+    def strategy_close(self, strategy_id: int, effective_at: str, expected_revision: int, request_id: str,
+                       handoff: Handoff | None = None, cancel_open_instructions: bool = False):
+        """Close an empty strategy or transfer holdings to a draft. Missing prices do not undo the write."""
+        self.principal.account(self._strategy(strategy_id)['account_id'])
+        target = handoff["strategy_id"] if handoff else None
+        if target is not None:
+            self.principal.edit_scope(target)
+        args = dict(strategy_id=strategy_id, effective_at=effective_at, successor_strategy_id=target,
+                    successor_cash=handoff["cash"] if handoff else "0", valuations=(handoff or {}).get("valuations", []),
+                    successor_revision=(handoff or {}).get("expected_revision"),
                     cancel_open_instructions=cancel_open_instructions, expected_revision=expected_revision)
-        context = self.app.handoff_context(run_id, effective_at, successor_run_id)
-        return self._write('run.close', request_id, args, lambda app, tx: app._close_run(tx, **args, **context))
+        return self._write('strategy.close', request_id, args,
+                           lambda app, tx, context: app._close_strategy_presented(tx, **args, **context),
+                           prepare=lambda: dict(context=self.app.handoff_context(strategy_id, effective_at, target)))
 
-    def run_monitoring_configure(self, run_id: int, configuration: MonitoringPolicy, expected_revision: int, request_id: str):
-        self._run(run_id)
-        return self._command('configure_monitoring', request_id, run_id=run_id, configuration=configuration,
-                             expected_revision=expected_revision)
+    def strategy_monitoring_configure(self, strategy_id: int, configuration: MonitoringPolicy, expected_policy_revision: int, request_id: str):
+        self.principal.account(self._strategy(strategy_id)["account_id"])
+        return self._command('configure_monitoring', request_id, strategy_id=strategy_id, configuration=configuration,
+                             expected_revision=expected_policy_revision)
 
-    def instruction_submit(self, run_id: int, security: str, side: Literal['buy','sell'], terms: InstructionTerms,
+    def instruction_submit(self, strategy_id: int, security: str, side: Literal['buy','sell'], terms: InstructionTerms,
                            request_id: str, reason: str = '', evidence: dict | None = None):
-        self._run(run_id)
-        return self._command('submit_instruction', request_id, run_id=run_id, security=security, side=side, terms=terms,
+        self._strategy(strategy_id)
+        return self._command('submit_instruction', request_id, strategy_id=strategy_id, security=security, side=side, terms=terms,
                              reason=reason, source=self.principal.name, evidence=evidence)
 
     def _instruction(self, instruction_id):
         with self.app.store.transaction() as tx:
-            self.principal.run(tx, self.principal.lookup(tx, 'instruction', instruction_id)['run_id'])
+            self.principal.strategy(tx, self.principal.lookup(tx, 'instruction', instruction_id)['strategy_id'])
 
-    def instruction_query(self, run_id: int | None = None, instruction_id: int | None = None):
-        require((run_id is None) != (instruction_id is None), "choose one target")
-        if run_id is not None:
-            self._run(run_id)
+    def instruction_query(self, strategy_id: int | None = None, instruction_id: int | None = None):
+        require((strategy_id is None) != (instruction_id is None), "choose one target")
+        if strategy_id is not None:
+            self._strategy(strategy_id)
         else:
             self._instruction(instruction_id)
-        return self.app.instructions(instruction_id, run_id=run_id)
+        return self.app.instructions(instruction_id, strategy_id=strategy_id)
 
-    def event_feed(self, after: int | None = None, run_id: int | None = None, names: list[str] | None = None,
+    def event_feed(self, after: int | None = None, strategy_id: int | None = None, names: list[str] | None = None,
                    limit: int = 100):
         """Instruction events after a cursor, oldest first: submitted, revised, filled, completed, rejected,
         cancelled, expiring, expired, suspended, resumed. Pass next_after back as after on the next call; without
-        after the reply only gives the current cursor. Only events of runs in the grant are returned."""
-        if run_id is not None:
-            self._run(run_id)
-            runs = {run_id}
+        after the reply only gives the current cursor. Only events of strategies in the grant are returned."""
+        if strategy_id is not None:
+            self._strategy(strategy_id)
+            strategies = {strategy_id}
         elif self.principal.all_objects:
-            runs = None
+            strategies = None
         else:
             with self.app.store.transaction() as tx:
-                owned = tx.find('run', account_id=sorted(self.principal.accounts)) if self.principal.accounts else []
-            runs = set(self.principal.runs) | {row['id'] for row in owned}
-        return self.app.events(after=after, runs=runs, names=names, limit=limit)
+                owned = tx.find('strategy', account_id=sorted(self.principal.accounts)) if self.principal.accounts else []
+            strategies = set(self.principal.strategies) | {row['id'] for row in owned}
+        return self.app.events(after=after, strategies=strategies, names=names, limit=limit)
 
     def _instruction_change(self, instruction_id, action, expected_revision, request_id, reason, terms=None):
         self._instruction(instruction_id)
@@ -358,20 +417,20 @@ class Business(MarketTools):
         return self._instruction_change(instruction_id, action, expected_revision, request_id, reason)
 
     def pending_fill_receive(self, account_id: int, payload: FillFact, source: str, reason: str, request_id: str,
-                             candidate_run_id: int | None = None, external_trade_id: str | None = None):
+                             candidate_strategy_id: int | None = None, external_trade_id: str | None = None):
         self.principal.account(account_id)
         return self._command('receive_trade_fact', request_id, account_id=account_id, payload=payload, source=source,
-                             reason=reason, candidate_run_id=candidate_run_id, external_trade_id=external_trade_id)
+                             reason=reason, candidate_strategy_id=candidate_strategy_id, external_trade_id=external_trade_id)
 
     def pending_fill_query(self, account_id: int):
         self.principal.account(account_id)
         return self.app.trade_facts(account_id)
 
-    def pending_fill_resolve(self, fact_id: int, run_id: int, request_id: str, trade_id: int | None = None):
+    def pending_fill_resolve(self, fact_id: int, strategy_id: int, request_id: str, trade_id: int | None = None):
         with self.app.store.transaction() as tx:
             self.principal.account(self.principal.lookup(tx, 'trade_fact', fact_id)['account_id'])
-        self._run(run_id)
-        return self._command('resolve_trade_fact', request_id, fact_id=fact_id, run_id=run_id, trade_id=trade_id)
+        self._strategy(strategy_id)
+        return self._command('resolve_trade_fact', request_id, fact_id=fact_id, strategy_id=strategy_id, trade_id=trade_id)
 
     @staticmethod
     def _broker(cash, positions, csv_text):
@@ -405,55 +464,61 @@ class Business(MarketTools):
             return rows
         return next((r for r in rows if r['id'] == reconciliation_id), None)
 
-    def valuation_query(self, account_id: int | None = None, run_id: int | None = None, offline: bool = False):
-        require((account_id is None) != (run_id is None), "choose one target")
-        if run_id is not None:
-            self._run(run_id)
-            return self.app.valuation(run_id=run_id, offline=offline)['current']
+    def valuation_query(self, account_id: int | None = None, strategy_id: int | None = None, offline: bool = False):
+        require((account_id is None) != (strategy_id is None), "choose one target")
+        if strategy_id is not None:
+            strategy = self._strategy(strategy_id)
+            assets = self.app.valuation(strategy_id=strategy_id, offline=offline)['current']
+            return self._assets_view(strategy, assets)
         self.principal.account(account_id)
         return self.app.valuation(account_id=account_id, offline=offline)
 
-    def valuation_complete(self, run_id: int, request_id: str):
-        self.principal.account(self._run(run_id)['account_id'])
-        plan = self.app.boundary_plan(run_id)
-        def apply(app, tx):
+    def valuation_complete(self, strategy_id: int, request_id: str):
+        self.principal.account(self._strategy(strategy_id)['account_id'])
+        def apply(app, tx, plan):
             app._complete_boundaries(tx, plan)
-            return app.runs(run_id)
-        return self._write('run.valuation.complete', request_id, dict(run_id=run_id), apply)
+            return app.strategies(strategy_id)
+        return self._write('strategy.valuation.complete', request_id, dict(strategy_id=strategy_id), apply,
+                           prepare=lambda: dict(plan=self.app.boundary_plan(strategy_id)))
 
     def daily_report(self, day: str, offline: bool = False):
         self._global()
         return self.app.daily_report(day, offline=offline)
 
-    def run_performance(self, run_id: int, as_of: str | None = None, offline: bool = False):
-        run = self._run(run_id)
-        result = self.app.run_performance(run_id, as_of=as_of, offline=offline)
-        if not self._account_view(run):
+    def strategy_performance(self, strategy_id: int, as_of: str | None = None, offline: bool = False):
+        strategy = self._strategy(strategy_id)
+        result = self.app.strategy_performance(strategy_id, as_of=as_of, offline=offline)
+        if not self._account_view(strategy):
             result.pop('ledger_trust', None)
+            result['assets'] = self._assets_view(strategy, result.get('assets'))
         return result
 
-    def review_save(self, run_id: int, request_id: str, kind: Literal['review','performance']='review',
+    def review_save(self, strategy_id: int, request_id: str, kind: Literal['review','performance']='review',
                     as_of: str | None = None, content: ReviewContent | None = None, offline: bool = False,
                     previous_id: int | None = None):
         require(kind in {'review', 'performance'} and (content is None or isinstance(content, dict)),
                 "invalid review kind or content")
-        args = dict(run_id=run_id, kind=kind, as_of=as_of, content=content, offline=offline, previous_id=previous_id)
-        run = self._run(run_id)
-        performance, signature = self.app._performance(run_id, as_of, offline)
-        return self._review_view(run, self._write('run.review.save', request_id, args, lambda app, tx: app._save_review(
-            tx, **args, performance=performance, signature=signature)))
+        args = dict(strategy_id=strategy_id, kind=kind, as_of=as_of, content=content, offline=offline, previous_id=previous_id)
+        strategy = self._strategy(strategy_id)
+        def prepare():
+            performance, signature = self.app._performance(strategy_id, as_of, offline)
+            return dict(performance=performance, signature=signature)
+        result = self._write('strategy.review.save', request_id, args,
+                             lambda app, tx, **context: app._save_review(tx, **args, **context), prepare)
+        return self._review_view(strategy, result)
 
-    def _account_view(self, run):
-        return self.principal.all_objects or run['account_id'] in self.principal.accounts
+    def _account_view(self, strategy):
+        return self.principal.all_objects or strategy['account_id'] in self.principal.accounts
 
-    def _review_view(self, run, row):
+    def _review_view(self, strategy, row):
         """Account-wide reconciliation trust stays with account-level agents."""
-        if row is None or self._account_view(run):
+        if row is None or self._account_view(strategy):
             return row
-        performance = {k: v for k, v in row['snapshot']['performance'].items() if k != 'ledger_trust'}
+        performance = {k: v for k, v in row['snapshot']['performance'].items() if k not in ('ledger_trust', 'account_id')}
+        performance['assets'] = self._assets_view(strategy, performance.get('assets'))
         return {**row, 'snapshot': {**row['snapshot'], 'performance': performance}}
 
-    def review_query(self, run_id: int, review_id: int | None = None):
-        run = self._run(run_id)
-        rows = [self._review_view(run, row) for row in self.app.reviews(run_id)]
+    def review_query(self, strategy_id: int, review_id: int | None = None):
+        strategy = self._strategy(strategy_id)
+        rows = [self._review_view(strategy, row) for row in self.app.reviews(strategy_id)]
         return rows if review_id is None else next((r for r in rows if r['id'] == review_id), None)

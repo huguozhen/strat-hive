@@ -6,13 +6,13 @@ from .rules import decimal, quantity, require, timestamp
 
 
 class TradeFactUseCases:
-    def receive_trade_fact(self, account_id, payload, *, source, reason, candidate_run_id=None,
+    def receive_trade_fact(self, account_id, payload, *, source, reason, candidate_strategy_id=None,
                            external_trade_id=None, request_id=None):
         return recoverable_write(self.store, "trade.fact.receive", self._receive_fact, request_id, account_id=account_id,
-                                 payload=payload, source=source, reason=reason, candidate_run_id=candidate_run_id,
+                                 payload=payload, source=source, reason=reason, candidate_strategy_id=candidate_strategy_id,
                                  external_trade_id=external_trade_id)
 
-    def _receive_fact(self, tx, account_id, payload, source, reason, candidate_run_id, external_trade_id):
+    def _receive_fact(self, tx, account_id, payload, source, reason, candidate_strategy_id, external_trade_id):
         account = tx.get("account", account_id)
         required = {"security", "side", "count", "price", "effective_at"}
         optional = {"overrides", "reason", "note", "instruction_id", "instruction_revision_id"}
@@ -22,8 +22,8 @@ class TradeFactUseCases:
         require(external_trade_id is None or (isinstance(external_trade_id, str) and external_trade_id.strip()),
                 "invalid external trade ID")
         at = self._after_open(account, payload["effective_at"])
-        if candidate_run_id is not None:
-            require(tx.get("run", candidate_run_id)["account_id"] == account_id, "candidate run belongs to another account")
+        if candidate_strategy_id is not None:
+            require(tx.get("strategy", candidate_strategy_id)["account_id"] == account_id, "candidate strategy belongs to another account")
         if external_trade_id is not None:
             existing = tx.find("trade_fact", account_id=account_id, source=source, external_trade_id=external_trade_id)
             if existing:
@@ -34,7 +34,7 @@ class TradeFactUseCases:
                 self._require_matching_trade(tx, posted, payload)
                 return {"resolved_trade_id": posted["id"], "already_posted": True}
         return tx.add("trade_fact", account_id=account_id, payload=payload, source=source, reason=reason,
-                      candidate_run_id=candidate_run_id, external_trade_id=external_trade_id, occurred_at=at,
+                      candidate_strategy_id=candidate_strategy_id, external_trade_id=external_trade_id, occurred_at=at,
                       received_at=self.now())
 
     def _require_matching_trade(self, tx, posted, payload):
@@ -50,32 +50,32 @@ class TradeFactUseCases:
         with self.store.transaction() as tx:
             return tx.find("trade_fact", **({"account_id": account_id} if account_id is not None else {}))
 
-    def resolve_trade_fact(self, fact_id, run_id, *, trade_id=None, request_id=None):
+    def resolve_trade_fact(self, fact_id, strategy_id, *, trade_id=None, request_id=None):
         return recoverable_write(self.store, "trade.fact.resolve", self._resolve_fact, request_id,
-                                 fact_id=fact_id, run_id=run_id, trade_id=trade_id)
+                                 fact_id=fact_id, strategy_id=strategy_id, trade_id=trade_id)
 
-    def _resolve_fact(self, tx, fact_id, run_id, trade_id):
+    def _resolve_fact(self, tx, fact_id, strategy_id, trade_id):
         fact = tx.get("trade_fact", fact_id)
-        run = tx.get("run", run_id)
-        require(run["account_id"] == fact["account_id"], "target run belongs to another account")
+        strategy = tx.get("strategy", strategy_id)
+        require(strategy["account_id"] == fact["account_id"], "target strategy belongs to another account")
         if fact["resolved_trade_id"] is not None:
             posted = tx.get("trade", fact["resolved_trade_id"])
-            require(posted["run_id"] == run_id and (trade_id is None or trade_id == posted["id"]),
+            require(posted["strategy_id"] == strategy_id and (trade_id is None or trade_id == posted["id"]),
                     "fact already resolved against a different trade", "ledger_conflict")
             return fact
         if trade_id is None:
             body = {"overrides": None, "note": "", **fact["payload"]}
             body["reason"] = body.get("reason") or fact["reason"]
-            posted = self._record_trade(tx, run_id=run_id, **body, external_source=fact["source"],
+            posted = self._record_trade(tx, strategy_id=strategy_id, **body, external_source=fact["source"],
                                         external_trade_id=fact["external_trade_id"])
             trade_id = posted["id"]
         else:
             posted = tx.get("trade", trade_id)
-            require(posted["run_id"] == run_id, "posted trade belongs to a different run")
+            require(posted["strategy_id"] == strategy_id, "posted trade belongs to a different strategy")
             self._require_matching_trade(tx, posted, fact["payload"])
             if fact["external_trade_id"] is not None:
                 source, ident = fact["source"], fact["external_trade_id"]
-                existing = trade_identity(tx, run, source, ident)
+                existing = trade_identity(tx, strategy, source, ident)
                 require((existing is None or existing["id"] == trade_id) and
                         posted["external_trade_id"] in {None, ident} and posted["external_source"] in {None, source},
                         "external trade identity conflict", "request_conflict")

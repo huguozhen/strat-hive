@@ -41,7 +41,7 @@ def choose_ledger(catalog):
         typer.echo(f"账本文件  {result['path']}")
         if result.get("migration_backup"):
             typer.echo(f"升级前的备份  {result['migration_backup']}")
-        typer.echo("账本保存账户、策略运行和成交等业务记录。请定期将账本备份到另一块磁盘或其他存储介质。")
+        typer.echo("账本保存账户、策略和成交等业务记录。请定期将账本备份到另一块磁盘或其他存储介质。")
         typer.echo("使用 strathive db backup --file <备份文件路径> 生成备份。")
         return result["path"]
 

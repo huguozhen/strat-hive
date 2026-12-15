@@ -1,5 +1,6 @@
 """Build real old schemas through Alembic for upgrading tests."""
 
+from pathlib import Path
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -13,6 +14,7 @@ from test_ledger import CATALOG, CUTOFF, FIRST, allocation, holdings
 
 
 def old_holdings(store, revision):
+    store.migrations.set_main_option("script_location", str(Path(__file__).parent / "legacy"))
     positions = holdings()
     allocations = [allocation({"id": 1}, "原运行", 100, "10")]
     opened = timestamp(CUTOFF)
@@ -65,4 +67,9 @@ def old_holdings(store, revision):
                       positions=positions, allocations=allocations)
         insert("write_request", id="old-opening", result=original,
                fingerprint=sha256(json.dumps(["account.open", inputs], sort_keys=True).encode()).hexdigest())
+    with store.engine.begin() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        store.migrations.attributes["connection"] = connection
+        command.upgrade(store.migrations, "0007")
+        store.migrations.attributes.clear()
     return original, positions, allocations

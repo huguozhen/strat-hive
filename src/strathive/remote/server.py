@@ -134,7 +134,7 @@ class BusinessMCP(FastMCP):
         """One execution path for both protocols: rate, grant, validation, capacity, logging, activity.
         rated: the HTTP entry already counted this call before reading its body."""
         business = Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger)
-        target = (arguments.get("request_id") or arguments.get("run_id") or arguments.get("account_id")
+        target = (arguments.get("request_id") or arguments.get("strategy_id") or arguments.get("account_id")
                   or arguments.get("watch_id"))
         slots = self.market_slots if name in MARKET_TOOLS else self.ledger_slots
         try:
@@ -276,7 +276,7 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
         require(principal is not None, "valid bearer token required", "unauthenticated")
         return principal
 
-    @server.custom_route("/api/v1/tools", methods=["GET"])
+    @server.custom_route("/api/v2/tools", methods=["GET"])
     async def http_catalog(request: Request):
         try:
             principal = program_request(request)
@@ -284,7 +284,7 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
             return http_error(exc)
         return JSONResponse({"tools": server.http_tools(principal)})
 
-    @server.custom_route("/api/v1/tools/{name}", methods=["POST"])
+    @server.custom_route("/api/v2/tools/{name}", methods=["POST"])
     async def http_call(request: Request):
         name = request.path_params["name"]
         try:
@@ -409,19 +409,25 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
     with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
         market = market_service(app.data, access.load().get("market"))
         notifier = None
+        valuations = None
         try:
             if ledger:
                 from .notify import Notifier
+                from .valuations import ValuationWorker
                 notifier = Notifier(app)
+                valuations = ValuationWorker(app)
             asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
                                 networks=allowed, record=record, ledger=ledger, notifier=notifier)
             market.collector.start()
             if notifier is not None:
                 notifier.start()
+                valuations.start()
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
             config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
             _Server(config).run(sockets=sockets)
         finally:
+            if valuations is not None:
+                valuations.stop()
             market.collector.stop()
             if notifier is not None:
                 notifier.stop()

@@ -18,7 +18,7 @@ from strathive.remote.market import Market
 from strathive.data.intraday.service import Intraday
 from test_ledger import ledger
 from test_remote import KEY, agent, code
-from test_strategy_management import setup_run
+from test_strategy_management import setup_strategy
 
 
 def leaves(command=None, path=()):
@@ -33,7 +33,7 @@ def leaves(command=None, path=()):
 def test_cli_is_administration_only():
     commands = set(leaves())
     assert commands == MANAGEMENT and not set(RETIRED) & commands
-    assert len(RETIRED) == 60 and len(MANAGEMENT) == 28 + 3 + 14 + 4  # F004: remote notify add|list|remove|test
+    assert len(RETIRED) == 60 and len(MANAGEMENT) == 51  # includes offline conversion and delivery review
     assert set(RETIRED.values()) | set(DIAGNOSTICS.values()) <= access.TOOLS
 
 
@@ -45,7 +45,7 @@ def test_retired_commands_answer_with_their_tool(tmp_path):
     assert result.returncode == 2 and error["code"] == "invalid_input" and "trade_record" in error["message"]
     result = subprocess.run([sys.executable, "-m", "strathive", "--db", "x.sqlite3", "run", "pause"],
                             capture_output=True, text=True, timeout=30)
-    assert "run_set_state" in json.loads(result.stdout)["error"]["message"]
+    assert "strategy_set_state" in json.loads(result.stdout)["error"]["message"]
 
 
 def test_mcp_catalog_has_no_management_actions():
@@ -58,18 +58,18 @@ def test_mcp_catalog_has_no_management_actions():
 
 
 def test_run_agents_see_their_supervision_without_account_reconciliation(ledger):
-    clock, account, strategy, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     ledger.receive_trade_fact(account, {"security": "159915", "side": "buy", "count": 1, "price": "4",
                                         "effective_at": clock.advance()}, source="broker", reason="待归属")
     clock.advance()
-    own = Business(ledger, agent("run_read", runs=[run]), KEY)
-    owner = Business(ledger, agent("run_read", accounts=[account]), KEY)
-    status = own.call("run_query", {"run_id": run, "view": "monitoring", "offline": True})
-    full = owner.call("run_query", {"run_id": run, "view": "monitoring", "offline": True})
+    own = Business(ledger, agent("strategy_read", strategies=[strategy]), KEY)
+    owner = Business(ledger, agent("strategy_read", accounts=[account]), KEY)
+    status = own.call("strategy_query", {"strategy_id": strategy, "view": "monitoring", "offline": True})
+    full = owner.call("strategy_query", {"strategy_id": strategy, "view": "monitoring", "offline": True})
     assert "ledger_trust" not in status and full["ledger_trust"]["pending_facts"]
     assert any("fact_id" in i for i in full["issues"]) and not any("fact_id" in i for i in status["issues"])
-    assert "ledger_trust" not in own.call("run_query", {"run_id": run})["monitoring"]
-    assert code(lambda: own.call("run_query", {"run_id": run, "offline": True})) == "invalid_input"
+    assert "ledger_trust" not in own.call("strategy_query", {"strategy_id": strategy})["monitoring"]
+    assert code(lambda: own.call("strategy_query", {"strategy_id": strategy, "offline": True})) == "invalid_input"
 
 
 class Calendar:
@@ -235,7 +235,7 @@ def test_history_export_runs_in_the_background_and_downloads_with_the_token(ledg
 
     config = access.load()
     tokens = {name: access.grant(config, name, ["market_read"]) for name in ("A", "B")}
-    tokens["C"] = access.grant(config, "C", ["run_read"])
+    tokens["C"] = access.grant(config, "C", ["strategy_read"])
     asgi, _ = build_app(ledger, registry=Registry(), market=market)
     with TestClient(asgi, base_url="http://127.0.0.1:8765") as client:
         def get(name):

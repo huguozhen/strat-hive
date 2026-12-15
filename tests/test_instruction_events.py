@@ -4,7 +4,7 @@ import pytest
 
 from strathive.core.rules import LedgerError
 from test_ledger import ledger  # noqa: F401  (fixture)
-from test_strategy_management import setup_run
+from test_strategy_management import setup_strategy
 
 TERMS = {"valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1000, "quantity_max": 2000, "price_max": "3.50"}
 
@@ -14,35 +14,35 @@ def names(ledger, after=0, **kwargs):
 
 
 def test_a_trade_without_an_instruction_needs_its_reason(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     with pytest.raises(LedgerError, match="needs the reason"):
-        ledger.record_trade(run, "159915", "buy", 100, "4", clock.advance())
+        ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance())
     with pytest.raises(LedgerError, match="needs the reason"):
-        ledger.record_trade(run, "159915", "buy", 100, "4", clock.advance(), reason="  ")
-    trade = ledger.record_trade(run, "159915", "buy", 100, "4", clock.advance(), reason="突破年线，主观加仓")
+        ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance(), reason="  ")
+    trade = ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance(), reason="突破年线，主观加仓")
     with pytest.raises(LedgerError, match="needs the reason"):
         ledger.edit_trade(trade["id"], {"reason": ""})
     ledger.edit_trade(trade["id"], {"note": "只改备注"})
-    plan = ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at})
-    linked = ledger.record_trade(run, "159915", "buy", 1000, "3.4", clock.advance(), instruction_id=plan["id"])
+    plan = ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at})
+    linked = ledger.record_trade(strategy, "159915", "buy", 1000, "3.4", clock.advance(), instruction_id=plan["id"])
     assert linked["reason"] == ""  # the instruction carries the reason
     fact = ledger.receive_trade_fact(account, {"security": "159915", "side": "sell", "count": 100, "price": "4",
                                                "effective_at": clock.advance()}, source="broker", reason="券商回单待归属")
-    resolved = ledger.resolve_trade_fact(fact["id"], run)
+    resolved = ledger.resolve_trade_fact(fact["id"], strategy)
     assert ledger.trade(resolved["resolved_trade_id"])["reason"] == "券商回单待归属"
 
 
 def test_fills_drive_status_and_events_until_completion(ledger):
-    clock, account, _, run = setup_run(ledger)
+    clock, account, strategy = setup_strategy(ledger)
     start = ledger.events()["next_after"]
-    plan = ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at},
+    plan = ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at},
                                      reason="跌破网格下沿 3.52", source="grid")
     ident = plan["id"]
-    first = ledger.record_trade(run, "159915", "buy", 1000, "3.49", clock.advance(), instruction_id=ident)
+    first = ledger.record_trade(strategy, "159915", "buy", 1000, "3.49", clock.advance(), instruction_id=ident)
     assert ledger.instructions(ident)["status"] == "executing"
     with pytest.raises(LedgerError, match="invalid instruction action"):
         ledger.change_instruction(ident, "reject", reason="已经部分成交，不能再拒绝")
-    ledger.record_trade(run, "159915", "buy", 1000, "3.48", clock.advance(), instruction_id=ident)
+    ledger.record_trade(strategy, "159915", "buy", 1000, "3.48", clock.advance(), instruction_id=ident)
     assert ledger.instructions(ident)["status"] == "completed"
     ledger.delete_trade(first["id"], reason="回单录重")
     feed = ledger.events(after=start)
@@ -59,21 +59,21 @@ def test_fills_drive_status_and_events_until_completion(ledger):
 
 
 def test_a_rolled_back_change_leaves_no_event(ledger):
-    clock, account, _, run = setup_run(ledger)
-    plan = ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at})
+    clock, account, strategy = setup_strategy(ledger)
+    plan = ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at})
     before = ledger.events()["next_after"]
     with pytest.raises(LedgerError):
         ledger.change_instruction(plan["id"], "complete", reason="未达最少数量")
     with pytest.raises(LedgerError):
-        ledger.record_trade(run, "159915", "sell", 1000, "3.4", clock.advance(), instruction_id=plan["id"])
+        ledger.record_trade(strategy, "159915", "sell", 1000, "3.4", clock.advance(), instruction_id=plan["id"])
     assert ledger.events()["next_after"] == before
 
 
 def test_deadline_reminder_and_expiry_are_written_once(ledger):
-    clock, account, _, run = setup_run(ledger)
-    plan = ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at})
-    done = ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at, "quantity_min": 100})
-    ledger.record_trade(run, "159915", "buy", 100, "3.4", clock.advance(), instruction_id=done["id"])
+    clock, account, strategy = setup_strategy(ledger)
+    plan = ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at})
+    done = ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at, "quantity_min": 100})
+    ledger.record_trade(strategy, "159915", "buy", 100, "3.4", clock.advance(), instruction_id=done["id"])
     clock.time = clock.time.replace(hour=14, minute=20)
     assert ledger.instruction_deadlines() == []
     clock.time = clock.time.replace(hour=14, minute=31)
@@ -91,31 +91,31 @@ def test_deadline_reminder_and_expiry_are_written_once(ledger):
 
 
 def test_closing_a_run_cancels_and_announces_open_instructions(ledger):
-    clock, account, _, run = setup_run(ledger)
-    plan = ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at})
+    clock, account, strategy = setup_strategy(ledger)
+    plan = ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at})
     clock.advance()
-    ledger.close_run(run, clock.at, cancel_open_instructions=True)
+    ledger.close_strategy(strategy, clock.at, cancel_open_instructions=True)
     last = ledger.events(after=0)["events"][-1]
     assert (last["name"], last["instruction_id"]) == ("instruction.cancelled", plan["id"])
-    assert "实践结束" in last["data"]["text"]
+    assert "策略结束" in last["data"]["text"]
 
 
 def test_the_feed_pages_filters_and_starts_at_the_present(ledger):
-    clock, account, strategy, run = setup_run(ledger)
-    other = ledger.create_run(strategy, account, "另一套")["id"]
-    ledger.start_run(other, "0", clock.advance())
+    clock, account, strategy = setup_strategy(ledger)
+    other = ledger.create_strategy("另一套")["id"]
+    ledger.start_strategy(other, account, "0", clock.advance())
     assert ledger.events() == {"events": [], "next_after": 0}
     for n in range(3):
-        ledger.submit_instruction(run, "159915", "buy", {**TERMS, "valid_from": clock.at})
+        ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at})
     ledger.submit_instruction(other, "159915", "buy", {**TERMS, "valid_from": clock.at})
     page = ledger.events(after=0, limit=2)
     assert len(page["events"]) == 2 and page["more"]
     rest = ledger.events(after=page["next_after"], limit=2)
     assert len(rest["events"]) == 2 and not rest["more"]
-    mine = ledger.events(after=0, runs={run})
-    assert [e["run_id"] for e in mine["events"]] == [run] * 3
+    mine = ledger.events(after=0, strategies={strategy})
+    assert [e["strategy_id"] for e in mine["events"]] == [strategy] * 3
     assert mine["next_after"] == 4  # a reader passes over events it cannot see
-    assert ledger.events(after=0, runs=set())["events"] == []
+    assert ledger.events(after=0, strategies=set())["events"] == []
     assert names(ledger, names=["instruction.filled"]) == []
     with pytest.raises(LedgerError, match="unknown event"):
         ledger.events(after=0, names=["instruction.accepted"])

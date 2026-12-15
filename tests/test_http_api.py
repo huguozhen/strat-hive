@@ -10,9 +10,9 @@ from strathive.remote.server import RateLimit, http_status
 from strathive.core.rules import LedgerError
 from test_ledger import ledger
 from test_remote import service
-from test_strategy_management import setup_run
+from test_strategy_management import setup_strategy
 
-READS = ["market_read", "market_watch", "run_read", "account_read", "strategy", "run_decide"]
+READS = ["market_read", "market_watch", "strategy_read", "account_read", "strategy_edit", "strategy_decide"]
 
 
 def mcp_calls(url, token, calls):
@@ -36,7 +36,7 @@ def mcp_calls(url, token, calls):
 def http_calls(base, token, calls):
     out = []
     for tool, arguments in calls:
-        response = httpx.post(f"{base}/api/v1/tools/{tool}", json=arguments,
+        response = httpx.post(f"{base}/api/v2/tools/{tool}", json=arguments,
                               headers={"Authorization": f"Bearer {token}"}, timeout=30)
         body = response.json()
         assert (response.status_code == 200) == ("result" in body), (tool, response.status_code, body)
@@ -46,7 +46,7 @@ def http_calls(base, token, calls):
     return out
 
 
-def every_http_tool(clock, account, strategy, run):
+def every_http_tool(clock, account, strategy):
     """One call per HTTP tool; successes and refusals both have to match across protocols."""
     calls = [
         ("security_lookup", {"query": "159915"}),
@@ -63,20 +63,20 @@ def every_http_tool(clock, account, strategy, run):
         ("market_watch_set", {"watch_id": "script", "request_id": "w-1",
                               "items": [{"security": "159915", "kinds": ["snapshot", "1m"]}]}),
         ("market_watch_status", {}),
-        ("run_query", {"run_id": run}),
-        ("trade_query", {"run_id": run}),
-        ("instruction_query", {"run_id": run}),
-        ("valuation_query", {"run_id": run, "offline": True}),
-        ("run_performance", {"run_id": run, "offline": True}),
-        ("review_query", {"run_id": run}),
+        ("strategy_query", {"strategy_id": strategy}),
+        ("trade_query", {"strategy_id": strategy}),
+        ("instruction_query", {"strategy_id": strategy}),
+        ("valuation_query", {"strategy_id": strategy, "offline": True}),
+        ("strategy_performance", {"strategy_id": strategy, "offline": True}),
+        ("review_query", {"strategy_id": strategy}),
         ("account_query", {"account_id": account}),
         ("pending_fill_query", {"account_id": account}),
         ("reconciliation_query", {"account_id": account}),
         ("reconciliation_compare", {"account_id": account, "cash": "10000", "positions": []}),
         ("strategy_query", {"strategy_id": strategy}),
         ("event_feed", {"after": 0}),
-        ("run_activity_add", {"run_id": run, "kind": "no_signal", "request_id": "a-1", "summary": "无信号"}),
-        ("instruction_submit", {"run_id": run, "security": "159915", "side": "buy", "request_id": "i-1",
+        ("strategy_activity_add", {"strategy_id": strategy, "kind": "no_signal", "request_id": "a-1", "summary": "无信号"}),
+        ("instruction_submit", {"strategy_id": strategy, "security": "159915", "side": "buy", "request_id": "i-1",
                                 "terms": {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00",
                                           "quantity_min": 10, "quantity_max": 20}}),
         ("instruction_revise", {"instruction_id": 1, "expected_revision": 1, "request_id": "i-2", "reason": "收窄",
@@ -93,9 +93,9 @@ def every_http_tool(clock, account, strategy, run):
 def test_http_and_mcp_return_identical_results_and_errors(service):
     ledger, url = service
     base = url.removesuffix("/mcp")
-    clock, account, strategy, run = setup_run(ledger)
-    token = access.grant(access.load(), "script", READS, runs=[run], accounts=[account], strategies=[strategy])
-    calls = every_http_tool(clock, account, strategy, run)
+    clock, account, strategy = setup_strategy(ledger)
+    token = access.grant(access.load(), "script", READS, strategies=[strategy], accounts=[account])
+    calls = every_http_tool(clock, account, strategy)
     http_calls(base, token, calls)                 # warm caches: first reads report "refreshed"
     over_mcp = mcp_calls(url, token, calls)
     over_http = http_calls(base, token, calls)
@@ -107,49 +107,49 @@ def test_http_and_mcp_return_identical_results_and_errors(service):
 def test_http_serves_reads_and_strategy_decisions_and_keeps_mcp_defences(service):
     ledger, url = service
     base = url.removesuffix("/mcp")
-    clock, account, strategy, run = setup_run(ledger)
-    token = access.grant(access.load(), "writer", ["run_read", "run_record"], runs=[run])
+    clock, account, strategy = setup_strategy(ledger)
+    token = access.grant(access.load(), "writer", ["strategy_read", "strategy_record"], strategies=[strategy])
     auth = {"Authorization": f"Bearer {token}"}
-    catalog = httpx.get(f"{base}/api/v1/tools", headers=auth).json()["tools"]
-    assert {t["name"] for t in catalog} == access.GRANTS["run_read"]
+    catalog = httpx.get(f"{base}/api/v2/tools", headers=auth).json()["tools"]
+    assert {t["name"] for t in catalog} == access.GRANTS["strategy_read"]
     assert all(t["input_schema"]["type"] == "object" and t["description"] for t in catalog)
 
-    write = httpx.post(f"{base}/api/v1/tools/run_activity_add", headers=auth,
-                       json={"run_id": run, "kind": "no_signal", "request_id": "x", "summary": "s"})
+    write = httpx.post(f"{base}/api/v2/tools/strategy_activity_add", headers=auth,
+                       json={"strategy_id": strategy, "kind": "no_signal", "request_id": "x", "summary": "s"})
     assert write.status_code == 404 and write.json()["error"]["code"] == "not_found"
-    activities = httpx.post(f"{base}/api/v1/tools/run_query", headers=auth,
-                            json={"run_id": run, "view": "activities"}).json()["result"]
+    activities = httpx.post(f"{base}/api/v2/tools/strategy_query", headers=auth,
+                            json={"strategy_id": strategy, "view": "activities"}).json()["result"]
     assert not any(a.get("summary") == "s" for a in activities)  # the refused write left nothing
-    denied = httpx.post(f"{base}/api/v1/tools/account_query", headers=auth, json={})
+    denied = httpx.post(f"{base}/api/v2/tools/account_query", headers=auth, json={})
     assert denied.status_code == 403 and denied.json()["error"] == {
         "code": "forbidden", "message": denied.json()["error"]["message"], "retryable": False}
-    typo = httpx.post(f"{base}/api/v1/tools/run_query", headers=auth, json={"run": run})
+    typo = httpx.post(f"{base}/api/v2/tools/strategy_query", headers=auth, json={"run": strategy})
     assert typo.status_code == 400 and "run" in typo.json()["error"]["message"]
-    assert httpx.post(f"{base}/api/v1/tools/run_query", headers=auth, content=b"[1]").status_code == 400
-    assert httpx.post(f"{base}/api/v1/tools/run_query", headers=auth, content=b"{bad").status_code == 400
-    assert httpx.post(f"{base}/api/v1/tools/run_query", json={"run_id": run}).status_code == 401
-    assert httpx.post(f"{base}/api/v1/tools/run_query", json={"run_id": run},
+    assert httpx.post(f"{base}/api/v2/tools/strategy_query", headers=auth, content=b"[1]").status_code == 400
+    assert httpx.post(f"{base}/api/v2/tools/strategy_query", headers=auth, content=b"{bad").status_code == 400
+    assert httpx.post(f"{base}/api/v2/tools/strategy_query", json={"strategy_id": strategy}).status_code == 401
+    assert httpx.post(f"{base}/api/v2/tools/strategy_query", json={"strategy_id": strategy},
                       headers={**auth, "Host": "attacker.example"}).status_code == 403
-    assert httpx.post(f"{base}/api/v1/tools/run_query", json={"run_id": run},
+    assert httpx.post(f"{base}/api/v2/tools/strategy_query", json={"strategy_id": strategy},
                       headers={**auth, "Origin": "http://attacker.example"}).status_code == 403
-    ok = httpx.post(f"{base}/api/v1/tools/run_query", json={"run_id": run}, headers=auth)
-    assert ok.status_code == 200 and ok.json()["result"]["id"] == run
+    ok = httpx.post(f"{base}/api/v2/tools/strategy_query", json={"strategy_id": strategy}, headers=auth)
+    assert ok.status_code == 200 and ok.json()["result"]["identity"]["id"] == strategy
 
     # A strategy script proposes, revises and withdraws instructions over HTTP; recording fills stays MCP.
-    script = {"Authorization": "Bearer " + access.grant(access.load(), "grid", ["run_read", "run_decide"], runs=[run])}
-    names = {t["name"] for t in httpx.get(f"{base}/api/v1/tools", headers=script).json()["tools"]}
-    assert names == access.GRANTS["run_read"] | access.GRANTS["run_decide"]
+    script = {"Authorization": "Bearer " + access.grant(access.load(), "grid", ["strategy_read", "strategy_decide"], strategies=[strategy])}
+    names = {t["name"] for t in httpx.get(f"{base}/api/v2/tools", headers=script).json()["tools"]}
+    assert names == access.GRANTS["strategy_read"] | access.GRANTS["strategy_decide"]
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 10, "quantity_max": 20}
-    cursor = httpx.post(f"{base}/api/v1/tools/event_feed", headers=script, json={}).json()["result"]["next_after"]
-    plan = httpx.post(f"{base}/api/v1/tools/instruction_submit", headers=script,
-                      json={"run_id": run, "security": "159915", "side": "buy", "terms": terms,
+    cursor = httpx.post(f"{base}/api/v2/tools/event_feed", headers=script, json={}).json()["result"]["next_after"]
+    plan = httpx.post(f"{base}/api/v2/tools/instruction_submit", headers=script,
+                      json={"strategy_id": strategy, "security": "159915", "side": "buy", "terms": terms,
                             "request_id": "grid-1", "reason": "跌破网格下沿"})
     assert plan.status_code == 200 and plan.json()["result"]["status"] == "pending"
-    feed = httpx.post(f"{base}/api/v1/tools/event_feed", headers=script, json={"after": cursor}).json()["result"]
+    feed = httpx.post(f"{base}/api/v2/tools/event_feed", headers=script, json={"after": cursor}).json()["result"]
     assert [e["name"] for e in feed["events"]] == ["instruction.submitted"]
     assert feed["events"][0]["source"] == "grid" and "跌破网格下沿" in feed["events"][0]["data"]["text"]
-    fill = httpx.post(f"{base}/api/v1/tools/trade_record", headers=auth,
-                      json={"run_id": run, "security": "159915", "side": "buy", "quantity": 10, "price": "4",
+    fill = httpx.post(f"{base}/api/v2/tools/trade_record", headers=auth,
+                      json={"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 10, "price": "4",
                             "effective_at": clock.at, "request_id": "f", "instruction_id": plan.json()["result"]["id"]})
     assert fill.status_code == 404
 
@@ -175,8 +175,8 @@ def test_rate_limit_applies_to_http_with_a_retryable_error(service):
     access.save(config)
     token = access.grant(access.load(), "loop", ["market_read"])
     auth = {"Authorization": f"Bearer {token}"}
-    codes = [httpx.post(f"{base}/api/v1/tools/data_capabilities", json={}, headers=auth).status_code
+    codes = [httpx.post(f"{base}/api/v2/tools/data_capabilities", json={}, headers=auth).status_code
              for _ in range(3)]
     assert codes == [200, 200, 429]
-    body = httpx.post(f"{base}/api/v1/tools/data_capabilities", json={}, headers=auth).json()
+    body = httpx.post(f"{base}/api/v2/tools/data_capabilities", json={}, headers=auth).json()
     assert body["error"]["code"] == "rate_limited" and body["error"]["retryable"] is True

@@ -29,13 +29,13 @@ def instruction_terms(terms):
     return result
 
 
-def trade_identity(tx, run, source, external_id):
+def trade_identity(tx, strategy, source, external_id):
     if external_id is None:
         return None
     require(isinstance(source, str) and source.strip() and isinstance(external_id, str) and external_id.strip(),
             "external trade ID requires a source")
     return next((row for row in tx.find("trade", external_source=source, external_trade_id=external_id)
-                 if tx.get("run", row["run_id"])["account_id"] == run["account_id"]), None)
+                 if tx.get("strategy", row["strategy_id"])["account_id"] == strategy["account_id"]), None)
 
 
 class InstructionUseCases:
@@ -49,11 +49,16 @@ class InstructionUseCases:
                action=action, recorded_at=now, reason=reason)
 
     @staticmethod
-    def _authorized_at(tx, instruction, revision, run, at, *, fill=False):
-        """An instruction is in force from submission: inside its validity, while the run is active, and until it
+    def _authorized_at(tx, instruction, revision, strategy, at, *, fill=False):
+        """An instruction is in force from submission: inside its validity, while the strategy is active, and until it
         is rejected, cancelled or completed. The person executing it needs no separate approval."""
         terms = revision["terms"]
-        if not terms["valid_from"] <= at < terms["valid_until"] or state_at(tx, run, at) != "active":
+        state = state_at(tx, strategy, at)
+        allowed = state == "active" or (state == "liquidating" and instruction["side"] == "sell")
+        if not terms["valid_from"] <= at < terms["valid_until"] or not allowed:
+            return False
+        if any(e["action"] == "exit_suspend" and e["recorded_at"] <= at
+               for e in tx.find("instruction_event", instruction_revision_id=revision["id"])):
             return False
         # The fill which completes an instruction is recorded at the same moment as its auto_complete.
         return not any(e["action"] in TERMINAL and e["recorded_at"] <= at and
@@ -71,7 +76,7 @@ class InstructionUseCases:
         revisions = tx.find("instruction_revision", instruction_id=instruction["id"])
         revision = next((r for r in reversed(revisions) if r["created_at"] <= now), revisions[0])
         terms = revision["terms"]
-        run = tx.get("run", instruction["run_id"])
+        strategy = tx.get("strategy", instruction["strategy_id"])
         events = sorted((e for e in tx.find("instruction_event", instruction_id=instruction["id"])
                          if e["recorded_at"] <= now), key=lambda e: (e["recorded_at"], e["id"]))
         action = next((e["action"] for e in reversed(events) if e["action"] != "execution_note"), "submit")
@@ -91,15 +96,17 @@ class InstructionUseCases:
                 deviations = []
             if total > used_terms["quantity_max"]:
                 deviations.append("quantity_above_maximum")
-            if not self._authorized_at(tx, instruction, used, run, at, fill=True):
+            if not self._authorized_at(tx, instruction, used, strategy, at, fill=True):
                 deviations.append("execution_outside_authorization")
-            current = version_at(tx, run, at)
+            current = version_at(tx, strategy, at)
             evidence.append({"trade_id": fill["id"], "instruction_revision_id": used["id"],
                              "decision_version_id": used["decision_version_id"],
                              "execution_version_id": current["id"] if current else None,
                              "effective_at": at, "quantity": fill["quantity"], "deviations": deviations})
         status = STATUS.get(action) or ("executing" if total else "pending")
-        if status in OPEN and now >= terms["valid_until"]:
+        if action == "exit_suspend":
+            status = "suspended"
+        if status in OPEN | {"suspended"} and now >= terms["valid_until"]:
             status = "expired"
         progress = ("overfilled" if total > terms["quantity_max"] else "within_target" if total >= terms["quantity_min"]
                     else "partial" if total else "none")
@@ -107,16 +114,16 @@ class InstructionUseCases:
         return {**instruction, "status": status, "revision_record": revision, "fills": evidence,
                 "filled_quantity": total, "remaining_quantity": max(0, terms["quantity_max"] - total),
                 "progress": progress, "completion_needs_review": status == "completed" and total < completion_target,
-                "authorized": status in OPEN and self._authorized_at(tx, instruction, revision, run, now),
+                "authorized": status in OPEN and self._authorized_at(tx, instruction, revision, strategy, now),
                 "events": events}
 
     def _instruction_summary(self, tx, instruction, at):
         view = self._instruction_view(tx, instruction, at)
-        run = tx.get("run", instruction["run_id"])
+        strategy = tx.get("strategy", instruction["strategy_id"])
         instrument = tx.get("instrument", instruction["symbol"])
         revision = view["revision_record"]
-        return {"instruction_id": instruction["id"], "run_id": run["id"], "run_name": run["name"],
-                "strategy_name": tx.get("strategy", run["strategy_id"])["name"], "symbol": instrument["symbol"],
+        return {"instruction_id": instruction["id"], "strategy_id": strategy["id"], "strategy_name": strategy["name"],
+                "symbol": instrument["symbol"],
                 "code": instrument["code"], "security_name": instrument["name"], "side": instruction["side"],
                 "status": view["status"], "terms": revision["terms"], "revision": revision["number"],
                 "reason": revision["reason"], "filled_quantity": view["filled_quantity"],
@@ -126,45 +133,60 @@ class InstructionUseCases:
         summary = self._instruction_summary(tx, instruction, at)
         data = {**summary, "text": events.card(name, summary, reason), **({"reason": reason} if reason else {}),
                 **(extra or {})}
-        return events.emit(tx, name, run_id=instruction["run_id"], instruction_id=instruction["id"], at=at,
+        return events.emit(tx, name, strategy_id=instruction["strategy_id"], instruction_id=instruction["id"], at=at,
                            source=source, data=data)
 
-    def instructions(self, instruction_id=None, *, run_id=None):
+    def instructions(self, instruction_id=None, *, strategy_id=None):
         with self.store.transaction() as tx:
             if instruction_id is not None:
                 instruction = tx.get("instruction", instruction_id)
                 return {**self._instruction_view(tx, instruction, self.now()),
                         "revisions": tx.find("instruction_revision", instruction_id=instruction_id),
                         "notifications": events.deliveries(tx, instruction_id=instruction_id)}
-            if run_id is not None:
-                tx.get("run", run_id)
-            rows = tx.find("instruction", **({"run_id": run_id} if run_id is not None else {}))
+            if strategy_id is not None:
+                tx.get("strategy", strategy_id)
+            rows = tx.find("instruction", **({"strategy_id": strategy_id} if strategy_id is not None else {}))
             return [self._instruction_view(tx, row, self.now()) for row in rows]
 
-    def submit_instruction(self, run_id, security, side, terms, *, reason="", source="human", evidence=None, request_id=None):
-        return recoverable_write(self.store, "instruction.submit", self._submit_instruction, request_id, run_id=run_id,
+    def submit_instruction(self, strategy_id, security, side, terms, *, reason="", source="human", evidence=None, request_id=None):
+        return recoverable_write(self.store, "instruction.submit", self._submit_instruction, request_id, strategy_id=strategy_id,
                                  security=security, side=side, terms=terms, reason=reason, source=source, evidence=evidence)
 
-    def _submit_instruction(self, tx, run_id, security, side, terms, reason, source, evidence):
-        run = tx.get("run", run_id)
+    def _check_exit_order(self, tx, strategy, symbol, side, quantity, at, exclude=None):
+        if strategy["status"] != "liquidating":
+            return
+        require(side == "sell", "liquidation only allows reductions", "ledger_conflict")
+        assets = tx.get("account", strategy["account_id"])["current"]["strategies"][str(strategy["id"])]
+        held = sum(p["quantity"] for p in assets["positions"] if p["symbol"] == symbol)
+        for row in tx.find("instruction", strategy_id=strategy["id"], symbol=symbol, side="sell", status=sorted(OPEN)):
+            if row["id"] != exclude:
+                view = self._instruction_view(tx, row, at)
+                if view["status"] in OPEN:
+                    held -= view["remaining_quantity"]
+        require(quantity > 0, "no remaining quantity; complete or cancel the instruction", "ledger_conflict")
+        require(quantity <= held, "exit quantity exceeds uncommitted holdings", "ledger_conflict")
+
+    def _submit_instruction(self, tx, strategy_id, security, side, terms, reason, source, evidence):
+        strategy = tx.get("strategy", strategy_id)
         now = self.now()
-        require(run["status"] == "active" and run["started_at"] <= now, "instructions require an active run", "ledger_conflict")
+        require(strategy["status"] in {"active", "liquidating"} and strategy["started_at"] <= now, "instructions require an active strategy", "ledger_conflict")
         require(side in {"buy", "sell"}, "side must be buy or sell")
         terms = instruction_terms(terms)
         require(now < terms["valid_until"], "instruction has expired", "ledger_conflict")
         instrument = self._instrument(tx, security, capture=True)
-        instruction = tx.add("instruction", run_id=run_id, symbol=instrument["symbol"], side=side,
+        self._check_exit_order(tx, strategy, instrument["symbol"], side, terms["quantity_max"], now)
+        instruction = tx.add("instruction", strategy_id=strategy_id, symbol=instrument["symbol"], side=side,
                              status="pending", revision=1, created_at=now)
-        revision = self._new_instruction_revision(tx, run, instruction, 1, terms, now, reason, source, evidence)
+        revision = self._new_instruction_revision(tx, strategy, instruction, 1, terms, now, reason, source, evidence)
         self._instruction_event(tx, instruction, revision, "submit", now)
         self._emit_instruction(tx, instruction, "instruction.submitted", now, source)
         return self._instruction_view(tx, instruction, now)
 
     @staticmethod
-    def _new_instruction_revision(tx, run, instruction, revision, terms, now, reason, source, evidence):
+    def _new_instruction_revision(tx, strategy, instruction, revision, terms, now, reason, source, evidence):
         require(isinstance(source, str) and source.strip() and isinstance(reason, str), "invalid instruction source or reason")
         require(evidence is None or isinstance(evidence, dict), "evidence must be an object")
-        version = version_at(tx, run, now)
+        version = version_at(tx, strategy, now)
         return tx.add("instruction_revision", instruction_id=instruction["id"], number=revision, terms=terms,
                       decision_version_id=version["id"] if version else None, created_at=now, reason=reason,
                       source=source, evidence=evidence or {})
@@ -180,7 +202,7 @@ class InstructionUseCases:
         check_revision(instruction, expected_revision)
         revision = self._current_instruction_revision(tx, instruction)
         now = self.now()
-        run = tx.get("run", instruction["run_id"])
+        strategy = tx.get("strategy", instruction["strategy_id"])
         state = self._instruction_view(tx, instruction, now)
         status = state["status"]
         if action == "note":
@@ -189,25 +211,27 @@ class InstructionUseCases:
             updated = tx.update("instruction", instruction_id, revision=instruction["revision"] + 1)
             self._emit_instruction(tx, updated, "instruction.noted", now, source, reason)
             return self._instruction_view(tx, updated, now)
-        require(status in OPEN, "instruction is terminal", "ledger_conflict")
+        require(status in OPEN or status == "suspended", "instruction is terminal", "ledger_conflict")
         if action == "revise":
-            require(run["status"] in {"active", "paused"}, "instruction requires a started run", "ledger_conflict")
+            require(strategy["status"] in {"active", "paused", "liquidating"}, "instruction requires a started strategy", "ledger_conflict")
             terms = instruction_terms(terms)
             require(now < terms["valid_until"], "instruction has expired", "ledger_conflict")
             require(terms["quantity_max"] >= state["filled_quantity"], "maximum is below already filled quantity")
-            if run["status"] == "paused":
+            self._check_exit_order(tx, strategy, instruction["symbol"], instruction["side"],
+                                   terms["quantity_max"] - state["filled_quantity"], now, instruction_id)
+            if strategy["status"] == "paused":
                 prior = revision["terms"]
                 require(terms["quantity_min"] >= prior["quantity_min"] and terms["quantity_max"] <= prior["quantity_max"] and
                         terms["valid_from"] >= prior["valid_from"] and terms["valid_until"] <= prior["valid_until"] and
                         (not prior["price_min"] or terms["price_min"] and Decimal(terms["price_min"]) >= Decimal(prior["price_min"])) and
                         (not prior["price_max"] or terms["price_max"] and Decimal(terms["price_max"]) <= Decimal(prior["price_max"])),
-                        "paused runs may only narrow instruction terms", "ledger_conflict")
-            revision = self._new_instruction_revision(tx, run, instruction, revision["number"] + 1,
+                        "paused strategies may only narrow instruction terms", "ledger_conflict")
+            revision = self._new_instruction_revision(tx, strategy, instruction, revision["number"] + 1,
                                                       terms, now, reason, source, evidence)
-            target = status
+            target = "executing" if state["filled_quantity"] else "pending"
         else:
             # Not doing it is a reply to an untouched instruction; once part is filled, stop with complete or cancel.
-            allowed = {"reject": {"pending"}, "cancel": OPEN, "complete": OPEN}
+            allowed = {"reject": {"pending"}, "cancel": OPEN | {"suspended"}, "complete": OPEN | {"suspended"}}
             require(status in allowed.get(action, ()), "invalid instruction action", "ledger_conflict")
             target = STATUS[action]
             if action == "complete":
@@ -219,7 +243,7 @@ class InstructionUseCases:
         self._emit_instruction(tx, updated, name, now, source, "" if action == "revise" else reason)
         return self._instruction_view(tx, updated, now)
 
-    def _instruction_link(self, tx, run, details, effective_at, instruction_id=None, instruction_revision_id=None):
+    def _instruction_link(self, tx, strategy, details, effective_at, instruction_id=None, instruction_revision_id=None):
         if instruction_id is None and instruction_revision_id is None:
             return None
         if instruction_revision_id is None:
@@ -230,8 +254,8 @@ class InstructionUseCases:
             revision = tx.get("instruction_revision", instruction_revision_id)
             instruction = tx.get("instruction", revision["instruction_id"])
             require(instruction_id is None or instruction_id == instruction["id"], "revision does not match instruction")
-        require((instruction["run_id"], instruction["symbol"], instruction["side"]) ==
-                (run["id"], details["symbol"], details["side"]), "trade does not match instruction run, security and side")
+        require((instruction["strategy_id"], instruction["symbol"], instruction["side"]) ==
+                (strategy["id"], details["symbol"], details["side"]), "trade does not match instruction strategy, security and side")
         return revision["id"]
 
     def _touch_instruction_progress(self, tx, revision_id, at, trade_id=None, *, changed=False, notify=True):
@@ -256,15 +280,15 @@ class InstructionUseCases:
         if completed:
             self._emit_instruction(tx, updated, "instruction.completed", at, self.actor)
 
-    def _instruction_run_state(self, tx, run, status, at):
-        """Pausing a run stops its open instructions and resuming restores them: the person must hear both."""
+    def _instruction_strategy_state(self, tx, strategy, status, at):
+        """Pausing a strategy stops its open instructions and resuming restores them: the person must hear both."""
         name = {"paused": "instruction.suspended", "active": "instruction.resumed"}[status]
-        for row in tx.find("instruction", run_id=run["id"], status=sorted(OPEN)):
+        for row in tx.find("instruction", strategy_id=strategy["id"], status=sorted(OPEN)):
             if self._instruction_view(tx, row, at)["status"] in OPEN:
                 self._emit_instruction(tx, row, name, at, self.actor)
 
     def instruction_deadlines(self, *, lead_seconds=1800):
-        """Write the reminder before an instruction runs out and the notice when it has; each only once.
+        """Write the reminder before an instruction expires and the notice when it has; each only once.
         Called by the service every minute. Returns the events written."""
         now = self.now()
         with self.store.transaction() as tx:
@@ -284,7 +308,7 @@ class InstructionUseCases:
     def _due_deadlines(self, tx, now, lead_seconds):
         cutoff = datetime.fromisoformat(now) + timedelta(seconds=lead_seconds)
         due = []
-        for row in tx.find("instruction", status=sorted(OPEN)):
+        for row in tx.find("instruction", status=sorted(OPEN | {"suspended"})):
             view = self._instruction_view(tx, row, now)
             terms = view["revision_record"]["terms"]
             told = {e["name"] for e in tx.find("event_log", instruction_id=row["id"],
@@ -297,25 +321,25 @@ class InstructionUseCases:
                 due.append((row["id"], "instruction.expiring"))
         return due
 
-    def events(self, *, after=None, runs=None, names=None, limit=100):
+    def events(self, *, after=None, strategies=None, names=None, limit=100):
         with self.store.transaction() as tx:
-            return events.read(tx, after=after, runs=runs, names=names, limit=limit)
+            return events.read(tx, after=after, strategies=strategies, names=names, limit=limit)
 
-    def _close_instructions(self, tx, run, at, cancel):
-        pending = [fact for fact in tx.find("trade_fact", candidate_run_id=run["id"])
+    def _close_instructions(self, tx, strategy, at, cancel):
+        pending = [fact for fact in tx.find("trade_fact", candidate_strategy_id=strategy["id"])
                    if fact["resolved_trade_id"] is None]
         require(not pending, "resolve pending trade facts before closing", "ledger_conflict")
         cancelled = []
-        for row in tx.find("instruction", run_id=run["id"]):
+        for row in tx.find("instruction", strategy_id=strategy["id"]):
             events = tx.find("instruction_event", instruction_id=row["id"])
             require(not any(event["recorded_at"] > at for event in events),
                     "close precedes an instruction event", "ledger_conflict")
             revision = self._current_instruction_revision(tx, row)
-            if row["status"] not in OPEN or revision["terms"]["valid_until"] <= at:
+            if row["status"] not in OPEN | {"suspended"} or revision["terms"]["valid_until"] <= at:
                 continue
             require(cancel, "close or explicitly cancel open instructions before closing", "ledger_conflict")
-            self._instruction_event(tx, row, revision, "cancel", at, "run closed")
+            self._instruction_event(tx, row, revision, "cancel", at, "strategy closed")
             updated = tx.update("instruction", row["id"], status="cancelled", revision=row["revision"] + 1)
-            self._emit_instruction(tx, updated, "instruction.cancelled", at, self.actor, "实践结束")
+            self._emit_instruction(tx, updated, "instruction.cancelled", at, self.actor, "策略结束")
             cancelled.append(row["id"])
         return cancelled

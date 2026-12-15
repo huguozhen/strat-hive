@@ -298,7 +298,7 @@ class MarketTools:
         return market.data.close_prices(market.tradable(securities), session_date)
 
     def market_watch_set(self, watch_id: str, items: list[dict], request_id: str, expires_at: str | None = None,
-                         expected_revision: int | None = None, run_id: int | None = None):
+                         expected_revision: int | None = None, strategy_id: int | None = None):
         """Create, replace or (with items=[]) release one of your watch lists. items: [{security, kinds:
         ["snapshot", "1m"]}]. Defaults to expiring at today's close; pass expected_revision to replace.
         A known native subscription denial rejects a new write. Query errors do not establish subscription access.
@@ -306,10 +306,10 @@ class MarketTools:
         registration only: inspect market_watch_status for source permission_denied or source_error."""
         market = self._market()
         require(market.watches is not None, "watches are not enabled on this service", "source_unavailable")
-        if run_id is not None:
-            require(self.ledger, "this deployment serves market data only; omit run_id", "ledger_unavailable")
+        if strategy_id is not None:
+            require(self.ledger, "this deployment serves market data only; omit strategy_id", "ledger_unavailable")
             with self.app.store.transaction() as tx:
-                self.principal.run(tx, run_id)
+                self.principal.strategy(tx, strategy_id)
         require(isinstance(items, list), "items must be a list")
         resolved = []
         for item in items:
@@ -330,7 +330,7 @@ class MarketTools:
         return market.watches.set(self.principal.name, watch_id, resolved, request_id=request_id,
                                   now=now, expires_at=expires_at,
                                   default_expires_at=close.isoformat() if close is not None else None,
-                                  expected_revision=expected_revision, run_id=run_id, validate=validate_access)
+                                  expected_revision=expected_revision, strategy_id=strategy_id, validate=validate_access)
 
     def market_watch_status(self, watch_id: str | None = None):
         """Live watches with first-frame time, minute coverage and explicit source errors per item/kind.
