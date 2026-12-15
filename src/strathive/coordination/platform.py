@@ -20,6 +20,12 @@ from strathive.remote.feishu import api_base
 FREE_TALK = {"requireMention": False}
 
 
+def group_name(sid, title):
+    """Default Feishu group name for a managed strategy; only used when the group is created."""
+    title = " ".join(str(title or "").split())[:24]
+    return f"策略#{sid} · {title}" if title else f"策略#{sid}"
+
+
 def manager_name(sid, title):
     """Display name only; the agent ID stays sh-<instance hash>-<sid> so renames never move sessions."""
     title = " ".join(str(title or "").split())[:24]
@@ -198,7 +204,7 @@ class Platform:
             require(chat.startswith("oc_"), "verify unknown Feishu creation outcome", "group_uncertain")
             return chat
         atomic(pending, "pending")
-        chat = self.feishu.create(f"StratHive · #{sid} {title[:24]}", self.feishu.app_id + agent)
+        chat = self.feishu.create(group_name(sid, title), self.feishu.app_id + agent)
         atomic(pending, chat)
         return chat
 

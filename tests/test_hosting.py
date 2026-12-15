@@ -21,6 +21,7 @@ class FakeFeishu:
 
     def create(self, title, key):
         assert key not in self.groups
+        self.titles = getattr(self, "titles", []) + [title]
         self.groups[key] = f"oc_{len(self.groups)}"
         return self.groups[key]
 
@@ -139,6 +140,7 @@ def test_manager_display_name_and_optional_free_talk(host, ledger):
     cfg = lambda: json.loads(p.config_path.read_text())
     title = ledger.strategies(sid)["name"]
     assert cfg()["agents"]["entries"][agent]["name"] == f"投资经理 · {title}（#{sid}）"
+    assert p.feishu.titles == [f"策略#{sid} · {title}"]
     assert agent.startswith("sh-") and "groups" not in cfg()["channels"]["feishu"]
     assert host.set_mention(sid, False)["step"] == "ready"
     channel = cfg()["channels"]["feishu"]
