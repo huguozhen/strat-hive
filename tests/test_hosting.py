@@ -72,33 +72,37 @@ def test_recover_group_without_duplicate_and_reconcile_lifecycle(host, ledger, t
     clock, account, sid = setup_strategy(ledger)
     p = host.platform
     p.offline = True
-    result = host.register(sid, "managed", interval=300, report="20:00")
-    assert result["step"] == "session" and result["error"] == "TimeoutError" and not p.jobs
+    result = host.register(sid, "managed")
+    assert result["step"] == "session" and result["error"] == "TimeoutError"
     p.offline = False
     host = Coordinator(Registry(tmp_path / "host.db", "test"), host.call, p)
     assert host.sync(sid)["step"] == "ready"
     assert host.route(sid) in p.sessions
-    assert set(host.sync(sid)["jobs"]) == {"check", "report"}
-    assert p.added == 2 and len(p.feishu.groups) == 1
-    assert ledger.assess_strategy(sid)["monitoring_policy"]["configuration"]["interval_seconds"] == 300
+    assert len(p.feishu.groups) == 1 and p.added == 0  # StratHive schedules nothing itself
     name = host.registry.name(sid)
     credential = p.token_file(name).read_text().strip()
     assert access.authenticate(access.load(), credential).strategies == {sid}
-    ledger.transition(sid, "paused")
-    assert set(host.sync(sid)["jobs"]) == {"report"}
-    ledger.transition(sid, "active")
-    assert set(host.sync(sid)["jobs"]) == {"report", "check"}
-    host.call("strategy_liquidate", dict(strategy_id=sid, expected_revision=ledger.strategies(sid)["revision"],
-                                          reason="exit", request_id="exit"))
-    assert set(host.sync(sid)["jobs"]) == {"exit", "report"}
-    with pytest.raises(LedgerError):
-        ledger.transition(sid, "active")
     ledger.close_strategy(sid, clock.advance())
     assert host.sync(sid)["step"] == "archived"
-    assert not p.jobs and not p.token_file(name).exists()
+    assert not p.token_file(name).exists()
     assert access.authenticate(access.load(), credential) is None
     with pytest.raises(LedgerError):
         host.route(sid)
+
+
+def test_upgrade_removes_old_schedules_and_keeps_the_managers_own(host, ledger):
+    clock, account, sid = setup_strategy(ledger)
+    p = host.platform
+    agent = host.registry.name(sid)
+    p.jobs.update({"1": dict(id="1", name=f"strathive.{agent}.check.abc", enabled=True, agentId=agent),
+                   "2": dict(id="2", name="盘中看盘", enabled=True, agentId=agent)})
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(host.registry.path)) as db, db:  # an assignment saved by 0.5.1
+        db.execute("INSERT INTO assignment VALUES(?,?,?)", ("test", sid, json.dumps(dict(
+            strategy=sid, mode="managed", interval=300, report="20:00", jobs={"check": "1"}, step="ready"))))
+    assert host.sync(sid)["step"] == "ready"
+    assert set(p.jobs) == {"2"}
 
 
 def test_external_and_handoff(host, ledger):
@@ -109,7 +113,7 @@ def test_external_and_handoff(host, ledger):
     with pytest.raises(LedgerError):
         host.route(a)
     before = p.token_file(host.registry.name(a)).read_text().strip()
-    assert host.register(b, "managed", interval=300)["step"] == "ready"
+    assert host.register(b, "managed")["step"] == "ready"
     assert not p.jobs
     with pytest.raises(LedgerError):
         host.register(a, "managed")
@@ -162,3 +166,59 @@ def test_foreign_group_override_still_blocks_binding(host, ledger):
     cfg["channels"]["feishu"]["groups"] = {chat: {"requireMention": False, "allowFrom": ["someone"]}}
     host.platform.config_path.write_text(json.dumps(cfg))
     assert host.sync(sid)["step"] == "route"
+
+
+def test_install_sets_ownership_and_named_account_bindings(ledger, tmp_path):
+    """Issues #40 and #41 on a profile with one agent and a named Feishu account."""
+    path = tmp_path / "openclaw.json"
+    path.write_text(json.dumps(dict(agents={"entries": {"main": {"workspace": str(tmp_path / "main")}}},
+        tools={}, channels={"telegram": {"enabled": True}, "feishu": dict(
+            defaultAccount="main", accounts={"main": {"appId": "x", "groupAllowFrom": []}},
+            allowFrom=["owner"], groupSenderAllowFrom=["owner"], dmPolicy="allowlist", groupPolicy="allowlist")})))
+    p = TestPlatformAdapter(dict(openclaw_config=str(path), skills="skills", port=8644, desk="oc_desk",
+                                 issue_credentials=True), tmp_path, FakeFeishu())
+    p.jobs, p.sessions, p.offline, p.added = {}, {}, False, 0
+    p.install()
+    cfg = json.loads(path.read_text())
+    assert cfg["agents"]["ownership"] == "explicit"
+    desk = [b for b in cfg["bindings"] if b["agentId"] == "instruction"]
+    assert [b["match"]["accountId"] for b in desk] == ["main"]
+    assert cfg["channels"]["feishu"]["accounts"]["main"]["groupAllowFrom"] == ["oc_desk"]
+    assert {"agentId": "main", "match": {"channel": "telegram", "accountId": "*"}} in cfg["bindings"]
+    # An old binding without accountId is replaced, not duplicated.
+    cfg["bindings"] = [dict(b, match={k: v for k, v in b["match"].items() if k != "accountId"})
+                       if b["agentId"] == "instruction" else b for b in cfg["bindings"]]
+    path.write_text(json.dumps(cfg))
+    p.install()
+    desk = [b for b in json.loads(path.read_text())["bindings"] if b["agentId"] == "instruction"]
+    assert [b["match"].get("accountId") for b in desk] == ["main"]
+    assert p.account() == "main"
+
+
+def test_manager_entry_keeps_owner_fields_and_tool_levels(host, ledger):
+    """Issues #43 and #45: sync merges into the entry; full managers keep native tools."""
+    clock, account, sid = setup_strategy(ledger)
+    p = host.platform
+    assert host.register(sid, "managed")["step"] == "ready"
+    agent = host.registry.name(sid)
+    read = lambda: json.loads(p.config_path.read_text())
+    entry = read()["agents"]["entries"][agent]
+    assert entry["tools"]["profile"] == "full" and "strathive_call" in entry["tools"]["alsoAllow"]
+    cfg = read()
+    cfg["agents"]["entries"][agent].update(model={"primary": "anthropic/claude-sonnet-5-5"},
+                                           agentRuntime={"id": "claude-cli"}, name="老王", identity={"emoji": "x"})
+    p.config_path.write_text(json.dumps(cfg))
+    notes = p.root / "workspaces" / agent / "AGENTS.md"
+    notes.write_text(notes.read_text() + "\n我的回测放在 backtests/。\n")
+    host.sync(sid)
+    entry = read()["agents"]["entries"][agent]
+    assert entry["model"] == {"primary": "anthropic/claude-sonnet-5-5"} and entry["agentRuntime"] == {"id": "claude-cli"}
+    assert entry["name"] == "老王" and entry["identity"] == {"emoji": "x"}
+    text = notes.read_text()
+    assert "我的回测放在 backtests/" in text and "执行命令" in text and text.count("strathive:begin") == 1
+    # A 0.5.0 manager cut down to the minimal profile gets full tools back.
+    cfg = read()
+    cfg["agents"]["entries"][agent]["tools"]["profile"] = "minimal"
+    p.config_path.write_text(json.dumps(cfg))
+    host.sync(sid)
+    assert read()["agents"]["entries"][agent]["tools"]["profile"] == "full"

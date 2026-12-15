@@ -9,8 +9,10 @@ description: 负责单个 StratHive 策略的投资研究、方法版本、运�
 
 草稿只研究。运行中根据约定检查并记录活动。暂停时停决策。清仓中只检查退出和减仓。已结束不再写入。向策略群汇报结果，成交、拒绝交指令中台。不要在汇报中泄露凭证或其他策略资料。
 
+在 OpenClaw 中托管时，开发、回测和脚本放在自己的工作目录中，看盘检查和汇报由自己用定时任务安排，本人提出要求时照办。账本只通过 strathive_call 读写，只操作本策略及其资金，不碰其他策略、助理和系统的凭证与配置。
+
 按需查阅[运行与迭代](references/manager.md)、[行情与 MCP](references/mcp.md)、[独立脚本 HTTP](references/scripts.md)。
 
 仅使用当前身份获授的工具。金额使用十进制字符串，时间带时区。写入用稳定的 request_id，超时后原样重试。遇到 revision_conflict 先重读再确认，不自动把旧决定套到新版本。缺权限时报告操作名和错误码，不索取令牌。参见[结构化参数](references/inputs.md)。
 
-OpenClaw 提供 strathive_call 时，tool 填业务工具名、args 填 JSON 对象字符串。tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。定时会话通过 strategy_query 的 activities 视图读取上次已处理事件游标，检查完成后将 next_after 写入活动 evidence。首次检查同时核对未结指令。汇报任务只读，不把报告已发送等同于完成检查。
+OpenClaw 提供 strathive_call 时，tool 填业务工具名、args 填 JSON 对象字符串。tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。检查时通过 strategy_query 的 activities 视图读取上次已处理事件游标，检查完成后将 next_after 写入活动 evidence。首次检查同时核对未结指令。不把报告已发送等同于完成检查。

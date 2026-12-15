@@ -109,8 +109,7 @@ class Bridge:
                 return self.host.set_mention(payload["strategy"], payload.get("require_mention"))
             if op == "register":
                 # A remote request cannot switch an existing manager or select an arbitrary chat.
-                result = self.host.register(payload["strategy"], payload["mode"],
-                                            interval=payload.get("interval"), report=payload.get("report"))
+                result = self.host.register(payload["strategy"], payload["mode"])
                 if result["error"]:
                     self.wake.set()
                 return result
@@ -133,16 +132,9 @@ class Bridge:
         tool = payload["tool"]
         require(tool == "tools/list" or tool in access.Principal(agent, frozenset(access.ROLES["strategy"])).tools,
                 "manager grant required", "forbidden")
-        cron = re.fullmatch(rf"agent:{agent}:cron:([^:]+)(?::run:[^:]+)?", session)
-        if cron:
-            kind = next((k for k, job in item.jobs.items() if job == cron[1]), None)
-            current = self.host.call("strategy_query", {"strategy_id": item.strategy})["identity"]["status"]
-            require(kind and current == item.status and kind in item.schedules(), "stale schedule", "forbidden")
-            if kind == "report":
-                require(tool == "tools/list" or tool in access.GRANTS["strategy_read"] | access.GRANTS["market_read"],
-                        "report is read-only", "forbidden")
-        else:
-            require(session == self.host.route(item.strategy), "wrong group", "forbidden")
+        # Its group, and any session it runs for itself, such as checks it scheduled.
+        require(session == self.host.route(item.strategy) or session.startswith(f"agent:{agent}:cron:"),
+                "wrong session", "forbidden")
         return mcp_client(self.url, self.platform.token_file(agent))(tool, payload["args"])
 
 

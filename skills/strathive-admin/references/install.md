@@ -95,6 +95,8 @@ strathive remote service status
 2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取本人私聊和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。若要在投资经理群里免 @ 对话，还需开通接收群内全部消息的权限（敏感权限，通常要管理员审批），默认不需要。
 3. 用户自己建一个私有群，作为"指令中台"。群里只有用户本人和这个机器人。
 
+4. 本机已有 Hermes 或其他接收推送的服务时，先确认端口：`ss -ltnp | grep -E ':8644\b'`。8644 被占用时，为协调进程另选一个空闲端口，下文的 `port` 和推送地址一起改。不要为了腾端口停掉别的服务。
+
 由你查出两个编号，请用户确认：
 
 ```sh
@@ -161,21 +163,33 @@ openclaw gateway restart
 
 每条未结束的策略需要用户选定一种方式：
 
-- **托管（managed）**：由 OpenClaw 投资经理负责，自动建一个只有用户和机器人的私有群。可设检查间隔（秒）和每日汇报时间。
+- **托管（managed）**：由 OpenClaw 投资经理负责，自动建一个只有用户和机器人的私有群。
 - **外部（external）**：由其他平台的投资经理负责，只签发单策略凭证。凭证文件为 `$D/credentials/<Agent 名>.token`，由用户转交给该平台。
 - **暂不安排**：不做任何操作。
 
 在协调服务启动之前登记，或者先停止服务（`systemctl --user stop strathive-bridge`）再登记：
 
 ```sh
-strathive-bridge register --config "$D/config.json" --strategy 5 --mode managed --interval 3600 --report 20:00
+strathive-bridge register --config "$D/config.json" --strategy 5 --mode managed
 strathive-bridge register --config "$D/config.json" --strategy 8 --mode external
 strathive-bridge status --config "$D/config.json"
 ```
 
+### 投资经理
+
+托管经理是功能完备的 Agent，在自己的工作目录 `$D/workspaces/<Agent 名>/` 中读写文件、执行命令、联网检索、使用 Skill，自己安排看盘和汇报的定时任务。StratHive 不替它安排检查或汇报，用户需要时直接在群里告诉经理，或让助理转告。业务边界写在经理的 `AGENTS.md` 和 Skill 中：只操作本策略及其资金，账本只通过 `strathive_call` 读写。经理所用的 Agent 自带成熟的沙箱能力时，可以按需开启，没有不强求。
+
+协调进程只维护经理条目中的工作目录、业务工具和默认显示名，以及 `AGENTS.md` 中 `strathive:begin` 到 `strathive:end` 之间的内容。用户为某个经理单独设置的模型、运行时（例如 `claude-cli`）、身份和自定义名称都会保留。
+
+**经理使用 Claude Code（`claude-cli` 运行时）时**，OpenClaw 启动 `claude` 时不读取用户的 `~/.claude/settings.json`，那里的登录令牌不会生效，经理会报 `Not logged in`。需要为该经理登记 OpenClaw 的 Anthropic 认证：
+
+1. 请用户停止网关：`openclaw gateway stop`。这条命令要求网关离线。
+2. 请用户在自己的终端执行 `openclaw models auth paste-token --provider anthropic --agent <Agent 名> --profile-id anthropic:claude-oauth`，按提示粘贴令牌。令牌不要发到对话里。
+3. 启动网关：`openclaw gateway start`。然后在该经理群里发一条消息，确认它能回复。
+
 经理群默认需要 @ 机器人。用户要求免 @ 时执行 `strathive-bridge mention --config "$D/config.json" --strategy 5 --require-mention off`，恢复用 `on`；协调服务运行时会报 `busy`，改由助理在飞书私聊中用 `strathive_host` 的 `mention` 设置。`check` 的 `openclaw.agents` 会列出免 @ 的群。
 
-重复执行不会重复建群、签发凭证或创建定时任务，只补缺失的部分。`step` 停在 `group` 且报 `group_uncertain` 时，表示建群结果未知。请用户在飞书中查看是否已有这个群：有的话用 `bind --chat oc_…` 绑定，没有的话再重试。服务运行后，助理在飞书私聊中也可以用 `strathive_host` 登记。
+重复执行不会重复建群或签发凭证，只补缺失的部分。`step` 停在 `group` 且报 `group_uncertain` 时，表示建群结果未知。请用户在飞书中查看是否已有这个群：有的话用 `bind --chat oc_…` 绑定，没有的话再重试。服务运行后，助理在飞书私聊中也可以用 `strathive_host` 登记。
 
 ### 启动
 
@@ -204,11 +218,11 @@ strathive-bridge check --config "$D/config.json"
 |---|---|
 | `file.*` | 文件缺失或权限过宽。用 `chmod 600` 修正，不要查看文件内容 |
 | `feishu.credentials` | 见上文 `feishu.env` 的说明 |
-| `openclaw.validate`、`openclaw.plugin`、`openclaw.agents` | 重新执行 `install --dry-run` 查看差异。`stale_paths` 列出旧版本插件路径，需请用户确认后移除 |
+| `openclaw.validate`、`openclaw.plugin`、`openclaw.agents` | 重新执行 `install --dry-run` 查看差异。`stale_paths` 列出旧版本插件路径，需请用户确认后移除。`wrong_account` 列出没有指明飞书账号的群绑定，这些群的消息会被主 Agent 接走；`ownership` 表示多 Agent 配置缺少归属规则，OpenClaw 会拒绝加载。这两种情况重新执行 `install` 即可修正，经理群在下一轮同步时修正 |
 | `mcp.assistant`、`mcp.instruction` | 业务服务未运行或凭证角色不对。用 `remote status`、`remote agent list` 核对 |
-| `notify.subscription`、`notify.single_receiver` | 指令推送必须有且只有一个接收端，地址为本机 8644 端口 |
+| `notify.subscription`、`notify.single_receiver` | 指令推送必须有且只有一个接收端，地址为本机协调进程的端口 |
 | `hosting.assignments` | `failing` 列出失败的策略和步骤，按上一节重试 |
-| `openclaw.cron` | `orphans`、`duplicates` 和 `unmanaged_mentions` 都必须为空，否则会重复调度。请用户确认后用 `openclaw cron rm ID` 删除旧任务 |
+| `openclaw.cron` | `leftovers` 列出 0.5.0、0.5.1 由 StratHive 建的检查和汇报任务。协调进程运行时会自动删除，仍有残留说明对应策略同步失败，见 `hosting.assignments` |
 | `coordinator.single` | 协调进程未运行 |
 | `coordinator.service`、`strathive.service` | 警告：服务未启用自动运行 |
 | `openclaw.main_tools` | 警告：助理仍能执行本机命令，见下节 |

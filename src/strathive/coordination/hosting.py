@@ -1,6 +1,6 @@
 """Desired hosting state. Only strategy IDs cross the business/platform boundary."""
 from contextlib import closing
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -16,10 +16,7 @@ from strathive.core.rules import require
 class Assignment:
     strategy: int
     mode: str
-    interval: int | None = None
-    report: str | None = None
     chat: str | None = None
-    jobs: dict = field(default_factory=dict)
     status: str = ""
     step: str = "registered"
     error: str = ""
@@ -28,13 +25,10 @@ class Assignment:
     # False lets the owner talk in the manager's group without @. Needs the Feishu "all group messages" scope.
     mention: bool = True
 
-    def schedules(self):
-        jobs = {}
-        if self.status in {"active", "liquidating"} and self.interval:
-            jobs["exit" if self.status == "liquidating" else "check"] = self.interval
-        if self.status != "closed" and self.report:
-            jobs["report"] = self.report
-        return jobs
+    @classmethod
+    def load(cls, state):
+        # 0.5.0 and 0.5.1 also stored check/report schedules; managers now arrange their own.
+        return cls(**{k: v for k, v in json.loads(state).items() if k in cls.__dataclass_fields__})
 
 
 class Registry:
@@ -55,7 +49,7 @@ class Registry:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT state FROM assignment WHERE instance=? AND strategy=?",
                              (self.instance, sid)).fetchone()
-        return Assignment(**json.loads(row[0])) if row else None
+        return Assignment.load(row[0]) if row else None
 
     def save(self, item):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -64,7 +58,7 @@ class Registry:
 
     def all(self):
         with closing(sqlite3.connect(self.path)) as db:
-            return [Assignment(**json.loads(s)) for s, in db.execute(
+            return [Assignment.load(s) for s, in db.execute(
                 "SELECT state FROM assignment WHERE instance=? ORDER BY strategy", (self.instance,))]
 
 
@@ -72,12 +66,10 @@ class Coordinator:
     def __init__(self, registry, assistant, platform):
         self.registry, self.call, self.platform = registry, assistant, platform
 
-    def register(self, strategy, mode, *, interval=None, report=None, chat=None, transfer=False):
+    def register(self, strategy, mode, *, chat=None, transfer=False):
         require(type(strategy) is int and strategy > 0, "positive strategy ID required")
         require(mode in {"managed", "external"}, "choose managed or external")
-        require(interval is None or type(interval) is int and 60 <= interval < 10**9, "invalid interval")
-        require(report is None or re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", report), "expected HH:MM")
-        require(mode == "managed" or not (report or chat), "external agents manage their own channel and schedule")
+        require(mode == "managed" or not chat, "external agents manage their own channel")
         require(not chat or re.fullmatch(r"oc_[A-Za-z0-9]+", chat), "invalid group ID")
         with self.registry.lock:
             current = self.call("strategy_query", {"strategy_id": strategy})["identity"]
@@ -97,7 +89,6 @@ class Coordinator:
             item.chat = chat or item.chat
             require(not item.chat or not any(x.chat == item.chat and x.strategy != strategy
                                               for x in self.registry.all()), "group already claimed")
-            item.interval, item.report = interval, report
             item.step = "registered"
             self.registry.save(item)
             return self.sync(strategy)
@@ -116,26 +107,8 @@ class Coordinator:
         name = self.registry.name(item.strategy)
         self.platform.revoke(name, item.strategy)
         if item.mode == "managed":
-            self.platform.schedule(name, item.chat, {})
+            self.platform.clear_jobs(name)
             self.platform.detach(name, item.chat)
-        item.jobs = {}
-
-    def _monitor(self, item, detail):
-        policy = detail["monitoring"].get("monitoring_policy") or {}
-        existing = policy.get("configuration", {})
-        if not item.interval and existing.get("mode") != "external":
-            return
-        mode = "external" if item.interval else "off"
-        config = dict(existing, mode=mode)
-        if item.interval:
-            config["interval_seconds"] = item.interval
-        else:
-            config.pop("interval_seconds", None)
-        if config != existing:
-            revision = policy.get("revision", 0)
-            self.call("strategy_monitoring_configure", dict(strategy_id=item.strategy, configuration=config,
-                      expected_policy_revision=revision,
-                      request_id=f"policy-{self.registry.name(item.strategy)}-{revision}-{item.interval}"))
 
     def sync(self, sid):
         with self.registry.lock:
@@ -172,16 +145,12 @@ class Coordinator:
                                            mention=item.mention)
                         item.step = "session"
                         self.platform.session(agent, item.chat)
-                        item.step = "schedule"
-                        item.jobs = self.platform.schedule(agent, item.chat, item.schedules())
-                    item.step = "monitor"
-                    self._monitor(item, detail)
+                        # Check and report jobs StratHive created before 0.5.2; managers schedule their own now.
+                        item.step = "cleanup"
+                        self.platform.clear_jobs(agent)
                     item.step = "ready"
             except Exception as exc:
                 item.error = getattr(exc, "code", type(exc).__name__)
-                if item.mode == "managed" and item.step == "credential" and item.jobs:
-                    self.platform.schedule(agent, item.chat, {})
-                    item.jobs = {}
             finally:
                 item.checked = int(time.time())
                 self.registry.save(item)
