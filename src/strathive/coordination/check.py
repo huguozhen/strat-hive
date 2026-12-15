@@ -9,6 +9,7 @@ import sys
 from urllib.parse import urlsplit
 
 from strathive import schedule
+from strathive.core.rules import require
 from strathive.remote import access, notify
 from .hosting import Registry
 from .platform import feishu_credentials, openclaw_command
@@ -105,7 +106,17 @@ def _agents(cfg, root, oc):
     ok = ("main" in entries and desk.get("workspace") == str(root / "workspaces" / "instruction")
           and [b["agentId"] for b in bound] == ["instruction"] and channel.get("allowFrom") == [cfg["owner"]]
           and channel.get("groupSenderAllowFrom") == [cfg["owner"]] and channel.get("requireMention") is True)
-    return ok, {"agents": sorted(entries), "desk_bindings": len(bound)}
+    # Groups where the owner may talk without @: only manager groups, never the desk.
+    routes = {b["match"]["peer"]["id"]: b["agentId"] for b in oc.get("bindings", [])
+              if b.get("match", {}).get("channel") == "feishu" and (b["match"].get("peer") or {}).get("kind") == "group"}
+    free = sorted(chat for chat, value in (channel.get("groups") or {}).items()
+                  if isinstance(value, dict) and value.get("requireMention") is False)
+    ok = ok and all(chat != cfg["desk"] and routes.get(chat, "").startswith("sh-") for chat in free)
+    detail = {"agents": sorted(entries), "desk_bindings": len(bound)}
+    if free:
+        detail["free_talk"] = {chat: routes.get(chat) for chat in free}
+        detail["hint"] = "免 @ 需要飞书应用已开通接收群内全部消息的权限"
+    return ok, detail
 
 
 def _main_tools(oc):
@@ -190,6 +201,12 @@ def _unit(name):
     return state.get("ActiveState") == "active" and state.get("UnitFileState") == "enabled", state
 
 
+def environment_file(path):
+    path = str(path)
+    require(os.path.isabs(path) and "\n" not in path, "EnvironmentFile needs an absolute single-line path")
+    return path.replace("%", "%%")
+
+
 def register_service(config, cfg):
     """Write the user unit; enabling stays an explicit `systemctl --user enable --now strathive-bridge`."""
     root = config.parent
@@ -203,7 +220,8 @@ def register_service(config, cfg):
              f"Environment={schedule.systemd_quote('PATH=' + path)}", "UMask=0077", "Restart=on-failure",
              "RestartSec=10", "TimeoutStopSec=90"]
     if (root / "feishu.env").exists():
-        lines.append(f"EnvironmentFile={quote(root / 'feishu.env')}")
+        # EnvironmentFile= takes a bare absolute path; quotes make systemd ignore it (issue #38).
+        lines.append(f"EnvironmentFile={environment_file(root / 'feishu.env')}")
     for name in schedule.XDG:
         if name in os.environ:
             lines.append(f"Environment={schedule.systemd_quote(f'{name}={os.environ[name]}')}")

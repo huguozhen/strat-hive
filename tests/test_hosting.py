@@ -129,3 +129,34 @@ def test_operator_revocation_stays_revoked(host, ledger):
     host.platform.token_file(host.registry.name(sid)).unlink()
     assert host.sync(sid)["error"] == "credential_revoked"
     assert not access.load()["agents"]
+
+
+def test_manager_display_name_and_optional_free_talk(host, ledger):
+    clock, account, sid = setup_strategy(ledger)
+    p = host.platform
+    assert host.register(sid, "managed")["step"] == "ready"
+    agent, chat = host.registry.name(sid), host.registry.get(sid).chat
+    cfg = lambda: json.loads(p.config_path.read_text())
+    title = ledger.strategies(sid)["name"]
+    assert cfg()["agents"]["entries"][agent]["name"] == f"投资经理 · {title}（#{sid}）"
+    assert agent.startswith("sh-") and "groups" not in cfg()["channels"]["feishu"]
+    assert host.set_mention(sid, False)["step"] == "ready"
+    channel = cfg()["channels"]["feishu"]
+    assert channel["groups"] == {chat: {"requireMention": False}} and channel["requireMention"] is True
+    assert host.sync(sid)["mention"] is False
+    assert host.set_mention(sid, True)["step"] == "ready" and "groups" not in cfg()["channels"]["feishu"]
+    host.set_mention(sid, False)
+    ledger.close_strategy(sid, clock.advance())
+    assert host.sync(sid)["step"] == "archived" and "groups" not in cfg()["channels"]["feishu"]
+    with pytest.raises(LedgerError):
+        host.set_mention(sid, "off")
+
+
+def test_foreign_group_override_still_blocks_binding(host, ledger):
+    clock, account, sid = setup_strategy(ledger)
+    assert host.register(sid, "managed")["step"] == "ready"
+    chat = host.registry.get(sid).chat
+    cfg = json.loads(host.platform.config_path.read_text())
+    cfg["channels"]["feishu"]["groups"] = {chat: {"requireMention": False, "allowFrom": ["someone"]}}
+    host.platform.config_path.write_text(json.dumps(cfg))
+    assert host.sync(sid)["step"] == "route"

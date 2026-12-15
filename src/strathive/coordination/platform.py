@@ -17,6 +17,15 @@ from strathive.remote import access
 from strathive.remote.feishu import api_base
 
 
+FREE_TALK = {"requireMention": False}
+
+
+def manager_name(sid, title):
+    """Display name only; the agent ID stays sh-<instance hash>-<sid> so renames never move sessions."""
+    title = " ".join(str(title or "").split())[:24]
+    return f"投资经理 · {title}（#{sid}）" if title else f"投资经理 #{sid}"
+
+
 def atomic(path, text):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
@@ -317,21 +326,29 @@ class Platform:
         if binding not in cfg["bindings"]:
             cfg["bindings"].insert(0, binding)
 
-    def bind(self, agent, chat):
+    def bind(self, agent, chat, *, sid, title, mention=True):
         require(chat != self.cfg["desk"], "reserved group")
         original = self.config_path.read_text()
         cfg = json.loads(original)
         channel = cfg["channels"]["feishu"]
+        # The only per-group override StratHive accepts is its own mention switch.
         require(channel.get("groupPolicy") == "allowlist" and channel.get("groupSenderAllowFrom") == [self.feishu.owner]
-                and not channel.get("groups", {}).get(chat), "verify group access")
+                and channel.get("groups", {}).get(chat) in (None, FREE_TALK), "verify group access")
         entries = cfg["agents"]["entries"]
         workspace = str(self.root / "workspaces" / agent)
         require(agent not in entries or entries[agent]["workspace"] == workspace, "agent collision")
         self.feishu.verify(chat)
-        entries[agent] = dict(name="投资经理 " + agent, workspace=workspace,
+        entries[agent] = dict(name=manager_name(sid, title), workspace=workspace,
                               tools={"profile": "minimal", "alsoAllow": ["strathive_call"],
                                      "agentToAgent": {"send": []}})
         self._route(cfg, agent, chat)
+        groups = channel.setdefault("groups", {})
+        if mention:
+            groups.pop(chat, None)
+        else:
+            groups[chat] = dict(FREE_TALK)
+        if not groups:
+            channel.pop("groups")
         add(cfg["tools"]["agentToAgent"]["allow"], agent)
         add(entries["main"]["tools"]["agentToAgent"]["send"], agent)
         self._write(original, cfg)
@@ -348,9 +365,14 @@ class Platform:
             if agent in values:
                 values.remove(agent)
         cfg["bindings"] = [b for b in cfg["bindings"] if b["agentId"] != agent]
-        groups = cfg["channels"]["feishu"]["groupAllowFrom"]
+        channel = cfg["channels"]["feishu"]
+        groups = channel["groupAllowFrom"]
         if chat in groups:
             groups.remove(chat)
+        if channel.get("groups", {}).get(chat) == FREE_TALK:
+            channel["groups"].pop(chat)
+            if not channel["groups"]:
+                channel.pop("groups")
         entries[agent]["tools"]["alsoAllow"] = []
         self._write(original, cfg)
 

@@ -91,7 +91,7 @@ strathive remote service status
 ### 前提，由用户完成
 
 1. 已安装 OpenClaw，已完成 `openclaw onboard`，主 Agent 能正常对话。模型、鉴权和飞书设置会原样保留。
-2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取本人私聊和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。
+2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取本人私聊和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。若要在投资经理群里免 @ 对话，还需开通接收群内全部消息的权限（敏感权限，通常要管理员审批），默认不需要。
 3. 用户自己建一个私有群，作为"指令中台"。群里只有用户本人和这个机器人。
 
 由你查出两个编号，请用户确认：
@@ -132,7 +132,7 @@ strathive remote notify add desk --agent desk --url http://127.0.0.1:8644/webhoo
 }
 ```
 
-- `instance` 由小写字母、数字和连字符组成。设定后不要更改，策略的 Agent 名称由它派生。
+- `instance` 由小写字母、数字和连字符组成。设定后不要更改，投资经理的 Agent ID 由它和策略 ID 派生。界面上显示为“投资经理 · 策略名（#ID）”，策略改名后自动更新。
 - 使用默认 OpenClaw profile 时，不填 `openclaw_profile` 和 `openclaw_config`。使用独立 profile 时，填 `"openclaw_profile": "名称"`。
 - 协调进程默认使用 OpenClaw 中已配置的飞书应用凭证，不需要再次提供。若 OpenClaw 用其他方式保存凭证，`check` 会报告 `feishu.credentials` 失败。此时请用户把 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 写入 `$D/feishu.env`，权限 600。不要让用户把密钥发到对话里。
 - `admin_skill` 为 `false` 时，不给助理安装运维 Skill。`issue_credentials` 为 `false` 时，投资经理凭证由运维手工签发。
@@ -171,6 +171,8 @@ strathive-bridge register --config "$D/config.json" --strategy 5 --mode managed 
 strathive-bridge register --config "$D/config.json" --strategy 8 --mode external
 strathive-bridge status --config "$D/config.json"
 ```
+
+经理群默认需要 @ 机器人。用户要求免 @ 时执行 `strathive-bridge mention --config "$D/config.json" --strategy 5 --require-mention off`，恢复用 `on`；协调服务运行时会报 `busy`，改由助理在飞书私聊中用 `strathive_host` 的 `mention` 设置。`check` 的 `openclaw.agents` 会列出免 @ 的群。
 
 重复执行不会重复建群、签发凭证或创建定时任务，只补缺失的部分。`step` 停在 `group` 且报 `group_uncertain` 时，表示建群结果未知。请用户在飞书中查看是否已有这个群：有的话用 `bind --chat oc_…` 绑定，没有的话再重试。服务运行后，助理在飞书私聊中也可以用 `strathive_host` 登记。
 
