@@ -195,3 +195,11 @@ def test_performance_timeline_and_saved_review(ledger):
     assert ledger.reviews(review_id=saved["id"])["stale"]
     assert ledger.save_review(strategy, kind="performance", offline=True, request_id="report") == saved
     assert ledger.trade(buy["id"])["execution_version_id"] == v1["id"]
+
+
+@pytest.mark.parametrize("fields", [{"title": 3}, {"description": {}}])
+def test_invalid_profile_edit_does_not_change_draft(ledger, fields):
+    draft = ledger.create_strategy("S")
+    with pytest.raises(LedgerError):
+        ledger.edit_strategy(draft["id"], **fields)
+    assert ledger.strategies(draft["id"])["revision"] == draft["revision"]

@@ -3,6 +3,7 @@ from datetime import timedelta
 
 import pytest
 
+from strathive.core.rules import LedgerError
 from strathive.remote.access import ROLES
 from strathive.remote.business import Business
 from test_ledger import CUTOFF, FIRST, ledger
@@ -107,9 +108,12 @@ def test_exit_backfill_never_uses_a_later_tick(tmp_path, monkeypatch):
     ident = app.create_strategy("A")["id"]
     app.start_strategy(ident, account["id"], "10000", FIRST)
     app.record_trade(ident, "600000", "buy", 100, "10", "2026-11-02T12:00:00", reason="entry")
-    monkeypatch.setattr(app, "_prices_for", lambda *args, **kw: {})
+    monkeypatch.setattr(app.data, "quotes", lambda symbols: {"prices": {}})
     first = app.liquidate_strategy(ident, 2, "stop")["exit"]
     assert first["value"] is None
+    assert app.pending_valuations() == [ident]
+    app.clock = lambda: NOW + timedelta(minutes=31)
+    assert app.pending_valuations() == []
     later = (NOW + timedelta(minutes=1)).isoformat()
     app.data.cache.put(Price("SH.600000", "14", "last", "future", later, "2026-11-19", later))
     assert app.complete_valuation(ident)["exit"] == first
@@ -131,3 +135,54 @@ def test_preview_checks_all_affected_strategies(ledger):
     admin = Business(ledger, agent("trade_change", accounts=[account]), KEY)
     result = admin.call("trade_correct_preview", request)
     assert set(result["after"]["affected_strategies"]) == {str(strategy), str(successor)}
+
+
+def test_liquidation_cutoff_follows_fetch(ledger, monkeypatch):
+    clock, _, strategy = setup_strategy(ledger)
+    ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance(), reason="entry")
+
+    def quotes(symbols):
+        tick = clock.advance()
+        return {"prices": {symbols[0]: {"freshness": "current", "as_of": tick, "price": "5"}}}
+
+    monkeypatch.setattr(ledger.data, "quotes", quotes)
+    mark = ledger.liquidate_strategy(strategy, ledger.strategies(strategy)["revision"], "exit")["exit"]
+    assert mark["effective_at"] == ledger.now() and mark["value"] is not None
+
+
+def test_exit_correction_previews_suspension_and_rejects_changed_order(ledger, monkeypatch):
+    clock, account, strategy = setup_strategy(ledger)
+    trade = ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance(), reason="entry")
+    clock.advance()
+    monkeypatch.setattr(ledger.data, "quotes", lambda symbols: {"prices": {}})
+    ledger.liquidate_strategy(strategy, ledger.strategies(strategy)["revision"], "exit")
+    terms = dict(valid_from=clock.at, valid_until=(clock.time + timedelta(days=1)).isoformat(),
+                 quantity_min=1, quantity_max=80)
+    sell = ledger.submit_instruction(strategy, "159915", "sell", terms)
+    admin = Business(ledger, agent("trade_change", accounts=[account]), KEY)
+    request = dict(trade_id=trade["id"], changes={"quantity": 50}, reason="correct")
+    preview = admin.call("trade_correct_preview", request)
+    assert preview["before"]["exit_marks"][str(strategy)]["revision"] == 1
+    assert preview["after"]["exit_marks"][str(strategy)]["revision"] == 2
+    assert preview["after"]["instructions"][0]["status"] == "suspended"
+    assert ledger.instructions(sell["id"])["authorized"]
+    ledger.change_instruction(sell["id"], "revise", terms=dict(terms, quantity_max=40))
+    assert code(lambda: admin.call("trade_correct", dict(request, request_id="correct",
+                                                        preview_id=preview["preview_id"]))) == "revision_conflict"
+    ledger.record_trade(strategy, "159915", "sell", 10, "5", clock.advance(), instruction_id=sell["id"])
+    with pytest.raises(LedgerError, match="complete or cancel"):
+        ledger.change_instruction(sell["id"], "revise", terms=dict(terms, quantity_max=10))
+
+
+def test_after_hours_exit_can_still_recover_the_same_close_next_day(tmp_path, monkeypatch):
+    app, _ = make_ledger(tmp_path)
+    app.clock = lambda: NOW + timedelta(hours=6)
+    account = app.open_account("券商", "10000", "0.0003", CUTOFF)
+    ident = app.create_strategy("A")["id"]
+    app.start_strategy(ident, account["id"], "10000", FIRST)
+    app.record_trade(ident, "600000", "buy", 100, "10", FIRST, reason="entry")
+    monkeypatch.setattr(app.data, "quotes", lambda symbols: {"prices": {}})
+    assert app.liquidate_strategy(ident, 2, "stop")["exit"]["missing"]
+    app.clock = lambda: NOW + timedelta(days=1)
+    assert app.pending_valuations() == [ident]
+    assert app.complete_valuation(ident)["exit"]["prices"]["SH.600000"]["session_date"] == "2026-11-19"

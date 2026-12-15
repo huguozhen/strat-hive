@@ -163,7 +163,8 @@ class InstructionUseCases:
                 view = self._instruction_view(tx, row, at)
                 if view["status"] in OPEN:
                     held -= view["remaining_quantity"]
-        require(0 < quantity <= held, "exit quantity exceeds uncommitted holdings", "ledger_conflict")
+        require(quantity > 0, "no remaining quantity; complete or cancel the instruction", "ledger_conflict")
+        require(quantity <= held, "exit quantity exceeds uncommitted holdings", "ledger_conflict")
 
     def _submit_instruction(self, tx, strategy_id, security, side, terms, reason, source, evidence):
         strategy = tx.get("strategy", strategy_id)

@@ -7,6 +7,8 @@ from typing import Literal
 
 from strathive.adapters.files import broker_text
 from strathive.application import Application
+from strathive.core.instructions import OPEN
+from strathive.core.liquidation import exit_mark, handoff_chain
 from strathive.core.requests import recoverable_write
 from strathive.core.rules import require
 
@@ -173,14 +175,9 @@ class Business(MarketTools):
         return self.app.trades(strategy_id)
 
     def _affected_strategies(self, tx, strategy):
-        affected = []
-        current = strategy["id"]
-        while current:
-            require(current not in affected, "cyclic handoff", "ledger_conflict")
-            self.principal.strategy(tx, current)
-            affected.append(current)
-            closing = tx.find("ledger_event", strategy_id=current, kind="close")
-            current = closing[0]["successor_strategy_id"] if closing else None
+        affected = handoff_chain(tx, strategy["id"])
+        for ident in affected:
+            self.principal.strategy(tx, ident)
         return affected
 
     def _change(self, trade_id, reason, changes, preview_id=None, request_id=None):
@@ -212,11 +209,17 @@ class Business(MarketTools):
                 require(self.principal.lookup(tx, "instruction", ident)["strategy_id"] == strategy["id"],
                         "instruction outside strategy", "forbidden")
             affected = self._affected_strategies(tx, strategy)
+            # Even an unlinked fill can suspend other sell orders in the exit phase.
+            exiting = [i for i in affected if tx.get("strategy", i)["status"] == "liquidating"]
+            if exiting:
+                orders = tx.find("instruction", strategy_id=exiting, status=sorted(OPEN))
+                instructions = sorted(set(instructions) | {o["id"] for o in orders})
 
             def state():
                 assets = tx.get("account", account["id"])["current"]["strategies"]
                 return dict(assets=assets[str(strategy['id'])],
                             affected_strategies={str(i): assets[str(i)] for i in affected},
+                            exit_marks={str(i): mark for i in affected if (mark := exit_mark(tx, i))},
                             instructions=[app.instructions(i) for i in instructions],
                             fact_ids=[f['id'] for f in tx.find('trade_fact', resolved_trade_id=trade_id)])
             before = state()

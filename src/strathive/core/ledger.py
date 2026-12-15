@@ -348,7 +348,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         rebuild(tx, account["id"])
         now = self.now()
         self._touch_instruction_progress(tx, link, now, trade["id"])
-        self._after_fill_change(tx, account["id"])
+        self._after_fill_change(tx, account["id"], trade["strategy_id"])
         return self._trade_result(tx, trade, event, instrument)
 
     def _trade_result(self, tx, trade, event, instrument):
@@ -410,7 +410,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
                                              notify=bool(details) or link != current_link)
         self._touch_account(tx, account["id"])
         rebuild(tx, account["id"])
-        self._after_fill_change(tx, account["id"])
+        self._after_fill_change(tx, account["id"], trade["strategy_id"])
         tx.add("trade_audit", account_id=account["id"], strategy_id=strategy["id"], trade_id=trade_id,
                action="edit", reason=correction_reason, recorded_at=now,
                previous={**previous, "effective_at": old_at}, result={**trade, "effective_at": effective_at})
@@ -432,7 +432,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         self._touch_instruction_progress(tx, trade["instruction_revision_id"], now, trade_id, changed=True)
         self._touch_account(tx, event["account_id"])
         rebuild(tx, event["account_id"])
-        self._after_fill_change(tx, event["account_id"])
+        self._after_fill_change(tx, event["account_id"], trade["strategy_id"])
         tx.add("trade_audit", account_id=event["account_id"], strategy_id=trade["strategy_id"], trade_id=trade_id,
                action="void", reason=reason, recorded_at=now,
                previous={**trade, "effective_at": event["effective_at"]})

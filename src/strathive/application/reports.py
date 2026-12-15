@@ -37,13 +37,17 @@ class ReportUseCases:
             assessment = self._assess(tx, strategy, at) if started else None
             return strategy, current, versions, assessment, self._report_signature(tx, strategy, at)
 
+    @staticmethod
+    def _current_prices(priced, at):
+        return {symbol: value for symbol, value in priced.items() if value["freshness"] == "current" and
+                value.get("as_of") and timestamp(value["as_of"]) <= at}
+
     def _prices_for(self, symbols, at, *, live, offline):
         if not symbols:
             return {}
         if live:
             priced = self.data.quotes(symbols, offline=offline)["prices"]
-            return {symbol: value for symbol, value in priced.items() if value["freshness"] == "current" and
-                    value.get("as_of") and timestamp(value["as_of"]) <= at}
+            return self._current_prices(priced, at)
         if offline:
             return {}
         local = datetime.fromisoformat(at).astimezone(SHANGHAI)

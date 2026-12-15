@@ -108,9 +108,10 @@ class StrategyUseCases:
             require(row["status"] in {"draft", "active", "paused"}, "strategy is frozen", "ledger_conflict")
             changes = {}
             if title is not None:
-                require(title.strip(), "name is required")
+                require(isinstance(title, str) and title.strip(), "name is required")
                 changes["name"] = title.strip()
             if description is not None:
+                require(isinstance(description, str), "description must be text")
                 changes["description"] = description
             restored = None
             if restore_version is not None:

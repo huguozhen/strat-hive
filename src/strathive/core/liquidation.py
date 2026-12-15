@@ -7,6 +7,16 @@ from .rules import money, money_text, require, to_cents
 from .strategies import check_revision
 
 
+def handoff_chain(tx, strategy_id):
+    affected = []
+    while strategy_id:
+        require(strategy_id not in affected, "cyclic handoff", "ledger_conflict")
+        affected.append(strategy_id)
+        closing = tx.find("ledger_event", strategy_id=strategy_id, kind="close")
+        strategy_id = closing[0]["successor_strategy_id"] if closing else None
+    return affected
+
+
 def exit_mark(tx, strategy_id, at=None):
     events = tx.find("strategy_state_event", strategy_id=strategy_id, status="liquidating")
     if not events or (at and events[0]["effective_at"] > at):
@@ -73,11 +83,11 @@ class Liquidation:
             cancelled.append(order["id"])
         return cancelled, suspended
 
-    def _after_fill_change(self, tx, account_id):
+    def _after_fill_change(self, tx, account_id, strategy_id):
         # A correction can change a downstream handoff, even in a different strategy.
         account = tx.get("account", account_id)
-        for strategy in tx.find("strategy", account_id=account_id, status=["liquidating", "closed"]):
-            ident = strategy["id"]
+        for ident in handoff_chain(tx, strategy_id):
+            strategy = tx.get("strategy", ident)
             mark = exit_mark(tx, ident)
             if not mark:
                 continue

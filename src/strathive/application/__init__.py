@@ -203,12 +203,14 @@ class Application(ReportUseCases, Ledger):
             strategy = tx.get("strategy", strategy_id)
             require(strategy["account_id"] is not None, "not started", "ledger_conflict")
         account = self._snapshot(strategy["account_id"])
-        at = self.now()
         positions = account["current"]["strategies"][str(strategy_id)]["positions"]
         try:
-            prices = self._prices_for([p["symbol"] for p in positions], at, live=True, offline=False)
+            quotes = self.data.quotes([p["symbol"] for p in positions])["prices"] if positions else {}
         except LedgerError:
-            prices = {}
+            quotes = {}
+        # A provider can observe another tick while the request is in flight.
+        at = self.now()
+        prices = self._current_prices(quotes, at)
         return dict(at=at, prices=prices, ledger_revision=account["ledger_revision"])
 
     def liquidate_strategy(self, strategy_id, expected_revision, reason, request_id=None):
@@ -230,9 +232,22 @@ class Application(ReportUseCases, Ledger):
         pending = {int(key) for account in self.accounts()
                    for key, strategy in account['current']['strategies'].items() if strategy['opening_unpriced']}
         with self.store.transaction() as tx:
-            for event in tx.find("strategy_state_event", status="liquidating"):
-                if exit_mark(tx, event["strategy_id"])["missing"]:
-                    pending.add(event["strategy_id"])
+            exits = [event for event in tx.find("strategy_state_event", status="liquidating")
+                     if exit_mark(tx, event["strategy_id"])["missing"]]
+        now = datetime.fromisoformat(self.now())
+        for event in exits:
+            instant = datetime.fromisoformat(event["effective_at"])
+            local = instant.astimezone(SHANGHAI)
+            # Give the 15-minute worker two scans for late cached ticks. Only a
+            # same-session close can be retrieved historically after that.
+            if (now - instant).total_seconds() <= 1800:
+                pending.add(event["strategy_id"])
+            elif local.hour >= 15:
+                try:
+                    if self.data.boundary_date(event["effective_at"]) == local.date().isoformat():
+                        pending.add(event["strategy_id"])
+                except LedgerError:
+                    pending.add(event["strategy_id"])  # calendar temporarily unavailable
         return sorted(pending)
 
     def boundary_plan(self, strategy_id, *, incoming_only=False):
@@ -269,7 +284,7 @@ class Application(ReportUseCases, Ledger):
                     if candidates:
                         exit_prices[symbol] = max(candidates, key=lambda p: datetime.fromisoformat(p.as_of)).to_dict()
                 missing = set(mark["missing"]) - exit_prices.keys()
-                if missing and self.data.boundary_date(at) == session:
+                if missing and instant.astimezone(SHANGHAI).hour >= 15 and self.data.boundary_date(at) == session:
                     exit_prices.update(self._prices_for(sorted(missing), at, live=False, offline=False))
             except LedgerError:
                 pass
