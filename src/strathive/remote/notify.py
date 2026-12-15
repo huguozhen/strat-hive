@@ -97,7 +97,7 @@ def test(config, name, send=None):
     require(entry is not None, "unknown subscription", "not_found")
     now = datetime.now(timezone.utc)
     message_id = f"strathive-test-{int(now.timestamp())}"
-    body = json.dumps({"eventId": message_id, "name": "strathive.test", "timestamp": now.isoformat(),
+    body = json.dumps({"schema_version": 2, "eventId": message_id, "name": "strathive.test", "timestamp": now.isoformat(),
                        "cursor": None, "data": {"text": "【StratHive】推送测试：收到这条消息说明签名与投递配置正确。"}},
                       ensure_ascii=False, separators=(",", ":")).encode()
     stamp = str(int(now.timestamp()))

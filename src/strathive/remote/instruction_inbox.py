@@ -58,11 +58,12 @@ class InstructionInbox:
         try:
             payload = json.loads(body)
             data = payload["data"]
-            fields = (data["strategy_id"], data["instruction_id"], data["revision"])
+            probe = payload["name"] == "strathive.test" and event.startswith("strathive-test-")
+            fields = (0, 0, 0) if probe else (data["strategy_id"], data["instruction_id"], data["revision"])
             text = data["text"]
             if (payload["schema_version"] != 2 or payload["eventId"] != event
-                    or payload["name"] not in events.PUSHED
-                    or not all(type(x) is int and x > 0 for x in fields)
+                    or not probe and payload["name"] not in events.PUSHED
+                    or not probe and not all(type(x) is int and x > 0 for x in fields)
                     or not isinstance(text, str) or not text.strip()):
                 return 400
         except (ValueError, TypeError, KeyError):
@@ -106,6 +107,6 @@ class InstructionInbox:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT strategy_id, instruction_id, revision FROM delivery "
                              "WHERE source=? AND chat=? AND message=?", (self.source, chat, parent_id)).fetchone()
-        if not row or (instruction_id is not None and row[1] != instruction_id):
+        if not row or not row[1] or (instruction_id is not None and row[1] != instruction_id):
             return None
         return Reference(*row)

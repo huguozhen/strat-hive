@@ -149,14 +149,27 @@ class Business(MarketTools):
                      price: Amount, effective_at: str, request_id: str, overrides: Fees | None = None,
                      reason: str = '', note: str = '', instruction_id: int | None = None,
                      instruction_revision_id: int | None = None, external_source: str | None = None,
-                     external_trade_id: str | None = None):
+                     external_trade_id: str | None = None,
+                     expected_instruction_revision: int | None = None):
         """Record a verified fill from a broker receipt."""
         self._strategy(strategy_id)
         args = dict(strategy_id=strategy_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
                     overrides=overrides, reason=reason, note=note, instruction_id=instruction_id,
                     instruction_revision_id=instruction_revision_id, external_source=external_source,
                     external_trade_id=external_trade_id)
-        return self._write('trade.add', request_id, args, lambda app, tx: app.record_trade(**args))
+        inputs = dict(args)
+        if expected_instruction_revision is not None:
+            require(instruction_id is not None, "instruction ID required for revision check")
+            inputs["expected_instruction_revision"] = expected_instruction_revision
+
+        def record(app, tx):
+            if expected_instruction_revision is not None:
+                row = self.principal.lookup(tx, "instruction", instruction_id)
+                require(row["strategy_id"] == strategy_id and row["revision"] == expected_instruction_revision,
+                        "instruction changed, check the receipt again", "revision_conflict")
+            return app.record_trade(**args)
+
+        return self._write('trade.add', request_id, inputs, record)
 
     def _trade_scope(self, tx, trade_id):
         audit = tx.find('trade_audit', trade_id=trade_id)
@@ -292,7 +305,7 @@ class Business(MarketTools):
         return self._command('move', request_id, account_id=account_id, kind=kind, amount=amount, effective_at=effective_at)
 
     def strategy_create(self, title: str, request_id: str, description: str = ''):
-        """File a draft only. The steward leaves methods to its agent. Assign cash with strategy_start."""
+        """File a draft only. The assistant leaves methods to its agent. Assign cash with strategy_start."""
         self._global()
         return self._command('create_strategy', request_id, title=title, description=description)
 
