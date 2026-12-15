@@ -156,7 +156,7 @@ def install(root, output):
     @agent.command("grant", help="创建 Agent 或替换其授权；签发令牌（新 Agent 或 --rotate）时写入 --token-file，不在终端显示。")
     def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
               grants: list[str] = typer.Option([], "--grant", help="授权组，可重复。"),
-              role: list[str] = typer.Option([], "--role", help="角色预设：steward（管家）或 strategy（策略 Agent），展开为对应授权组，可与 --grant 叠加。"),
+              role: list[str] = typer.Option([], "--role", help="角色预设：assistant（助理）、instruction（指令中台）或 strategy（单策略投资经理）。"),
               account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
               strategy: list[int] = typer.Option([], "--strategy", help="可访问的策略 ID，可重复。"),
               all_objects: bool = typer.Option(False, help="授权本部署全部账户和策略。"),

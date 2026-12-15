@@ -20,7 +20,7 @@ def test_1_changing_the_target_instruction_after_the_preview_requires_a_new_one(
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 1,
              "quantity_max": 100}
     ident = ledger.submit_instruction(strategy, "159915", "buy", terms)["id"]
-    writer = Business(ledger, agent("strategy_decide", "strategy_record", "trade_change", strategies=[strategy]), KEY)
+    writer = Business(ledger, agent("strategy_decide", "instruction_record", "trade_change", strategies=[strategy]), KEY)
     trade = writer.call("trade_record", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100,
                                          "price": "4", "effective_at": clock.advance(), "request_id": "buy-1", "reason": "测试"})
     request = {"trade_id": trade["id"], "changes": {"instruction_id": ident}, "reason": "关联指令"}

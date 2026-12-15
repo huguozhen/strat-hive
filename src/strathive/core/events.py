@@ -1,4 +1,4 @@
-"""Ordered business events: what changed in an instruction's life, readable by cursor and pushed to the steward.
+"""Ordered business events: what changed in an instruction's life, readable by cursor and pushed to the instruction desk.
 
 Each event is written in the transaction of the change it describes, so a rolled-back change leaves no event and
 the ledger's single writer makes id order the commit order."""
@@ -7,7 +7,7 @@ from datetime import datetime
 
 from .rules import SHANGHAI, require
 
-# Events the steward is told about by default: the ones which need the person to act or to stop acting.
+# Events the instruction desk is told about by default: the ones which need the person to act or to stop acting.
 PUSHED = frozenset({"instruction.submitted", "instruction.revised", "instruction.cancelled", "instruction.expiring",
                     "instruction.expired", "instruction.suspended", "instruction.resumed"})
 NAMES = PUSHED | {"instruction.rejected", "instruction.filled", "instruction.fill_changed", "instruction.completed",
@@ -31,7 +31,7 @@ def local(at):
 
 
 def card(name, summary, reason=""):
-    """The fixed-format message the steward shows as is: numbers come from the ledger, not from a paraphrase."""
+    """The fixed-format message the instruction desk shows as is: numbers come from the ledger, not from a paraphrase."""
     terms = summary["terms"]
     low, high = terms["quantity_min"], terms["quantity_max"]
     amount = str(high) if low == high else f"{low}–{high}"

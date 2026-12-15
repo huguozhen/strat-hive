@@ -38,7 +38,7 @@ class Receiver:
 
 
 def config(**agent):
-    entry = {"format_version": 2, "token_sha256": "x", "grants": list(access.ROLES["steward"]), "all_objects": True, **agent}
+    entry = {"format_version": 2, "token_sha256": "x", "grants": list(access.ROLES["instruction"]), "all_objects": True, **agent}
     return {"agents": {"hermes": entry},
             "notify": {"hermes": {"agent": "hermes", "url": "http://127.0.0.1:8644/webhooks/strathive",
                                   "profile": "standard-webhooks", "secret": SECRET,
@@ -184,7 +184,7 @@ def test_subscriptions_are_managed_on_the_server(tmp_path):
     refused = call("notify", "add", "hermes", "--agent", "hermes", "--url", "http://127.0.0.1:8644/w",
                    "--secret-file", str(path))
     assert isinstance(refused, LedgerError) and refused.code == "not_found"
-    assert not isinstance(call("agent", "grant", "hermes", "--role", "steward", "--all-objects", "--token-file",
+    assert not isinstance(call("agent", "grant", "hermes", "--role", "instruction", "--all-objects", "--token-file",
                                str(tmp_path / "hermes.token")), Exception)
     added = call("notify", "add", "hermes", "--agent", "hermes", "--url", "http://127.0.0.1:8644/w",
                  "--secret-file", str(path))

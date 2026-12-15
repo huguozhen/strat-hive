@@ -1,4 +1,4 @@
-"""Push instruction events to the steward agent over signed webhooks.
+"""Push instruction events to the instruction desk over signed webhooks.
 
 Subscriptions are configured by the administrator in remote.json, never registered at run time. Each subscription
 keeps a durable cursor in the ledger; events are sent one at a time in order, retried with backoff under the same
@@ -214,7 +214,7 @@ class Notifier:
         state = self.state.setdefault(name, {})
         state.pop("error", None)
         for event in batch["events"]:
-            # The steward's own actions are not echoed back to it.
+            # The desk's own actions are not echoed back to it.
             if event["source"] != agent and not self._send(name, entry, event):
                 with self.app.store.transaction(write=True) as tx:
                     self._move(tx, name, event["id"] - 1)

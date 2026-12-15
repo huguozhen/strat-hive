@@ -40,7 +40,7 @@ export PATH="$PWD/.venv/bin:$PATH"
 strathive --help
 ```
 
-把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive`，并按下文接入 MCP 服务。
+把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive-manager`，并按下文接入 MCP 服务。
 
 ## 业务 MCP 服务
 
@@ -52,10 +52,11 @@ strathive --help
 
 ```sh
 strathive remote agent grants                       # 查看授权组、工具和角色预设
-strathive remote agent grant hermes --role steward --all-objects --token-file ~/hermes.token
+strathive remote agent grant assistant --role assistant --all-objects --token-file ~/assistant.token
+strathive remote agent grant desk --role instruction --all-objects --token-file ~/desk.token
 strathive remote agent grant grid-etf --role strategy --strategy 2 --token-file ~/grid-etf.token
-strathive remote notify add hermes --agent hermes \
-    --url http://127.0.0.1:8644/webhooks/strathive --secret-file ~/hermes-webhook.secret
+strathive remote notify add desk --agent desk \
+    --url http://127.0.0.1:8644/webhooks/strathive --secret-file ~/desk-webhook.secret
 strathive remote serve --listen 127.0.0.1:8765                            # 只供本机 Agent
 strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
     --allow-network 192.168.1.0/24                                        # 本机与局域网 Agent
@@ -63,14 +64,7 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 只提供行情、不涉及账本的部署，用 `--no-ledger` 启动，不需要账本文件。一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
-Agent 分两种角色：
-
-- **管家**（`--role steward`）：用户的统一入口，录入成交和用户的答复，负责对账、复盘和服务管理，建档和分配资金；不提交指令，不修改或发布策略。
-- **策略 Agent**（`--role strategy`）：每个策略一个令牌，负责开发和运行策略、提交和撤回指令；不录入成交。管家派生或委托的子 Agent 也用所属策略的令牌。
-
-指令提交即生效，不需要批准。服务把需要用户处理的指令事件（新指令、修改、即将到期、到期、撤回、策略暂停或恢复）签名推送给管家，由管家通知用户，用户发回单或说“不做”后再由管家记账；策略 Agent 用 `event_feed` 按游标读取结果。Hermes 的接收配置见运维 Skill 的[指令推送](skills/strathive-admin/references/service.md#指令推送)。[设计说明](docs/F004-instruction-notify/README.md)
-
-也可以用 `--grant` 逐项授权：`market_read`、`market_watch`（行情）；`strategy_read`（查询与事件流）、`strategy_decide`（策略的指令决定）、`strategy_record`（管家记账）；`trade_change`（作废或更正成交）；`strategy_edit`（修改策略方法）；`account_read`、`account_write`、`deployment`（账户与部署）。
+默认助理安装 `strathive-assistant` 和 `strathive-admin`，业务身份使用 assistant。运维可独立移走。指令中台使用 instruction 和 `strathive-instruction`，投资经理使用 strategy 和 `strathive-manager`，每个凭证只管理一个策略。旧 steward 须拆分换发。详见 [F006 部署和切换](docs/F006-agent-collaboration/02-deploy.md)。
 
 行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史覆盖 ETF 跟踪的指数。
 
@@ -102,7 +96,7 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 > 使用 $strathive，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动该策略，分配 2,000 元期初现金。
 
-业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive/references/mcp.md) 和 [结构化参数](skills/strathive/references/inputs.md)。
+业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive-manager/references/mcp.md) 和 [结构化参数](skills/strathive-manager/references/inputs.md)。
 
 ## 运维 CLI
 
