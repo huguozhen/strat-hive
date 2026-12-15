@@ -258,3 +258,18 @@ strathive remote service enable
 4. 优先在新版上修复，向前恢复。
 
 不得用旧库覆盖新库，也不得重复发送推送。旧令牌已经失效，旧 Agent 即使回到旧版也需要重新授权。
+
+## 同格式升级（0.5.x 之间）
+
+账本已是新格式时，不需要转换，也不换发令牌。按以下顺序处理：
+
+1. 盘点：记录已装版本、`strathive db inspect --summary` 的结果，以及 `strathive-bridge check` 的结果。
+2. 经用户同意，停止协调进程和业务服务：`systemctl --user stop strathive-bridge`，`strathive remote service disable`。
+3. 备份账本：`strathive db backup --file "$W/backup/ledger-before.sqlite3"`。备份 `~/.config/strathive-bridge` 时保持目录权限 700。
+4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。
+5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now strathive-bridge`；最后执行 `openclaw gateway restart`，让插件和 Skill 重新加载。
+6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。
+7. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。
+
+同格式升级可以回退：停止服务，安装原版本的 deb，恢复原服务单元后启动。回退前若有新写入，不要用备份覆盖账本。
+
