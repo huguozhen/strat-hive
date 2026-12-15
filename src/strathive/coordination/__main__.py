@@ -1,53 +1,102 @@
-"""Run one local connector for a dedicated OpenClaw profile."""
+"""Run one local connector for an OpenClaw profile (the official `openclaw` command and its default profile work)."""
 import argparse
 import fcntl
 import json
 import os
 from pathlib import Path
 import secrets
+import sys
 from urllib.parse import urlsplit
 
-import uvicorn
+from strathive.core.rules import LedgerError, require
+from .platform import Feishu, Platform, atomic, feishu_credentials, openclaw_config_path
 
-from strathive.core.rules import require
-from .platform import Feishu, Platform, atomic
-from .service import Bridge, create_app
+NEEDS_FEISHU = {"install", "serve", "register", "transfer", "bind"}
+
+
+def load(path):
+    cfg = json.loads(path.read_text())
+    root = path.resolve().parent
+    require(root.stat().st_mode & 0o077 == 0, "use a private directory (0700)")
+    url = urlsplit(cfg["mcp"])
+    require(url.scheme == "http" and url.hostname == "127.0.0.1" and url.path == "/mcp",
+            "coordinator requires a loopback MCP endpoint")
+    cfg["openclaw_config"] = str(openclaw_config_path(cfg))
+    return cfg, root
+
+
+def platform(cfg, root, required):
+    try:
+        app_id, secret, _ = feishu_credentials(cfg["openclaw_config"])
+    except LedgerError:
+        if required:
+            raise
+        app_id = secret = None
+    return Platform(cfg, root, Feishu(cfg["owner"], app_id, secret))
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "serve", "status", "transfer", "bind"])
+    parser.add_argument("action", choices=["install", "serve", "status", "check", "register", "transfer", "bind",
+                                           "permissions", "register-service"])
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--strategy", type=int)
     parser.add_argument("--mode", choices=["managed", "external"])
     parser.add_argument("--chat")
+    parser.add_argument("--interval", type=int, help="register: check interval in seconds (managed only)")
+    parser.add_argument("--report", help="register: daily report time HH:MM, Shanghai (managed only)")
+    parser.add_argument("--level", choices=["daily", "admin"])
+    parser.add_argument("--dry-run", action="store_true", help="install/permissions: list config changes only")
     args = parser.parse_args()
-    cfg = json.loads(args.config.read_text())
-    root = args.config.resolve().parent
-    require(root.stat().st_mode & 0o077 == 0, "use a private directory (0700)")
-    url = urlsplit(cfg["mcp"])
-    require(url.scheme == "http" and url.hostname == "127.0.0.1" and url.path == "/mcp",
-            "coordinator requires a loopback MCP endpoint")
-    platform = Platform(cfg, root, Feishu(cfg["owner"], os.environ["FEISHU_APP_ID"], os.environ["FEISHU_APP_SECRET"]))
-    with (root / "operator.lock").open("a") as lock:
-        if args.action != "status":
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.action == "install":
-            if not (root / "bridge.token").exists():
-                atomic(root / "bridge.token", secrets.token_urlsafe(32))
-            platform.install()
-            return
-        bridge = Bridge(platform)
-        if args.action == "serve":
-            uvicorn.run(create_app(bridge), host="127.0.0.1", port=cfg["port"], access_log=False)
-        elif args.action == "status":
-            for item in bridge.host.registry.all():
-                print(item.strategy, bridge.host.registry.name(item.strategy), item.mode, item.status, item.step, item.error, item.jobs)
-        else:
-            require(args.strategy and args.mode, "--strategy and --mode required")
-            print(bridge.host.register(args.strategy, args.mode, chat=args.chat, transfer=args.action == "transfer"))
+    try:
+        cfg, root = load(args.config)
+        if args.action == "check":
+            from .check import run
+            report = run(cfg, root, platform(cfg, root, False))
+            print(json.dumps(report, ensure_ascii=False, indent=1))
+            return 0 if report["ok"] else 1
+        if args.action == "register-service":
+            from .check import register_service
+            print(json.dumps(register_service(args.config.resolve(), cfg), ensure_ascii=False))
+            return 0
+        needs = args.action in NEEDS_FEISHU and not (args.action == "install" and args.dry_run)
+        host = platform(cfg, root, needs)
+        with (root / "operator.lock").open("a") as lock:
+            if args.action != "status" and not args.dry_run:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise LedgerError("busy", "another coordinator process holds this directory; stop it first")
+            if args.action == "install":
+                if not args.dry_run and not (root / "bridge.token").exists():
+                    atomic(root / "bridge.token", secrets.token_urlsafe(32))
+                print(json.dumps(host.install(dry_run=args.dry_run), ensure_ascii=False, indent=1))
+                return 0
+            if args.action == "permissions":
+                require(args.level, "--level daily|admin required")
+                print(json.dumps(host.permissions(args.level, dry_run=args.dry_run), ensure_ascii=False, indent=1))
+                return 0
+            from .service import Bridge, create_app
+            bridge = Bridge(host)
+            if args.action == "serve":
+                import uvicorn
+                uvicorn.run(create_app(bridge), host="127.0.0.1", port=cfg["port"], access_log=False)
+            elif args.action == "status":
+                for item in bridge.host.registry.all():
+                    print(item.strategy, bridge.host.registry.name(item.strategy), item.mode, item.status, item.step,
+                          item.error, item.jobs)
+            else:
+                require(args.strategy and args.mode, "--strategy and --mode required")
+                result = bridge.host.register(args.strategy, args.mode, chat=args.chat, interval=args.interval,
+                                              report=args.report, transfer=args.action == "transfer")
+                print(json.dumps(result, ensure_ascii=False))
+                return 1 if result["error"] else 0
+    except LedgerError as exc:
+        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": str(exc)}}, ensure_ascii=False))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

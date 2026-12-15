@@ -3,15 +3,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 
 import httpx
 
 from strathive.core.rules import require
 from strathive.remote import access
+from strathive.remote.feishu import api_base
 
 
 def atomic(path, text):
@@ -27,6 +30,63 @@ def atomic(path, text):
         Path(tmp).unlink(missing_ok=True)
 
 
+def openclaw_command(cfg):
+    """The official CLI by default; a profile isolates state without a wrapper script."""
+    command = [cfg.get("openclaw") or "openclaw"]
+    if cfg.get("openclaw_profile"):
+        command += ["--profile", cfg["openclaw_profile"]]
+    return command
+
+
+def openclaw_config_path(cfg):
+    if cfg.get("openclaw_config"):
+        return Path(cfg["openclaw_config"]).expanduser()
+    out = subprocess.run([*openclaw_command(cfg), "config", "file"], capture_output=True, text=True,
+                         check=True, timeout=55).stdout
+    lines = [line.strip() for line in out.splitlines() if line.strip().endswith(".json")]
+    require(lines, "cannot locate the OpenClaw config; set openclaw_config", "openclaw_config")
+    return Path(lines[-1]).expanduser()
+
+
+def _env_file(path):
+    values = {}
+    try:
+        for line in path.read_text().splitlines():
+            match = re.fullmatch(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)", line)
+            if match:
+                values[match[1]] = match[2].strip().strip("'\"")
+    except FileNotFoundError:
+        pass
+    return values
+
+
+def _secret(value, env):
+    if isinstance(value, dict) and value.get("source") == "env":
+        value = "${" + str(value.get("id")) + "}"
+    if not isinstance(value, str) or not value:
+        return None
+    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", value)
+    if match:
+        return env.get(match[1]) or None
+    return None if "${" in value else value
+
+
+def feishu_credentials(config_path):
+    """Use the bot OpenClaw already has; never print or copy the values. Returns (app_id, secret, origin)."""
+    if os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET"):
+        return os.environ["FEISHU_APP_ID"], os.environ["FEISHU_APP_SECRET"], "environment"
+    try:
+        channel = json.loads(Path(config_path).read_text())["channels"]["feishu"]
+    except (OSError, ValueError, KeyError, TypeError):
+        channel = {}
+    account = channel if channel.get("appId") else (channel.get("accounts") or {}).get("default", {})
+    env = {**_env_file(Path(config_path).parent / ".env"), **os.environ}
+    app_id, secret = _secret(account.get("appId"), env), _secret(account.get("appSecret"), env)
+    require(app_id and secret, "Feishu app credentials not found in the environment or the OpenClaw config; "
+            "provide FEISHU_APP_ID and FEISHU_APP_SECRET in a private environment file", "feishu_credentials")
+    return app_id, secret, "openclaw"
+
+
 class Feishu:
     def __init__(self, owner, app_id, secret):
         self.owner, self.app_id, self.secret = owner, app_id, secret
@@ -37,7 +97,7 @@ class Feishu:
 
     def request(self, method, path, *, auth=True, **options):
         headers = {"Authorization": "Bearer " + self.token()} if auth else {}
-        r = httpx.request(method, "https://open.feishu.cn/open-apis/" + path, headers=headers,
+        r = httpx.request(method, api_base() + path, headers=headers,
                           timeout=4, trust_env=False, follow_redirects=False, **options)
         r.raise_for_status()
         data = r.json()
@@ -78,10 +138,10 @@ class Feishu:
 class Platform:
     def __init__(self, cfg, directory, feishu):
         self.cfg, self.root, self.feishu = cfg, directory, feishu
-        self.config_path = Path(cfg["openclaw_config"])
+        self.config_path = Path(cfg["openclaw_config"]).expanduser()
 
     def cli(self, *args):
-        output = subprocess.run([self.cfg["openclaw"], *args, "--json"], capture_output=True,
+        output = subprocess.run([*openclaw_command(self.cfg), *args, "--json"], capture_output=True,
                                 text=True, check=True, timeout=55)
         return json.loads(output.stdout)
 
@@ -139,44 +199,112 @@ class Platform:
             require(self.config_path.read_text() == previous, "concurrent OpenClaw edit", "config_conflict")
             atomic(self.config_path, content)
 
-    def install(self):
-        original = self.config_path.read_text()
-        cfg = json.loads(original)
-        desk = self.cfg["desk"]
-        self.feishu.verify(desk)
-        channel = cfg["channels"]["feishu"]
-        require(channel["allowFrom"] == channel["groupSenderAllowFrom"] == [self.feishu.owner]
-                and channel["groupPolicy"] == channel["dmPolicy"] == "allowlist"
-                and channel.get("requireMention") is True, "dedicated owner-only Feishu profile required")
-        entries = cfg["agents"]["entries"]
+    def backup(self, original):
+        path = self.root / "backups" / f"openclaw-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}.json"
+        atomic(path, original)
+        return path
+
+    def prepare(self, cfg):
+        """Merge what StratHive needs into an existing profile. Models, auth and bot credentials stay as they are."""
+        owner, desk = self.feishu.owner, self.cfg["desk"]
+        channel = cfg.get("channels", {}).get("feishu")
+        require(isinstance(channel, dict) and channel.get("enabled", True) is not False,
+                "connect Feishu to this OpenClaw profile first", "feishu_missing")
+        for key in ("allowFrom", "groupSenderAllowFrom"):
+            require(set(channel.get(key) or []) <= {owner},
+                    f"channels.feishu.{key} admits other senders; StratHive needs an owner-only bot", "feishu_shared")
+            channel[key] = [owner]
+        channel.update(dmPolicy="allowlist", groupPolicy="allowlist", requireMention=True, configWrites=False)
+        channel.setdefault("groupAllowFrom", [])
+        agents = cfg.setdefault("agents", {})
+        entries = agents.setdefault("entries", {})
+        require("main" in entries, "OpenClaw main agent missing; run openclaw onboard first", "openclaw_config")
         main = entries["main"]
-        path = Path(main["workspace"])
-        self.skill(path, "assistant")
+        main.setdefault("workspace", agents.get("defaults", {}).get("workspace"))
+        require(main["workspace"], "main agent workspace missing", "openclaw_config")
+        defaults = agents.setdefault("defaults", {})
+        defaults.setdefault("systemAgent", {"agentId": "main"})
+        defaults.setdefault("authInheritance", {"agentId": "main"})
+        cfg.setdefault("talk", {}).setdefault("agentId", "main")
+        cfg.setdefault("session", {})["dmScope"] = "per-channel-peer"
+        bindings = cfg.setdefault("bindings", [])
+        catchall = [b for b in bindings if b.get("match", {}).get("channel") == "feishu" and not b["match"].get("peer")]
+        require(all(b.get("agentId") == "main" for b in catchall), "Feishu direct messages are routed to another agent",
+                "openclaw_config")
+        if not catchall:
+            bindings.append(dict(agentId="main", match=dict(channel="feishu", accountId="*")))
+        desk_path = self.root / "workspaces" / "instruction"
+        existing = entries.get("instruction")
+        require(not existing or existing.get("workspace") == str(desk_path), "agent collision: instruction",
+                "openclaw_config")
+        entries["instruction"] = dict(name="指令中台", workspace=str(desk_path),
+                                      tools={"profile": "minimal", "alsoAllow": ["strathive_desk"], "agentToAgent": {"send": []}})
+        plugins = cfg.setdefault("plugins", {})
+        plugin = "strathive-bridge"
+        if "allow" in plugins:
+            # An allow list loads only what it names; without one, adding a list would disable other plugins.
+            add(plugins["allow"], plugin)
+        add(plugins.setdefault("load", {}).setdefault("paths", []), str(Path(__file__).with_name("plugin")))
+        plugins.setdefault("entries", {})[plugin] = dict(enabled=True, config=dict(
+            directory=str(self.root), port=self.cfg["port"], owner=owner, chat=desk))
+        tools = main.setdefault("tools", {})
+        for tool in ["strathive_call", "strathive_host", "sessions_send"]:
+            add(tools.setdefault("alsoAllow", []), tool)
+        tools.setdefault("agentToAgent", {}).setdefault("send", [])
+        globals_ = cfg.setdefault("tools", {})
+        globals_["sessions"] = {"visibility": "self"}
+        policy = globals_.setdefault("agentToAgent", {"allow": []})
+        policy["enabled"] = True
+        add(policy.setdefault("allow", []), "main")
+        self._route(cfg, "instruction", desk)
+        return cfg
+
+    def install(self, dry_run=False):
+        original = self.config_path.read_text()
+        cfg = self.prepare(json.loads(original))
+        result = dict(config=str(self.config_path), changes=changes(json.loads(original), cfg), dry_run=dry_run)
+        if dry_run:
+            return result
+        self.feishu.verify(self.cfg["desk"])
+        main = Path(cfg["agents"]["entries"]["main"]["workspace"])
+        self.skill(main, "assistant")
         if self.cfg.get("admin_skill", True):
-            self.skill(path, "admin")
+            self.skill(main, "admin")
         desk_path = self.root / "workspaces" / "instruction"
         self.skill(desk_path, "instruction")
         # The minimal profile has no filesystem tool to open SKILL.md.
         skill = desk_path / "skills" / "strathive-instruction" / "SKILL.md"
         atomic(desk_path / "AGENTS.md", skill.read_text().split("---", 2)[-1].strip() + "\n")
-        entries["instruction"] = dict(name="指令中台", workspace=str(desk_path),
-                                      tools={"profile": "minimal", "alsoAllow": ["strathive_desk"], "agentToAgent": {"send": []}})
-        plugins = cfg["plugins"]
-        plugin = "strathive-bridge"
-        add(plugins["allow"], plugin)
-        add(plugins.setdefault("load", {}).setdefault("paths", []), str(Path(__file__).with_name("plugin")))
-        plugins.setdefault("entries", {})[plugin] = dict(enabled=True, config=dict(
-            directory=str(self.root), port=self.cfg["port"], owner=self.feishu.owner, chat=desk))
-        tools = main.setdefault("tools", {})
-        for tool in ["strathive_call", "strathive_host", "sessions_send"]:
-            add(tools.setdefault("alsoAllow", []), tool)
-        cfg["tools"]["sessions"] = {"visibility": "self"}
-        global_policy = cfg["tools"].setdefault("agentToAgent", {"allow": []})
-        global_policy["enabled"] = True
-        add(global_policy["allow"], "main")
-        tools.setdefault("agentToAgent", {}).setdefault("send", [])
-        self._route(cfg, "instruction", desk)
+        if result["changes"]:
+            result["backup"] = str(self.backup(original))
         self._write(original, cfg)
+        return result
+
+    def permissions(self, level, dry_run=False):
+        """daily: the assistant keeps business tools only. admin: restore the profile it had at install time."""
+        require(level in {"daily", "admin"}, "choose daily or admin")
+        original = self.config_path.read_text()
+        cfg = json.loads(original)
+        tools = cfg["agents"]["entries"]["main"].setdefault("tools", {})
+        saved = self.root / "main-tools.json"
+        if level == "daily":
+            if not saved.exists():
+                atomic(saved, json.dumps({"profile": tools.get("profile")}))
+            tools["profile"] = "minimal"
+            tools["alsoAllow"] = [t for t in tools.get("alsoAllow", []) if t != "exec"]
+            for tool in ["strathive_call", "strathive_host", "sessions_send"]:
+                add(tools["alsoAllow"], tool)
+        else:
+            previous = json.loads(saved.read_text())["profile"] if saved.exists() else None
+            if previous is None:
+                tools.pop("profile", None)
+            else:
+                tools["profile"] = previous
+        result = dict(level=level, changes=changes(json.loads(original), cfg), dry_run=dry_run)
+        if not dry_run and result["changes"]:
+            result["backup"] = str(self.backup(original))
+            self._write(original, cfg)
+        return result
 
     def _route(self, cfg, agent, chat):
         peer = dict(kind="group", id=chat)
@@ -271,3 +399,21 @@ class Platform:
 def add(values, value):
     if value not in values:
         values.append(value)
+
+
+SECRET_KEYS = re.compile(r"(secret|token|password|apikey|api_key|key)$", re.I)
+
+
+def changes(before, after, prefix=""):
+    """Dot paths that differ; secret-looking values are never shown."""
+    if isinstance(before, dict) and after is None or before is None and isinstance(after, dict):
+        before, after = before or {}, after or {}
+    if isinstance(before, dict) and isinstance(after, dict):
+        found = []
+        for key in sorted(set(before) | set(after), key=str):
+            found += changes(before.get(key), after.get(key), f"{prefix}.{key}" if prefix else str(key))
+        return found
+    if before == after:
+        return []
+    hidden = SECRET_KEYS.search(prefix.rsplit(".", 1)[-1]) is not None
+    return [dict(path=prefix, before="***" if hidden else before, after="***" if hidden else after)]

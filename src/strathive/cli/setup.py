@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from strathive import schedule, settings
 from strathive.adapters.sqlite import SQLiteStore
-from strathive.core.rules import LedgerError
+from strathive.core.rules import LedgerError, require
 from strathive.sources import sdk
 from strathive.sources.sync import SOURCE_NAMES, request, synchronize
 
@@ -33,6 +33,10 @@ def choose_ledger(catalog):
                 if not typer.confirm(f"{path} 已存在，打开这个账本？", default=True):
                     continue
                 choice = 1
+        legacy = legacy_message(path) if choice == 1 else None
+        if legacy:
+            typer.echo(legacy, err=True)
+            continue
         try:
             result = SQLiteStore(path, catalog).initialize(existing=choice == 1)
         except (LedgerError, OSError, SQLAlchemyError) as exc:
@@ -44,6 +48,18 @@ def choose_ledger(catalog):
         typer.echo("账本保存账户、策略和成交等业务记录。请定期将账本备份到另一块磁盘或其他存储介质。")
         typer.echo("使用 strathive db backup --file <备份文件路径> 生成备份。")
         return result["path"]
+
+
+def legacy_message(path):
+    """Explain an old ledger instead of failing on its schema; the wizard never converts in place."""
+    from strathive.adapters.inspect import inspect
+    if not path.is_file():
+        return None
+    found = inspect(path)
+    if found["format"] == "strategy":
+        return None
+    return (f"{path} 不是当前格式的账本（{found['format']}，版本 {found['revision']}）。{found['next_step']}"
+            "向导不会改动这个文件。升级步骤见运维 Skill 的升级指南。")
 
 
 def install_sdk():
@@ -97,13 +113,14 @@ def show_agent_setup():
     """运维 Skill 装在服务机的运维 Agent 上；策略 Agent 经 MCP 接入，Skill 与发行版版本匹配。"""
     tag = f"v{version('strathive')}"
     admin, strategy = f"{SKILL_NAME}-admin", f"{SKILL_NAME}-manager"
-    typer.echo("\n将下面这段提示词复制给本机负责运维的 Agent（如 Hermes、OpenClaw、Codex 或 WorkBuddy）。\n")
+    typer.echo("\n将下面这段提示词复制给本机负责运维的 Agent（如 OpenClaw、Hermes、Codex 或 WorkBuddy）。\n")
     typer.echo(f"我已经安装并配置了 StratHive {tag}。请按你自己的 Skill 安装方式，将 {admin} 安装到本机。\n"
                f"请使用与当前版本匹配的目录 {SKILL_REPO}/tree/{tag}/skills/{admin}\n"
                f"如果 GitHub 目录暂时无法访问，请使用本机安装包附带的目录 /usr/share/strathive/skills/{admin}\n"
                "请保留完整目录结构，包括 SKILL.md 和 references。安装后确认你能发现这个 Skill，"
                "运行 `strathive --help` 验证命令可用，并告诉我如何调用它。")
-    typer.echo("助理默认安装 strathive-assistant 和 strathive-admin，指令中台独立安装 strathive-instruction。")
+    typer.echo("助理默认安装 strathive-assistant 和 strathive-admin，指令中台独立安装 strathive-instruction。"
+               f"配置 OpenClaw 助理、指令中台和投资经理时，按 {admin} 的安装指南 references/install.md 操作。")
     typer.echo("\n策略 Agent 不需要 StratHive 命令，通过业务 MCP 服务读写账本和行情，可在本机或同一局域网的其他机器上。"
                "请让运维 Agent 启动服务并为策略 Agent 签发令牌，再为策略 Agent 安装 "
                f"{strategy} Skill：{SKILL_REPO}/tree/{tag}/skills/{strategy}"
@@ -126,6 +143,40 @@ def offer_history():
         typer.echo(f"历史组件已安装，数据目录 {result['data_root']}。使用 data sync 按需同步行情。")
     except LedgerError as exc:
         typer.echo(f"历史组件安装未完成：{exc} 账本和原配置保持可用，可稍后重试。", err=True)
+
+
+def unattended(catalog, ledger, *, new=False, source="keep", history=False):
+    """Non-interactive selection for agents. Credentials are never accepted as arguments."""
+    from strathive.adapters.inspect import inspect
+    path = Path(ledger).expanduser().resolve()
+    if not new:
+        require(path.is_file(), f"ledger file does not exist: {path}", "not_found")
+        found = inspect(path)
+        require(found["format"] == "strategy", legacy_message(path), "migration_required")
+    result = {"ledger": SQLiteStore(path, catalog).initialize(existing=not new)}
+    with catalog.refresh_lock():
+        values = settings.settings()
+        values["ledger"] = result["ledger"]["path"]
+        settings.save(values)
+        if source != "keep":
+            config = {"source": "public"}
+            if source == "galaxy":
+                connection = (values.get("connection") or {})
+                require(connection.get("username"), "银河账号需由用户在终端运行 strathive setup 输入。", "source_not_configured")
+                config = {"source": "galaxy", "connection": connection}
+            synced = synchronize(catalog, config)
+            from strathive.data.service import configuration
+            updated = configuration({**values, **config})
+            updated["providers"][config["source"]] = {"connection": config.get("connection", {})}
+            updated["selection"]["reference"] = [config["source"]]
+            settings.save(updated)
+            result["source"] = {"source": config["source"], "count": synced["count"]}
+            result["daily_sync"] = bool(schedule.enable())
+    if history:
+        from strathive.data.history.component import install
+        result["history"] = install(progress=lambda _: None)
+    result["source_configured"] = settings.settings().get("source")
+    return result
 
 
 def run(catalog):

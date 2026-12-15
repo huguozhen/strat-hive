@@ -4,7 +4,21 @@ from typing import Callable
 
 import httpx
 
+from strathive.core.rules import require
 from .instruction_inbox import InstructionInbox, NotSent, Reference
+
+OFFICIAL = "https://open.feishu.cn/open-apis/"
+
+
+def api_base():
+    """Drills may point at a loopback simulator; anything else must be the official endpoint."""
+    import os
+    from urllib.parse import urlsplit
+    base = os.environ.get("STRATHIVE_FEISHU_API") or OFFICIAL
+    url = urlsplit(base)
+    require(base == OFFICIAL or (url.scheme == "http" and url.hostname == "127.0.0.1" and base.endswith("/")),
+            "STRATHIVE_FEISHU_API must be a loopback simulator", "invalid_config")
+    return base
 
 
 class FeishuSender:
@@ -21,7 +35,7 @@ class FeishuSender:
             raise NotSent("token unavailable")
         try:
             response = httpx.post(
-                "https://open.feishu.cn/open-apis/im/v1/messages",
+                api_base() + "im/v1/messages",
                 params={"receive_id_type": "chat_id"},
                 headers={"Authorization": f"Bearer {credential}"},
                 json={"receive_id": chat, "msg_type": "text", "uuid": token,

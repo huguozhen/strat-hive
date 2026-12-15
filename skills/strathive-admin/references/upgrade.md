@@ -1,0 +1,260 @@
+# 升级旧版并接管现有策略
+
+适用于已装 StratHive 0.4.x 或更早版本的机器。目标版本使用单策略账本（格式 1000），新版不会直接打开旧账本，也不会改动它。升级时先在副本上转换出一个新账本文件，核对无误后再切换过去。原账本保持原样，留作审计和回退。
+
+先读[安装、升级与 OpenClaw 协作](install.md)开头的规则，用其中第 1 步确认这是一次升级。第 1 至 3 步用旧版命令完成。之后按[安装指南](install.md)第 2 步校验并安装新版，再从本文第 4 步继续。
+
+## 1. 盘点（只读）
+
+```sh
+W="$HOME/strathive-upgrade/$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$W/inventory"
+C="${XDG_CONFIG_HOME:-$HOME/.config}"
+dpkg-query -W -f='${Version}\n' strathive > "$W/inventory/version.txt"
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ledger", "默认 ~/.local/share/strathive/ledger.sqlite3"))' \
+  "$C/strathive/settings.json"
+for cmd in "remote service status" "remote status" "remote agent list" "remote notify list" \
+           "schedule status all" "data status" "data history status"; do
+  echo "== strathive $cmd"; strathive $cmd
+done > "$W/inventory/strathive.txt" 2>&1
+systemctl --user list-units 'strathive*' --all --no-pager > "$W/inventory/units.txt" 2>&1
+crontab -l 2>/dev/null | grep -n strathive > "$W/inventory/crontab.txt"
+openclaw cron list --all --json > "$W/inventory/openclaw-cron.json" 2>&1
+```
+
+不要读取或复制 `settings.json` 中的银河密码，也不要读取 `remote.json` 中的密钥。向用户汇总以下内容：
+
+- 已装版本、账本路径和账本大小。
+- 业务服务的监听参数，取自 `~/.config/systemd/user/strathive-remote.service` 的 `ExecStart`。以及服务是否启用、正在运行。
+- 授权：每个 Agent 的名称、授权组和对象范围。旧角色 `steward`，或者 `run_*` 授权，都需要换发。
+- 推送订阅：名称、接收地址和所属 Agent。
+- 定时任务：证券目录、历史同步、OpenClaw 定时任务、crontab 中涉及 StratHive 的条目。
+- 还有哪些 Agent 或脚本持有令牌，例如 Hermes、Codex、WorkBuddy 或行情脚本。本机查不到的，请用户逐一列出。
+
+然后请用户确认两件事：
+
+1. 是否所有策略 Agent 都已停止提交，没有结果未知的写入。如有未知结果，先让原 Agent 用原 `request_id` 重试，核清后再继续。
+2. 待执行的指令，是否已在券商端处理并记账，或者确定在切换后再处理。
+
+## 2. 停止写入
+
+向用户说明：停止后，策略 Agent 无法记账和查询行情，盘中停止会中断行情采集。取得同意后执行：
+
+```sh
+strathive remote service disable
+strathive schedule disable all
+pgrep -af 'strathive.*remote serve' || echo "服务已停止"
+```
+
+经用户同意，暂停其他会写入账本的任务。用 `openclaw cron disable ID` 暂停旧的 OpenClaw 定时任务，暂停 crontab 中的条目，并停止外部平台上的投资经理。在 `progress.md` 记下暂停了哪些任务，以便回退时恢复。
+
+## 3. 备份
+
+```sh
+install -d -m 700 "$W/backup"
+strathive db backup --file "$W/backup/ledger-before.sqlite3"
+sha256sum "$W/backup/ledger-before.sqlite3" > "$W/backup/ledger-before.sha256"
+cp -a "$C/strathive" "$W/backup/config-strathive"
+install -d -m 700 "$W/backup/units"; cp -a "$C"/systemd/user/strathive-* "$W/backup/units/" 2>/dev/null
+cp -a "$(openclaw config file)" "$W/backup/openclaw.json" 2>/dev/null
+crontab -l > "$W/backup/crontab" 2>/dev/null
+```
+
+`config-strathive` 中有银河凭据、推送密钥和令牌哈希，只能留在这个权限 700 的目录中，不要打包外传。旧版安装包留作回退。用户手里没有时，可从 GitHub Release 下载同一版本，并校验 `SHA256SUMS`。项目会长期保留 v0.4.3。
+
+然后按[安装指南](install.md)第 2 步下载、校验并安装新版。
+
+## 4. 识别账本格式
+
+```sh
+strathive db inspect --file "$W/backup/ledger-before.sqlite3" --summary > "$W/inspect-before.json"
+```
+
+| `format` | 处理 |
+|---|---|
+| `legacy-0007` | 0.4.x 账本，进入第 5 步 |
+| `legacy-older` | 0.4 以前的账本，先执行下面的"旧格式先升到 0007" |
+| `strategy` | 之前已完成转换，跳到第 6 步，并用 `progress.md` 确认实际使用的新账本 |
+| `unknown`、`empty`，或 `integrity` 不是 `ok` | 停止切换。保留全部文件，恢复旧版服务（见"回退"），报告给用户 |
+
+**旧格式先升到 0007。** 用 v0.4.3 安装包在隔离目录中升级账本副本，不安装旧包，不影响系统：
+
+```sh
+install -d -m 700 "$W/v043"; cd "$W/v043"
+curl -fLO https://github.com/huguozhen/strat-hive/releases/download/v0.4.3/strathive_0.4.3_amd64.deb
+curl -fLO https://github.com/huguozhen/strat-hive/releases/download/v0.4.3/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && dpkg-deb -x strathive_0.4.3_amd64.deb root
+cp "$W/backup/ledger-before.sqlite3" "$W/ledger-0007.sqlite3"
+env XDG_CONFIG_HOME="$W/v043/home/config" XDG_DATA_HOME="$W/v043/home/data" XDG_CACHE_HOME="$W/v043/home/cache" \
+  "$W/v043/root/opt/strathive/python/bin/python3.14" -I -m strathive --db "$W/ledger-0007.sqlite3" db init
+strathive db inspect --file "$W/ledger-0007.sqlite3"
+```
+
+结果应为 `legacy-0007`。之后第 5 步用 `$W/ledger-0007.sqlite3` 作为转换源。
+
+## 5. 预演和转换
+
+转换源是第 3 步的备份，或上一步升级后的副本，不要用正在使用的账本文件。目标文件必须不存在。
+
+```sh
+SRC="$W/backup/ledger-before.sqlite3"          # 或 $W/ledger-0007.sqlite3
+NEW="$HOME/.local/share/strathive/ledger-strategy.sqlite3"
+strathive db convert-strategies --source "$SRC" --target "$NEW" --dry-run > "$W/convert-dry-run.json"
+```
+
+`ok` 为 `false` 时停止。`migration_conflict` 说明旧账中有无法自动解释的数据，例如草稿带有资产。把消息原文报告给用户，不要修改旧账来强行通过。
+
+向用户展示预演结果：
+
+- `mapping`：每条旧运行或旧档案对应的新策略编号和名称。旧编号不能直接当作新编号使用。
+- `pending_deliveries`：尚未确认送达的推送，在第 8 步逐条处理。
+- `unpublished_sources`：旧档案中有未采用的方法编辑，原文只保留在备份中。
+- `detached_reviews`：因策略拆分而与新策略脱离关联的复盘。
+
+用户确认后正式转换。正式转换会重复预演中的全部检查：
+
+```sh
+strathive db convert-strategies --source "$SRC" --target "$NEW" > "$W/convert.json"
+strathive db inspect --file "$NEW" --summary > "$W/inspect-after.json"
+```
+
+比对 `inspect-before.json` 和 `inspect-after.json`：
+
+- 每个账户的现金和持仓应完全一致。
+- 旧版的每条 `runs` 应在新版 `strategies` 中有同号策略，状态一致。
+- 没有运行记录的旧档案会成为新编号的草稿。
+- `last_event_id` 不变。
+
+`NEW` 已存在时，不要删除或覆盖它。转换只在全部成功后才生成目标文件，所以它是一次已完成的转换。用 `db inspect` 确认后从第 6 步继续。
+
+## 6. 切换账本
+
+```sh
+strathive setup --ledger "$NEW" --source keep
+strathive db inspect
+```
+
+`--source keep` 保留原数据源和银河连接，不需要重新输入密码。
+
+## 7. 恢复服务和定时任务
+
+按盘点得到的原监听参数，重新注册业务服务。服务单元里记录了账本路径，必须重新注册：
+
+```sh
+strathive remote service register --listen 127.0.0.1:8765    # 与原参数一致，可重复 --listen/--allow-network
+strathive schedule register all
+```
+
+此时先不要启用服务。完成第 8 步后再启用，避免旧凭证和旧订阅出现在新服务上。
+
+## 8. 换发凭证与推送
+
+```sh
+strathive remote agent migration-plan --report "$W/convert.json" > "$W/grant-plan.json"
+```
+
+向用户逐条说明 `reissue` 中的建议，并取得决定：
+
+- 旧 `steward` 拆分为助理（assistant）和指令中台（instruction）两份凭证。
+- 旧的策略凭证按映射换成新策略编号，每份凭证只管一条策略。覆盖多条策略的旧凭证要拆开。
+- `decision_needed` 为 `true` 的条目，必须由用户决定交给谁，或者直接撤销。
+
+按决定执行。令牌只写入文件。同名重新授权会自动换发新令牌，旧令牌立即失效。
+
+```sh
+strathive remote agent grant NAME --role strategy --strategy 新编号 --token-file 路径
+strathive remote agent revoke 不再使用的名称
+```
+
+本机 Agent 的令牌直接写到其配置引用的路径。外部平台的令牌请用户转交，在报告中登记为"待外部更新"，不要声称已经更新。
+
+推送订阅保留原名称，账本中的推送进度按名称保存。`action` 为 `repoint` 的订阅，用同名重新添加，指向新的指令中台：
+
+```sh
+strathive remote notify add 原订阅名 --agent desk --url http://127.0.0.1:8644/webhooks/strathive --secret-file "$HOME/.config/strathive-bridge/webhook.secret"
+```
+
+`convert.json` 的 `pending_deliveries` 中，只要一个订阅还有未处理的旧投递，这个订阅就会整体暂停。逐条与用户核对接收方是否已收到、指令是否仍有效：
+
+```sh
+strathive db resolve-delivery 投递号 skip     # 已送达，或已经失效
+strathive db resolve-delivery 投递号 retry    # 确认未送达且仍然有效，按原事件号重新签名发送
+```
+
+不确定时选 `skip`，并请用户按指令编号人工跟进。不要为了清空列表而选择 `retry`。
+
+然后启用业务服务和原先启用的定时任务：
+
+```sh
+strathive remote service enable
+strathive schedule enable security-sync      # 只启用盘点时已启用的任务
+strathive remote status
+```
+
+## 9. OpenClaw 与旧任务
+
+按[安装指南](install.md)第 4 步配置助理、指令中台和投资经理。升级时还要处理以下事项：
+
+- 盘点中与 StratHive 相关的旧 OpenClaw 定时任务、crontab 条目和旧接收脚本，逐一请用户决定删除或保留，并确保同一策略只有一个调度来源。`strathive-bridge check` 的 `openclaw.cron` 会列出残留任务。
+- 删除各 Agent 工作区中的旧通用 Skill `strathive`，改用按角色拆分的 Skill。查找方法：`find ~ -maxdepth 6 -type d -path '*skills/strathive'`。删除前请用户确认。
+- 映射中每条未结束的策略，由用户选择托管、外部或暂不安排。外部投资经理需要更新三处：新令牌、新策略编号，以及 `/usr/share/strathive/skills/strathive-manager` 中的 Skill。
+- 旧群或旧消息中的指令没有消息映射。回复旧指令时，在指令中台群写明指令编号。
+
+## 10. 验收与报告
+
+执行[安装指南](install.md)第 5 步的检查，并核对以下内容：
+
+| 项目 | 方法 | 通过条件 |
+|---|---|---|
+| 资产 | `inspect-before.json` 与 `inspect-after.json` | 各账户现金、持仓一致 |
+| 策略归属 | `convert.json` 的 `mapping` | 每条旧运行都有新策略，名称和状态一致 |
+| 历史记录 | `inspect` 的 `records` 与 `last_event_id` | 成交、指令和事件数不少于旧账，事件高水位不变 |
+| 权限 | `remote agent list`、`check` 的 `mcp.*` | 无旧角色。助理不能记成交，中台不能管生命周期 |
+| 服务 | `remote status`、`check` | 业务服务和协调进程各运行一个 |
+| 通知 | `notify list`、`notify test`、`check` 的 `notify.*` | 只有一个接收端，测试消息已到达指令中台群 |
+| 定时任务 | `schedule status all`、`check` 的 `openclaw.cron` | 没有残留、重复或未登记的任务 |
+
+报告格式如下。报告中不包含令牌、密钥或账户明细，只写路径和数量：
+
+```text
+StratHive 升级报告
+版本：旧 → 新；账本：旧文件（保留） → 新文件
+结果：通过 / 未通过（失败位置：第 N 步，error.code，原文）
+资产与归属：账户 N 个一致；策略 N 条（托管 N，外部 N，未安排 N）
+权限：换发 N，撤销 N，待外部更新：…
+通知：订阅 …，旧投递 skip N / retry N
+定时任务：新建 N，删除旧任务 N
+需要用户继续处理：…
+回退：可直接回退 / 不可直接回退（原因：已有新写入或外部投递）
+文件：工作目录 $W，备份、转换报告、预演报告
+```
+
+## 中断后重试
+
+1. 读取 `progress.md`，确认最后完成的步骤，再用第 1 步的命令和 `strathive db inspect` 核对现场。
+2. 各步骤都可以安全重做。下载会重新校验。目标版本已安装时，`apt install` 不会再做改动。转换目标已存在时，直接用 `inspect` 确认，不要重转。同名授权不带 `--rotate` 时不会换发令牌。同名订阅和 OpenClaw 安装重复执行时，结果不变。策略登记只补缺失的步骤。
+3. 停在第 2 至 5 步之间时，旧账本没有任何变化。要回到旧版，按下一节执行。
+
+## 回退
+
+回退的边界取决于新版是否已经产生过写入或外部投递。
+
+**新服务启用之前**，即第 8 步之前，可以直接回退：
+
+```sh
+strathive remote service disable 2>/dev/null; systemctl --user disable --now strathive-bridge 2>/dev/null
+sudo apt install --allow-downgrades "$W/旧版安装包.deb"
+rm -rf "$C/strathive"; cp -a "$W/backup/config-strathive" "$C/strathive"
+cp -a "$W/backup/units/." "$C/systemd/user/"; systemctl --user daemon-reload
+strathive remote service enable
+```
+
+然后恢复第 2 步暂停的任务。OpenClaw 配置改动过的，用 `$W/backup/openclaw.json` 或 `$D/backups/` 中的备份恢复，再重启网关。旧账本从未被修改过。
+
+**新服务启用之后**，不能直接切回旧库。新账本可能已有成交、补价或指令，外部可能已收到推送。正确做法是：
+
+1. 停写。
+2. 分别备份新旧两侧。
+3. 逐项核对切换后新增的成交、补价、指令和投递。
+4. 优先在新版上修复，向前恢复。
+
+不得用旧库覆盖新库，也不得重复发送推送。旧令牌已经失效，旧 Agent 即使回到旧版也需要重新授权。

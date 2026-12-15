@@ -1,4 +1,5 @@
 """Server-side management of the business MCP service, its systemd unit and agent tokens."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -187,6 +188,12 @@ def install(root, output):
 
         access.revoke(access.load(), name)
         output({"agent": name, "revoked": True})
+
+    @agent.command("migration-plan", help="只读：按 db convert-strategies 的报告，列出旧凭证的换发建议与推送订阅的处理方式。")
+    def migration_plan(report: Path = typer.Option(..., help="保存的转换报告 JSON。")):
+        from strathive.remote import access, migration
+
+        output(migration.plan(access.load(), json.loads(report.read_text(encoding="utf-8"))))
 
     @agent.command("grants", help="列出授权组及其包含的业务工具。")
     def grants_help():

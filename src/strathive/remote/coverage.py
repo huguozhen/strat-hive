@@ -71,7 +71,7 @@ RETIRED = {
 DIAGNOSTICS = {"security lookup": "security_lookup", "data bars": "history_bars", "data quote": "reference_quote"}
 
 MANAGEMENT = frozenset({
-    "setup", "db convert-strategies", "db resolve-delivery", "db init", "db backup", "db restore", *DIAGNOSTICS,
+    "setup", "db inspect", "db convert-strategies", "db resolve-delivery", "db init", "db backup", "db restore", *DIAGNOSTICS,
     "security import", "security sync", "security sync-status",
     "data configure", "data status", "data doctor", "data sync",
     "data history run", "data history backfill", "data history retry-cell", "data history fill-cell",
@@ -81,7 +81,7 @@ MANAGEMENT = frozenset({
     "data history maintain", "data history clean-staging",
     # Added by F003; server-side only.
     "remote serve", "remote status", "remote agent grant", "remote agent list", "remote agent revoke",
-    "remote agent grants", "remote notify add", "remote notify list", "remote notify remove", "remote notify test",
+    "remote agent grants", "remote agent migration-plan", "remote notify add", "remote notify list", "remote notify remove", "remote notify test",
     "remote service register", "remote service enable", "remote service disable",
     "remote service status",
     "schedule register", "schedule enable", "schedule disable", "schedule status",

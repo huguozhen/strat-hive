@@ -1,0 +1,215 @@
+"""Read-only preflight and acceptance checks. Reports facts and file names, never secret values."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+from strathive import schedule
+from strathive.remote import access, notify
+from .hosting import Registry
+from .platform import feishu_credentials, openclaw_command
+
+UNIT = "strathive-bridge"
+ASSISTANT = {"strategy_create", "strategy_start", "account_open"}
+DESK = {"trade_record", "instruction_transition"}
+
+
+class Report:
+    def __init__(self):
+        self.checks = []
+
+    def add(self, name, ok, detail=None, *, warn=False):
+        self.checks.append({"check": name, "status": "ok" if ok else ("warn" if warn else "fail"),
+                            **({"detail": detail} if detail is not None else {})})
+
+    def guard(self, name, call, **options):
+        try:
+            ok, detail = call()
+        except Exception as exc:  # report and continue; a check must never stop the others
+            ok, detail = False, f"{type(exc).__name__}: {str(exc)[:200]}"
+        self.add(name, ok, detail, **options)
+
+
+def private(path):
+    return path.is_file() and path.stat().st_mode & 0o077 == 0
+
+
+def run(cfg, root, platform):
+    report = Report()
+    files = {"assistant_token": Path(cfg["assistant_token"]), "instruction_token": Path(cfg["instruction_token"]),
+             "webhook_secret": Path(cfg["webhook_secret"]), "bridge_token": root / "bridge.token"}
+    for name, path in files.items():
+        report.add(f"file.{name}", private(path), str(path) if not path.is_file() else
+                   ("0600" if private(path) else "permissions too open"))
+    report.guard("feishu.credentials", lambda: (True, feishu_credentials(cfg["openclaw_config"])[2]))
+    report.guard("openclaw.version", lambda: _openclaw_version(cfg))
+    report.guard("openclaw.validate", lambda: _validate(cfg))
+    oc = _read(cfg["openclaw_config"])
+    report.guard("openclaw.plugin", lambda: _plugin(cfg, root, oc))
+    report.guard("openclaw.agents", lambda: _agents(cfg, root, oc))
+    report.guard("openclaw.main_tools", lambda: _main_tools(oc), warn=True)
+    remote = access.load()
+    report.guard("mcp.assistant", lambda: _role(cfg, "assistant_token", ASSISTANT, DESK))
+    report.guard("mcp.instruction", lambda: _role(cfg, "instruction_token", DESK, ASSISTANT))
+    report.guard("notify.subscription", lambda: _subscription(cfg, remote))
+    report.guard("notify.single_receiver", lambda: _single_receiver(cfg, remote))
+    registry = Registry(root / "hosting.db", cfg["instance"]) if (root / "hosting.db").exists() else None
+    report.guard("hosting.assignments", lambda: _assignments(registry))
+    report.guard("openclaw.cron", lambda: _cron(platform, registry, oc))
+    report.guard("coordinator.single", lambda: _single(root))
+    report.guard("coordinator.service", lambda: _unit(UNIT), warn=True)
+    report.guard("strathive.service", lambda: _unit("strathive-remote"), warn=True)
+    failed = [c["check"] for c in report.checks if c["status"] == "fail"]
+    return {"ok": not failed, "failed": failed, "checks": report.checks}
+
+
+def _read(path):
+    return json.loads(Path(path).read_text())
+
+
+def _openclaw(cfg, *args, timeout=55):
+    return subprocess.run([*openclaw_command(cfg), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _openclaw_version(cfg):
+    out = _openclaw(cfg, "--version")
+    return out.returncode == 0, (out.stdout.strip().splitlines() or [""])[0][:80]
+
+
+def _validate(cfg):
+    out = _openclaw(cfg, "config", "validate")
+    return out.returncode == 0, (out.stdout + out.stderr).strip().splitlines()[-1][:200] if out.returncode else "valid"
+
+
+def _plugin(cfg, root, oc):
+    entry = oc.get("plugins", {}).get("entries", {}).get("strathive-bridge", {})
+    expected = dict(directory=str(root), port=cfg["port"], owner=cfg["owner"], chat=cfg["desk"])
+    paths = oc.get("plugins", {}).get("load", {}).get("paths", [])
+    plugin = str(Path(__file__).with_name("plugin"))
+    allow = oc.get("plugins", {}).get("allow")
+    ok = entry.get("enabled") is True and entry.get("config") == expected and plugin in paths and (
+        allow is None or "strathive-bridge" in allow)
+    stale = [p for p in paths if p.endswith("coordination/plugin") and p != plugin]
+    return ok and not stale, {"loaded_from": plugin, "stale_paths": stale} if stale or not ok else "configured"
+
+
+def _agents(cfg, root, oc):
+    entries = oc.get("agents", {}).get("entries", {})
+    desk = entries.get("instruction", {})
+    bound = [b for b in oc.get("bindings", []) if b.get("match", {}).get("peer") == {"kind": "group", "id": cfg["desk"]}]
+    channel = oc.get("channels", {}).get("feishu", {})
+    ok = ("main" in entries and desk.get("workspace") == str(root / "workspaces" / "instruction")
+          and [b["agentId"] for b in bound] == ["instruction"] and channel.get("allowFrom") == [cfg["owner"]]
+          and channel.get("groupSenderAllowFrom") == [cfg["owner"]] and channel.get("requireMention") is True)
+    return ok, {"agents": sorted(entries), "desk_bindings": len(bound)}
+
+
+def _main_tools(oc):
+    tools = oc.get("agents", {}).get("entries", {}).get("main", {}).get("tools", {})
+    profile = tools.get("profile") or oc.get("tools", {}).get("profile") or "default"
+    daily = profile == "minimal" and "exec" not in tools.get("alsoAllow", [])
+    return daily, {"profile": profile, "level": "daily" if daily else "admin (can run commands)"}
+
+
+def _role(cfg, key, present, absent):
+    from .service import mcp_client
+    names = set(mcp_client(cfg["mcp"], cfg[key])("tools/list", {}))
+    return present <= names and not absent & names, {"tools": len(names)}
+
+
+def _subscription(cfg, remote):
+    entry = notify.subscriptions(remote).get(cfg["subscription"])
+    if not entry:
+        return False, "subscription missing"
+    agent = remote.get("agents", {}).get(entry["agent"], {})
+    url = urlsplit(entry["url"])
+    ok = (agent.get("format_version") == 2 and "instruction_record" in agent.get("grants", ())
+          and url.hostname == "127.0.0.1" and url.port == cfg["port"] and url.path == "/webhooks/strathive")
+    return ok, {"agent": entry["agent"], "url": entry["url"]}
+
+
+def _single_receiver(cfg, remote):
+    targets = {}
+    for name, entry in notify.subscriptions(remote).items():
+        agent = remote.get("agents", {}).get(entry["agent"], {})
+        if "instruction_record" in agent.get("grants", ()) or entry["url"].endswith("/webhooks/strathive"):
+            targets[name] = entry["url"]
+    return len(targets) == 1, targets
+
+
+def _assignments(registry):
+    if registry is None:
+        return True, "no strategies registered"
+    items = registry.all()
+    chats = [i.chat for i in items if i.chat and i.step != "archived"]
+    failing = {i.strategy: f"{i.step}: {i.error}" for i in items if i.error}
+    return len(chats) == len(set(chats)) and not failing, {
+        "registered": len(items), "managed": sum(i.mode == "managed" for i in items),
+        "external": sum(i.mode == "external" for i in items), "failing": failing,
+        "shared_groups": len(chats) - len(set(chats))}
+
+
+def _cron(platform, registry, oc):
+    jobs = platform.cli("cron", "list", "--all")["jobs"]
+    known = {}
+    if registry:
+        for item in registry.all():
+            for kind, job in item.jobs.items():
+                known[job] = (registry.name(item.strategy), kind)
+    ours = [j for j in jobs if str(j.get("name", "")).startswith("strathive.")]
+    orphans = [j["name"] for j in ours if j["id"] not in known]
+    seen, duplicates = set(), []
+    for job in ours:
+        key = known.get(job["id"])
+        if key in seen:
+            duplicates.append(job["name"])
+        seen.add(key)
+    others = [j.get("name") for j in jobs if j not in ours and "strathive" in json.dumps(j, ensure_ascii=False).lower()]
+    return not orphans and not duplicates and not others, {
+        "managed_jobs": len(ours), "orphans": orphans, "duplicates": duplicates, "unmanaged_mentions": others}
+
+
+def _single(root):
+    with (root / "operator.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True, "running"
+        return False, "no coordinator process holds the directory"
+
+
+def _unit(name):
+    if not (schedule.unit_directory() / f"{name}.service").exists():
+        return False, "not registered"
+    state = dict(line.split("=", 1) for line in schedule.systemctl(
+        "show", f"{name}.service", "-p", "UnitFileState,ActiveState,NRestarts").stdout.splitlines() if "=" in line)
+    return state.get("ActiveState") == "active" and state.get("UnitFileState") == "enabled", state
+
+
+def register_service(config, cfg):
+    """Write the user unit; enabling stays an explicit `systemctl --user enable --now strathive-bridge`."""
+    root = config.parent
+    found = shutil.which(openclaw_command(cfg)[0])
+    path = ":".join(dict.fromkeys(p for p in [os.path.dirname(found) if found else None,
+                                                 "/usr/local/bin", "/usr/bin", "/bin"] if p))
+    quote = lambda value: schedule.systemd_quote(str(value), command_arg=True)
+    lines = ["[Unit]", "Description=StratHive OpenClaw coordinator", "After=network-online.target strathive-remote.service",
+             "", "[Service]", "Type=simple",
+             f"ExecStart={quote(sys.executable)} -I -m strathive.coordination serve --config {quote(config)}",
+             f"Environment={schedule.systemd_quote('PATH=' + path)}", "UMask=0077", "Restart=on-failure",
+             "RestartSec=10", "TimeoutStopSec=90"]
+    if (root / "feishu.env").exists():
+        lines.append(f"EnvironmentFile={quote(root / 'feishu.env')}")
+    for name in schedule.XDG:
+        if name in os.environ:
+            lines.append(f"Environment={schedule.systemd_quote(f'{name}={os.environ[name]}')}")
+    lines += ["", "[Install]", "WantedBy=default.target", ""]
+    directory = schedule.unit_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{UNIT}.service").write_text("\n".join(lines), encoding="utf-8")
+    schedule.systemctl("daemon-reload")
+    return {"unit": str(directory / f"{UNIT}.service"), "enable": f"systemctl --user enable --now {UNIT}"}

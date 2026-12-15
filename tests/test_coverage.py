@@ -33,7 +33,7 @@ def leaves(command=None, path=()):
 def test_cli_is_administration_only():
     commands = set(leaves())
     assert commands == MANAGEMENT and not set(RETIRED) & commands
-    assert len(RETIRED) == 60 and len(MANAGEMENT) == 51  # includes offline conversion and delivery review
+    assert len(RETIRED) == 60 and len(MANAGEMENT) == 53  # includes offline conversion, delivery review, ledger inspection and grant plan
     assert set(RETIRED.values()) | set(DIAGNOSTICS.values()) <= access.TOOLS
 
 
