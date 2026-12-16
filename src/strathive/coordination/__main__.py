@@ -47,6 +47,7 @@ def main():
     parser.add_argument("--level", choices=["daily", "admin"])
     parser.add_argument("--require-mention", choices=["on", "off"],
                         help="mention: off lets the owner talk in the manager group without @")
+    parser.add_argument("--restore-desk", action="store_true", help="install: restore missing desk settings from backup")
     parser.add_argument("--dry-run", action="store_true", help="install/permissions: list config changes only")
     args = parser.parse_args()
     try:
@@ -71,7 +72,7 @@ def main():
             if args.action == "install":
                 if not args.dry_run and not (root / "bridge.token").exists():
                     atomic(root / "bridge.token", secrets.token_urlsafe(32))
-                print(json.dumps(host.install(dry_run=args.dry_run), ensure_ascii=False, indent=1))
+                print(json.dumps(host.install(dry_run=args.dry_run, restore_desk=args.restore_desk), ensure_ascii=False, indent=1))
                 return 0
             if args.action == "permissions":
                 require(args.level, "--level daily|admin required")

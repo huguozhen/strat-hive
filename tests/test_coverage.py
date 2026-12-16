@@ -263,3 +263,19 @@ def test_snapshot_leases_expire_and_extend(tmp_path, monkeypatch):
     assert set(backend.leases(later)) == {7}
     with pytest.raises(LedgerError):
         backend.lease(7, 0)
+
+
+def test_calendar_retries_truncated_provider_and_distinguishes_unknown(ledger):
+    from types import SimpleNamespace
+    stale = SimpleNamespace(calendar=lambda market: ["2026-12-11", "2026-12-15"])
+    full = SimpleNamespace(calendar=lambda market: ["2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16"])
+    data = Data(config={"providers": {}, "selection": {"calendar": ["galaxy", "cnequity"]}},
+                providers={"galaxy": stale, "cnequity": full}, catalog=ledger.store.catalog)
+    reader = Business(ledger, agent("market_read"), KEY, Market(data, Intraday([])))
+    def check(date):
+        return reader.call("market_calendar", dict(start=date, end=date, details=True))
+    assert check("2026-12-16")["source"] == "cnequity"
+    assert check("2026-12-16")["is_trading_day"]
+    assert not check("2026-12-12")["is_trading_day"]
+    assert reader.call("market_calendar", {})[-1] == "2026-12-16"
+    assert code(lambda: check("2026-12-17")) == "source_unavailable"

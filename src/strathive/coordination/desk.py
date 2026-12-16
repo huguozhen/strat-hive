@@ -13,12 +13,23 @@ import secrets
 import sqlite3
 import time
 
-from strathive.core.rules import LedgerError, require
+from strathive.core.rules import SHANGHAI, LedgerError, require
 from strathive.remote.instruction_inbox import InstructionInbox
 
 
 def _key(*parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def _fill_price(fill):
+    try:
+        price = Decimal(str(fill["price"]))
+        at = datetime.fromisoformat(fill["effective_at"])
+    except (InvalidOperation, TypeError, ValueError):
+        raise LedgerError("invalid_input", "请核对准确成交价和时间。") from None
+    require(price.is_finite() and price > 0 and at.tzinfo and type(fill["quantity"]) is int
+            and fill["quantity"] > 0, "请核对成交价、数量和带时区的时间。")
+    return price
 
 
 class Desk:
@@ -70,7 +81,7 @@ class Desk:
                 require(seen[0] == fingerprint, "消息发生变化，请重新发送。", "request_conflict")
                 return {"duplicate": True}
             context = {"text": text, "parent": parent, "card_action": card_action}
-            ids = set(re.findall(r"[#＃]([1-9][0-9]{0,17})(?![0-9])", text))
+            ids = set(re.findall(r"[#＃]([1-9][0-9]{0,17})(?![0-9])", re.sub(r"策略\s*[#＃]", "策略", text)))
             if ids:
                 context["ident"] = int(next(iter(ids)))
                 context["ambiguous"] = len(ids) > 1
@@ -108,7 +119,7 @@ class Desk:
                     db.execute("UPDATE desk_turn SET context=? WHERE scope=?", (json.dumps(context), self.scope))
                 return result
             if action == "clarify":
-                require("revision" in context, "请引用原通知或带上 #编号。")
+                require("revision" in context or fields == {"action": "人工成交"}, "请引用原通知或带上 #编号。")
                 db.execute("UPDATE desk_turn SET awaiting=1 WHERE scope=?", (self.scope,))
                 return {"awaiting": True}
             require(context["card_action"] in (None, action), "卡片操作不一致，请重新引用原通知。")
@@ -161,6 +172,8 @@ class Desk:
 
     def _prepare(self, db, context, action, args):
         standalone = {
+            "人工成交": ({"strategy_id", "security", "side", "quantity", "price", "reason"},
+                         {"effective_at", "external_source", "external_trade_id"}),
             "更正": ({"trade_id", "reason", "changes"}, set()),
             "作废": ({"trade_id", "reason"}, set()),
             "待归属": ({"account_id", "source", "payload", "reason"}, {"external_trade_id", "candidate_strategy_id"}),
@@ -170,6 +183,23 @@ class Desk:
             require(not context["parent"] and not context.get("ident"), "请单独发起回单处理，不能引用其他指令。")
             required, optional = standalone[action]
             require(required <= args.keys() <= required | optional, "请核对回单字段 " + ", ".join(sorted(required)))
+            if action == "人工成交":
+                require(type(args["strategy_id"]) is int and args["strategy_id"] > 0
+                        and args["side"] in ("buy", "sell")
+                        and all(isinstance(args[k], str) and args[k].strip() for k in ("security", "reason")),
+                        "请核对策略、证券、方向和下单理由。")
+                args.setdefault("effective_at", datetime.fromtimestamp(self.clock(), SHANGHAI).isoformat(timespec="seconds"))
+                price = _fill_price(args)
+                direction = "买入" if args["side"] == "buy" else "卖出"
+                detail = (f"人工成交 · 策略 {args['strategy_id']}（无关联指令）\n"
+                          f"{direction} {args['security']} × {args['quantity']}，成交价 {price}\n"
+                          f"时间 {args['effective_at']}\n理由 {args['reason']}")
+                if "external_source" in args or "external_trade_id" in args:
+                    require(all(isinstance(args.get(k), str) and args[k].strip()
+                                for k in ("external_source", "external_trade_id")), "券商和成交编号请一起提供或同时省略。")
+                    detail += f"\n券商 {args['external_source']}，成交编号 {args['external_trade_id']}"
+                # _commit persists the preview and uses the confirmation message as the idempotency key.
+                return self._confirm(db, ["trade_record", args], detail)
             if action in {"作废", "更正"}:
                 tool = "trade_void" if action == "作废" else "trade_correct"
                 preview = self.call(tool + "_preview", args)
@@ -208,13 +238,7 @@ class Desk:
                     "回单需含 security、side、price、quantity、effective_at、external_source、external_trade_id。")
             require(all(isinstance(fill[k], str) and fill[k].strip() for k in ("external_source", "external_trade_id")),
                     "请核对券商和成交编号。")
-            try:
-                price = Decimal(str(fill["price"]))
-                at = datetime.fromisoformat(fill["effective_at"])
-            except (InvalidOperation, TypeError, ValueError):
-                raise LedgerError("invalid_input", "请核对准确成交价和时间。") from None
-            require(price.is_finite() and price > 0 and at.tzinfo and type(fill["quantity"]) is int
-                    and fill["quantity"] > 0, "请核对成交价、数量和带时区的时间。")
+            price = _fill_price(fill)
             require(fill["side"] == item["side"] and fill["security"] in (item["symbol"], item["symbol"].split(".")[-1]),
                     "证券或方向与指令不符。")
             tool = "trade_record"
@@ -236,6 +260,8 @@ class Desk:
 
     def _receipt(self, tool, args, result):
         if tool == "trade_record":
+            if "instruction_id" not in args:
+                return f"策略 {args['strategy_id']} 人工成交已记录，编号 {result['id']}。" + result.get("warning", "")
             result = self.call("instruction_query", {"instruction_id": args["instruction_id"]})
         if "instruction_id" in args:
             return (f"指令 #{args['instruction_id']} 已记录。已成交 {result['filled_quantity']}，"

@@ -241,7 +241,7 @@ class Platform:
             atomic(self.config_path, content)
 
     def backup(self, original):
-        path = self.root / "backups" / f"openclaw-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}.json"
+        path = self.root / "backups" / f"openclaw-{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns()}-{os.getpid()}.json"
         atomic(path, original)
         return path
 
@@ -285,7 +285,7 @@ class Platform:
         existing = entries.get("instruction")
         require(not existing or existing.get("workspace") == str(desk_path), "agent collision: instruction",
                 "openclaw_config")
-        entries["instruction"] = dict(name="指令中台", workspace=str(desk_path),
+        entries["instruction"] = dict(existing or {}, name="指令中台", workspace=str(desk_path),
                                       tools={"profile": "minimal", "alsoAllow": ["strathive_desk"], "agentToAgent": {"send": []}})
         plugins = cfg.setdefault("plugins", {})
         plugin = "strathive-bridge"
@@ -308,10 +308,32 @@ class Platform:
         ownership(cfg)
         return cfg
 
-    def install(self, dry_run=False):
+    def _desk_backup(self, entry):
+        for path in sorted((self.root / "backups").glob("openclaw-*.json"), reverse=True):
+            try:
+                old = json.loads(path.read_text())["agents"]["entries"]["instruction"]
+                if old["workspace"] != entry["workspace"]:
+                    continue
+                fields = {k: old[k] for k in ("model", "runtime", "identity") if k not in entry and old.get(k)}
+                if fields:
+                    return path, fields
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+        return None, {}
+
+    def install(self, dry_run=False, restore_desk=False):
         original = self.config_path.read_text()
         cfg = self.prepare(json.loads(original))
+        entry = cfg["agents"]["entries"]["instruction"]
+        path, fields = self._desk_backup(entry)
+        if restore_desk:
+            require(fields, "没有可恢复的同工作区中台配置，请手动核对模型。", "openclaw_config")
+            entry.update(fields)
         result = dict(config=str(self.config_path), changes=changes(json.loads(original), cfg), dry_run=dry_run)
+        if fields:
+            result["desk_backup"] = dict(path=str(path), fields=list(fields), restore=restore_desk)
+        if not entry.get("model"):
+            result["warning"] = "指令中台将继承默认模型，请核对模型和登录状态。"
         if dry_run:
             return result
         self.feishu.verify(self.cfg["desk"])

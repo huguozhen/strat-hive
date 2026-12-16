@@ -121,3 +121,13 @@ def test_the_feed_pages_filters_and_starts_at_the_present(ledger):
         ledger.events(after=0, names=["instruction.accepted"])
     with pytest.raises(LedgerError, match="limit"):
         ledger.events(after=0, limit=0)
+
+
+def test_notification_keeps_full_reason_in_ledger(ledger):
+    clock, _, sid = setup_strategy(ledger)
+    reason = "价格进入区间。\n" + "详细分析" * 30
+    ledger.submit_instruction(sid, "159915", "buy", dict(TERMS, valid_from=clock.at), reason=reason)
+    data = ledger.events(after=0)["events"][-1]["data"]
+    assert data["reason"] == reason
+    assert "\n\n买入 159915" in data["text"] and "…\n\n" in data["text"]
+    assert reason not in data["text"]

@@ -268,9 +268,10 @@ strathive remote service enable
 2. 经用户同意，停止协调进程和业务服务：`systemctl --user stop strathive-bridge`，`strathive remote service disable`。
 3. 备份账本：`strathive db backup --file "$W/backup/ledger-before.sqlite3"`。备份 `~/.config/strathive-bridge` 时保持目录权限 700。
 4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。
-5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now strathive-bridge`；最后执行 `openclaw gateway restart`，让插件和 Skill 重新加载。
+5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload`。保持 Bridge 停止，避免安装时锁冲突。
 6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。从 0.5.0 或 0.5.1 升级时，这一步还会补上 `agents.ownership` 和群绑定的飞书账号，经理群在协调进程下一轮同步时修正。已托管的经理在下一轮同步时恢复完整能力，StratHive 原先替它们建的检查和汇报任务会被删除。请提醒用户：需要定时检查或汇报的，直接告诉对应经理自己安排。
-7. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。
+7. 核对 agents.entries.instruction 的 model、runtime、identity。若旧版清掉了设置，检查预演的 desk_backup 路径和字段，确认属于同一工作区且确需恢复，再给第 6 步命令加 `--restore-desk --dry-run` 预览。确认后仅去掉 `--dry-run` 执行。恢复只补缺失字段。没有合适备份时请本人核定模型并手动配置。执行 `systemctl --user enable --now strathive-bridge`，待经理工作区同步后执行 `openclaw gateway restart`，实测中台对话和经理自建会话，核对当天 market_calendar 的来源和覆盖；数据不足请报告未知。
+8. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。
 
 同格式升级可以回退：停止服务，安装原版本的 deb，恢复原服务单元后启动。回退前若有新写入，不要用备份覆盖账本。
 

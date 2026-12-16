@@ -285,10 +285,23 @@ class MarketTools:
         symbols, unsupported = market.available(securities)
         return {**market.data.quotes(symbols, offline=offline), 'unsupported': unsupported}
 
-    def market_calendar(self, market: Literal["SH", "SZ"] = "SH", start: str | None = None, end: str | None = None):
-        """Trading days (YYYY-MM-DD, inclusive bounds) from the configured calendar source."""
-        days = self._market().data.calendar(market)
-        return [d for d in days if (start is None or d >= start) and (end is None or d <= end)]
+    def market_calendar(self, market: Literal["SH", "SZ"] = "SH", start: str | None = None,
+                        end: str | None = None, details: bool = False):
+        """Inclusive trading days. Set start=end for a session check. Uncovered dates raise
+        source_unavailable, never imply closure. details adds source and observed bounds."""
+        from strathive.data.history.bars import day
+        for bound in (start, end):
+            if bound is not None:
+                day(bound)
+        require(not start or not end or start <= end, "开始日期不能晚于结束日期。")
+        source, days = self._market().data.calendar_range(market, start, end, latest=True)
+        result = [d for d in days if (start is None or d >= start) and (end is None or d <= end)]
+        if not details:
+            return result
+        response = dict(days=result, source=source, first_session=days[0], last_session=days[-1])
+        if start and start == end:
+            response["is_trading_day"] = bool(result)
+        return response
 
     def market_close(self, securities: list[str], session_date: str):
         """Official unadjusted close of each security for one completed session, with its source."""
