@@ -31,11 +31,12 @@ class NotSent(Exception):
 
 class InstructionInbox:
     def __init__(self, path: Path, *, source: str, secret: str, chat: str, owner: str,
-                 send: Callable[[str, str, str], str], clock=time.time):
+                 send: Callable[[str, str | dict, str], str], clock=time.time):
         if not all((source, secret, chat, owner)):
             raise ValueError("a fixed source, secret, chat and owner are required")
         self.path, self.source, self.secret = path, source, secret
         self.chat, self.owner, self.send, self.clock = chat, owner, send, clock
+        self.send_instruction = None
         with closing(sqlite3.connect(path)) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS delivery (
                 source TEXT NOT NULL, event TEXT NOT NULL, digest TEXT NOT NULL,
@@ -86,7 +87,8 @@ class InstructionInbox:
 
             token = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(key)))
             try:
-                message = self.send(self.chat, text, token)
+                message = (self.send_instruction(payload, token) if self.send_instruction and not probe
+                           else self.send(self.chat, text, token))
             except NotSent:
                 with db:
                     db.execute("DELETE FROM delivery WHERE source=? AND event=? AND message IS NULL", key)

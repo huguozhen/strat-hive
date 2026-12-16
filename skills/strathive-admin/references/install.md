@@ -244,3 +244,11 @@ strathive-bridge permissions --config "$D/config.json" --level daily
 ```
 
 以后需要维护时，由用户在终端执行 `strathive-bridge permissions --config ~/.config/strathive-bridge/config.json --level admin`，暂时恢复安装时的权限，完成后再改回 `daily`。安装运维 Skill 本身不授予任何系统权限。
+
+## 飞书指令卡和文字记账
+
+复用 OpenClaw 已连接的飞书自建应用。在飞书开发者后台的“事件与回调”中启用长连接回调，订阅卡片回传交互 `card.action.trigger`，按平台要求发布配置。确认机器人可以发送并更新自己的消息。不要另开一条长连接。仍须使用本人和机器人所在的专用私有群。
+
+升级时先停 Bridge，按升级指南执行 `strathive-bridge install` 刷新插件和中台工作区。启动 Bridge 后完整重启 OpenClaw Gateway。约一分钟内运行 `strathive-bridge check` 查看 `openclaw.cards`。心跳仅证明本地已接管卡片回调，在指令中台 @ 机器人发送“记一笔”，核对表单显示。用测试账本验证按钮提交，生产环境不要提交虚构交易。
+
+适配器基于开发机 OpenClaw 2026.12.11 的飞书 SDK 注册接口，按默认状态目录或 OPENCLAW_STATE_DIR 查找飞书插件。上游改变加载方式或 SDK 时可能无法接入。未检测到适配器心跳时，新通知自动用文字，保留原消息引用和人工记账。若飞书后台未订阅回调，仍可能收到卡片但按钮无响应，此时引用指令 @ 机器人用文字反馈。未收到成功回执先查成交。

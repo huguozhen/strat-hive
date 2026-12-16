@@ -42,3 +42,24 @@ test("only the owner's assistant session can delegate, and the desk claims only 
     turn:"abc",fields:{reason:"等待"}});
   assert.deepEqual(await hook({...event,messageId:"om_confirm"},desk), {handled:true,text:"已记录"});
 });
+
+import {attachCards} from "../src/strathive/coordination/plugin/cards.js";
+
+test("card adapter preserves submitted fields, checks actor and chat, and delegates unrelated events", async () => {
+  class Dispatcher {
+    register(handlers) { this.handler = handlers["card.action.trigger"]; return this; }
+  }
+  const sent = [];
+  attachCards(Dispatcher, {owner:"owner", chat:"desk", session:"session",
+    post:async body=>{sent.push(body);return {result:{accepted:true}}}});
+  const dispatcher = new Dispatcher().register({"card.action.trigger":async () => "original"});
+  const fields = {strategy_id:"1",security:"158041",side:"buy",price:"0.678",quantity:"3000",reason:"低开加仓"};
+  const event = {operator:{open_id:"owner"},context:{open_chat_id:"desk",open_message_id:"om_test"},
+    action:{value:{strathive:"submit",version:"v1"},form_value:fields}};
+  assert.equal(await dispatcher.handler({action:{value:{other:1}}}),"original");
+  assert.equal((await dispatcher.handler({...event,operator:{open_id:"other"}})).toast.type,"error");
+  assert.equal((await dispatcher.handler({...event,context:{open_chat_id:"other"}})).toast.type,"error");
+  assert.equal((await dispatcher.handler(event)).toast.type,"info");
+  assert.deepEqual(sent,[{op:"cards_ready",session:"session"},
+    {op:"card",session:"session",sender:"owner",message:"om_test",action:"submit",version:"v1",fields}]);
+});

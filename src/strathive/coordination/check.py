@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 from strathive import schedule
@@ -51,6 +52,9 @@ def run(cfg, root, platform):
     report.guard("openclaw.validate", lambda: _validate(cfg))
     oc = _read(cfg["openclaw_config"])
     report.guard("openclaw.plugin", lambda: _plugin(cfg, root, oc))
+    heartbeat = root / "cards.ready"
+    connected = heartbeat.exists() and 0 <= time.time() - heartbeat.stat().st_mtime < 55
+    report.add("openclaw.cards", connected, "local adapter ready" if connected else "no heartbeat, using text", warn=True)
     report.guard("openclaw.agents", lambda: _agents(cfg, root, oc))
     report.guard("openclaw.main_tools", lambda: _main_tools(oc), warn=True)
     remote = access.load()

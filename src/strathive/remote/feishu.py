@@ -26,7 +26,7 @@ class FeishuSender:
     def __init__(self, token: Callable[[], str]):
         self.token = token
 
-    def __call__(self, chat: str, text: str, token: str) -> str:
+    def __call__(self, chat: str, text: str | dict, token: str) -> str:
         try:
             credential = self.token()
         except (OSError, httpx.HTTPError) as exc:
@@ -38,8 +38,8 @@ class FeishuSender:
                 api_base() + "im/v1/messages",
                 params={"receive_id_type": "chat_id"},
                 headers={"Authorization": f"Bearer {credential}"},
-                json={"receive_id": chat, "msg_type": "text", "uuid": token,
-                      "content": json.dumps({"text": text}, ensure_ascii=False)},
+                json={"receive_id": chat, "msg_type": "interactive" if isinstance(text, dict) else "text", "uuid": token,
+                      "content": json.dumps(text if isinstance(text, dict) else {"text": text}, ensure_ascii=False)},
                 timeout=4, follow_redirects=False, trust_env=False)
             if response.status_code in {401, 403, 429}:
                 raise NotSent("Feishu rejected the request")

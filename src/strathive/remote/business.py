@@ -150,7 +150,7 @@ class Business(MarketTools):
                      reason: str = '', note: str = '', instruction_id: int | None = None,
                      instruction_revision_id: int | None = None, external_source: str | None = None,
                      external_trade_id: str | None = None,
-                     expected_instruction_revision: int | None = None):
+                     expected_instruction_revision: int | None = None, finish_reason: str | None = None):
         """Record a verified fill from a broker receipt."""
         self._strategy(strategy_id)
         args = dict(strategy_id=strategy_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
@@ -162,12 +162,28 @@ class Business(MarketTools):
             require(instruction_id is not None, "instruction ID required for revision check")
             inputs["expected_instruction_revision"] = expected_instruction_revision
 
+        if finish_reason is not None:
+            require(expected_instruction_revision is not None and finish_reason.strip(),
+                    "finishing the remainder requires a verified instruction revision and reason")
+            self.principal.allow("instruction_transition")
+            inputs["finish_reason"] = finish_reason
+
         def record(app, tx):
             if expected_instruction_revision is not None:
                 row = self.principal.lookup(tx, "instruction", instruction_id)
                 require(row["strategy_id"] == strategy_id and row["revision"] == expected_instruction_revision,
                         "instruction changed, check the receipt again", "revision_conflict")
-            return app.record_trade(**args)
+            result = app.record_trade(**args)
+            if finish_reason is not None:
+                require(result.get("instruction_id") == instruction_id, "receipt belongs to another instruction")
+                current = app.instructions(instruction_id)
+                if current["status"] == "executing":
+                    target = current["revision_record"]["terms"]["quantity_min"]
+                    action = "complete" if current["filled_quantity"] >= target else "cancel"
+                    self.principal.transition(action)
+                    app.change_instruction(instruction_id, action, expected_revision=current["revision"],
+                                           reason=finish_reason, source=self.principal.name)
+            return result
 
         return self._write('trade.add', request_id, inputs, record)
 
