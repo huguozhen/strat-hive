@@ -25,7 +25,7 @@ ls -la "${XDG_CONFIG_HOME:-$HOME/.config}/strathive" 2>/dev/null
 | 现场 | 结论 | 去向 |
 |---|---|---|
 | 没有安装包，也没有 `~/.config/strathive` | 新装 | 第 2 步，然后第 3、4 步 |
-| 已装 0.5.x 且低于目标版本，`strathive db inspect` 的 `format` 为 `strategy` | 同格式升级 | 按[升级](upgrade.md)末尾“同格式升级”处理 |
+| 已装 0.5.x 或 0.6.x，且低于目标版本，`strathive db inspect` 的 `format` 为 `strategy` | 同格式升级 | 按[升级](upgrade.md)末尾“同格式升级”处理 |
 | 已装版本低于目标版本，或有配置目录但命令不存在 | 升级 | 先按[升级](upgrade.md)完成盘点、停写和备份，再回第 2 步 |
 | 已装目标版本，`strathive db inspect` 的 `format` 为 `strategy` | 已升级 | 读取 `progress.md`，补完未完成的步骤，执行第 5 步验收 |
 | `strathive` 来自源码目录或其他路径 | 无法判断 | 停止，询问用户 |
