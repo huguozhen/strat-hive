@@ -153,6 +153,12 @@ def test_merge_into_default_openclaw_profile(tmp_path):
     assert check._agents(dict(owner="ou_owner", desk="oc_desk"), p.root, oc)[0]
     assert check._plugin(dict(owner="ou_owner", desk="oc_desk", port=8644), p.root, oc)[0]
     assert not check._main_tools(oc)[0]
+    assert check._desk_tools(oc)[0]
+    oc["agents"]["entries"]["instruction"]["tools"]["alsoAllow"] = ["strathive_desk"]
+    assert "trade_record" in check._desk_tools(oc)[1]["missing"]
+    p.config_path.write_text(json.dumps(oc))
+    p.install()
+    assert check._desk_tools(json.loads(p.config_path.read_text()))[0]
 
 
 def test_shared_bot_is_refused_and_secrets_are_masked(tmp_path, monkeypatch):

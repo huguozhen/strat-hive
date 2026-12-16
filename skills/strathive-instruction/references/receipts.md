@@ -1,7 +1,8 @@
-# 回单处理
+# 成交回执
 
-飞书中用 strathive_desk 处理回单，依据返回值区分已记账和待确认。下列对应关系供核对业务含义，底层工具由程序调用。
+desk_context 可查本次已执行的操作。trade_record 单笔返回状态和成交，批量按输入顺序返回 results。以每笔结果为准，不能将部分成功说成全部已入账。
 
-- 成交对应 trade_record。无法归属的成交先用待归属保留原始事实，payload 的数量字段为 count。查清归属后再认领。
-- 更正只填需要改变的字段，作废须说明原因。展示对账本的影响，保留来源。字段示例见[结构化参数](inputs.md)。
-- 一次只处理一笔。以程序回执为准。若结果未知，先核对账本，不能另起一笔重做。
+- recorded、corrected、voided 表示已记录、更正、作废。
+- needs_input、possible_duplicate、rejected 表示本次未新增，核对相应字段或已存在成交。
+- needs_confirmation 表示已生成待确认的变更。本人确认前不能提交。
+- unknown 表示暂未取得结果，先查账本，仅可按原参数恢复回执。

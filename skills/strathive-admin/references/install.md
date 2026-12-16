@@ -234,7 +234,7 @@ strathive-bridge check --config "$D/config.json"
 | 阶段 | 需要的权限 |
 |---|---|
 | 安装与升级 | 主 Agent 能执行本机命令。`openclaw onboard` 默认的 `tools.profile=full` 即可。`apt install` 和 `loginctl enable-linger` 由用户授权执行 |
-| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台只有 `strathive_desk`。每位投资经理只有 `strathive_call`，只能管理一条策略 |
+| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台仅使用记账和查询专用工具。每位投资经理只有 `strathive_call`，只能管理一条策略 |
 
 验收完成并输出报告后，询问用户是否收紧助理的权限。这是最后一步：执行后，当前会话可能立即失去执行命令的能力。
 
@@ -247,8 +247,8 @@ strathive-bridge permissions --config "$D/config.json" --level daily
 
 ## 飞书指令卡和文字记账
 
-复用 OpenClaw 已连接的飞书自建应用。在飞书开发者后台的“事件与回调”中启用长连接回调，订阅卡片回传交互 `card.action.trigger`，按平台要求发布配置。确认机器人可以发送并更新自己的消息。不要另开一条长连接。仍须使用本人和机器人所在的专用私有群。
+使用现有 OpenClaw 飞书自建应用及本人和机器人所在的专用私有群。确认机器人可以发送和更新自己的消息。引用卡片 @ 机器人说明实际成交数量和价格，也可直接发送人工成交。一条消息可以包含多笔，交易理由可后补。
 
-升级时先停 Bridge，按升级指南执行 `strathive-bridge install` 刷新插件和中台工作区。启动 Bridge 后完整重启 OpenClaw Gateway。在指令中台 @ 机器人发送“记一笔”，再运行 `strathive-bridge check` 查看 `openclaw.cards`。如果飞书比插件先加载，首次收到事件时才接管回调并启动心跳。心跳仅证明本地已接管卡片回调，还需核对表单显示。用测试账本验证按钮提交，生产环境不要提交虚构交易。
+如需使用按钮，在飞书开发者后台的“事件与回调”启用长连接回调，订阅卡片回传交互 `card.action.trigger` 并发布配置。复用 OpenClaw 飞书通道，无需另开长连接。点击“记录成交”后由中台询问实际成交。若按钮无响应，直接引用卡片 @ 机器人回复。
 
-适配器基于开发机 OpenClaw 2026.12.11 的飞书 SDK 注册接口，按默认状态目录或 OPENCLAW_STATE_DIR 查找飞书插件。上游改变加载方式或 SDK 时可能无法接入。未检测到适配器心跳时，新通知自动用文字，保留原消息引用和人工记账。若飞书后台未订阅回调，仍可能收到卡片但按钮无响应，此时引用指令 @ 机器人用文字反馈。未收到成功回执先查成交。
+升级时先停 Bridge，按升级指南执行 `strathive-bridge install` 刷新插件、工具授权和中台工作区。启动 Bridge 后重启 OpenClaw Gateway。用 `strathive-bridge check` 核对配置，实际查询一笔历史成交，核对中台可读取工具返回值。不要在生产账本提交虚构交易。

@@ -32,12 +32,6 @@ def commission(value):
     return str(rate)
 
 
-def require_trade_reason(link, reason):
-    """A trade without an instruction carries the trader's own reason: plan and execution were one act."""
-    require(isinstance(reason, str), "reason must be text")
-    require(link is not None or bool(reason.strip()), "a trade without an instruction needs the reason for it")
-
-
 def resolve(find, value):
     value = name(value, "security")
     candidates = find(symbol=value.upper())
@@ -331,7 +325,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         details = self._trade_details(instrument, side, count, price, effective_at,
                                       rate, overrides or {})
         link = self._instruction_link(tx, strategy, details, effective_at, instruction_id, instruction_revision_id)
-        require_trade_reason(link, reason)
+        require(isinstance(reason, str), "reason must be text")
         previous = trade_identity(tx, strategy, external_source, external_trade_id)
         if previous is not None:
             event = tx.get("ledger_event", previous["id"])
@@ -397,7 +391,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         elif link is not None:
             self._instruction_link(tx, strategy, {**trade, **details}, effective_at, instruction_revision_id=link)
         if changes.keys() & {"reason", "instruction_id", "instruction_revision_id"}:
-            require_trade_reason(link, changes.get("reason", trade["reason"]))
+            require(isinstance(changes.get("reason", trade["reason"]), str), "reason must be text")
         trade = tx.update("trade", trade_id, **details, instruction_revision_id=link,
                               reason=changes.get("reason", trade["reason"]),
                           note=changes.get("note", trade["note"]))

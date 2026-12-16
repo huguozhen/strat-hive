@@ -1,4 +1,4 @@
-"""Instructions in force on submission, the reason rule for unplanned trades, and the ordered event feed."""
+"""Instructions in force on submission, optional reasons for unplanned trades, and the ordered event feed."""
 
 import pytest
 
@@ -13,15 +13,12 @@ def names(ledger, after=0, **kwargs):
     return [e["name"] for e in ledger.events(after=after, **kwargs)["events"]]
 
 
-def test_a_trade_without_an_instruction_needs_its_reason(ledger):
+def test_manual_trade_reason_can_be_added_later(ledger):
     clock, account, strategy = setup_strategy(ledger)
-    with pytest.raises(LedgerError, match="needs the reason"):
-        ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance())
-    with pytest.raises(LedgerError, match="needs the reason"):
-        ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance(), reason="  ")
-    trade = ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance(), reason="突破年线，主观加仓")
-    with pytest.raises(LedgerError, match="needs the reason"):
-        ledger.edit_trade(trade["id"], {"reason": ""})
+    trade = ledger.record_trade(strategy, "159915", "buy", 100, "4", clock.advance())
+    assert trade["reason"] == ""
+    ledger.edit_trade(trade["id"], {"reason": "低开加仓"}, correction_reason="补充理由")
+    assert ledger.trade(trade["id"])["reason"] == "低开加仓"
     ledger.edit_trade(trade["id"], {"note": "只改备注"})
     plan = ledger.submit_instruction(strategy, "159915", "buy", {**TERMS, "valid_from": clock.at})
     linked = ledger.record_trade(strategy, "159915", "buy", 1000, "3.4", clock.advance(), instruction_id=plan["id"])
