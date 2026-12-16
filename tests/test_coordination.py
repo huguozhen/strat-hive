@@ -79,9 +79,36 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         assert context["instruction"]["id"] == plan["id"]
         draft = call(**desk, action="停止", fields={"reason": "行情不对"}, turn=context["turn"])
         assert ledger.instructions(plan["id"])["status"] == "pending"
-        original = draft["result"]["preview"].split("「")[1].split("」")[0]
+        assert "回复“确认”" in draft["result"]["preview"]
+        original = "确认"
         reply.update(message="om_confirm", parent=None)
         result = call(**reply, sender="owner")
         assert "rejected" in result["result"]
         assert result == call(**reply, sender="owner")
         assert ledger.instructions(plan["id"])["status"] == "rejected"
+
+        # A real scoped MCP call must be sufficient to populate a manual form.
+        import json
+        import threading
+        updated = threading.Event()
+        def patch(method, path, **kw):
+            assert method == "PATCH" and path == "im/v1/messages/om3"
+            sent[2] = json.loads(kw["json"]["content"])
+            updated.set()
+        p.feishu.request = patch
+        assert call(op="cards_ready", session=desk["session"])["result"]["ready"]
+        original = "记一笔"
+        reply["message"] = "om_manual"
+        assert call(**reply, sender="owner")["result"]["sent"]
+        assert call(**reply, sender="owner")["result"]["sent"] and len(sent)==3
+        form = sent[2]["body"]["elements"][-1]
+        assert form["tag"] == "form"
+        value = form["elements"][-1]["behaviors"][0]["value"]
+        card = dict(op="card",session=desk["session"],message="om3",version=value["version"],
+                    action="submit",fields=dict(strategy_id=str(sid),security="159915",side="buy",
+                                                price="3.40",quantity="100",reason="低开补仓",effective_at=clock.at))
+        assert call(**card,sender="stranger")["error"]=="forbidden"
+        assert call(**card,sender="owner")["result"]["accepted"]
+        assert updated.wait(15)
+        assert "已记账" in str(sent[2])
+        assert len(ledger.trades()) == 1

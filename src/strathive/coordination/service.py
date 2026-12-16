@@ -8,6 +8,7 @@ import logging
 import re
 from pathlib import Path
 import threading
+import time
 
 import httpx
 from mcp import ClientSession
@@ -24,6 +25,7 @@ from strathive.remote.feishu import FeishuSender
 from strathive.remote.instruction_inbox import InstructionInbox
 
 from .desk import Desk
+from .card_flow import CardFlow
 from .hosting import Coordinator, Registry
 
 log = logging.getLogger(__name__)
@@ -64,6 +66,7 @@ class Bridge:
         self.desk = Desk(self.inbox, mcp_client(self.url, cfg["instruction_token"]))
         self.host = Coordinator(Registry(root / "hosting.db", cfg["instance"]),
                                 mcp_client(self.url, cfg["assistant_token"]), platform)
+        self.cards = CardFlow(self.desk, platform.feishu, lambda: self.host.call("strategy_query", {}))
         self.wake = threading.Event()
         self.stop = threading.Event()
 
@@ -86,18 +89,33 @@ class Bridge:
         cfg = self.platform.cfg
         op = payload["op"]
         session = payload["session"]
-        if op in {"reply", "desk"}:
+        if op in {"reply", "desk", "card", "cards_ready"}:
             require(session == f"agent:instruction:feishu:group:{cfg['desk']}", "wrong group", "forbidden")
+            if op == "cards_ready":
+                self.cards.until = time.monotonic()+55
+                (self.platform.root / "cards.ready").touch(mode=0o600)
+                return {"ready": True}
+            if op == "card":
+                require(payload["sender"] == cfg["owner"], "wrong sender", "forbidden")
+                self.cards.enqueue(payload)
+                return {"accepted": True}
             if op == "desk":
                 require(payload["agent"] == "instruction", "wrong agent", "forbidden")
-                return self.desk.propose(payload["action"], payload.get("fields", {}), payload.get("turn"))
+                with self.cards.lock:
+                    result = self.desk.propose(payload["action"], payload.get("fields", {}), payload.get("turn"))
+                    result.pop("code", None)
+                    return result
             require(payload["sender"] == cfg["owner"], "wrong sender", "forbidden")
             # Only trust the original Feishu text. Model-facing bodies may
             # include quoted text, sender names or other supplemental context.
             message = payload["message"]
             require(re.fullmatch(r"om_[a-zA-Z0-9_-]+", message), "message ID required")
             reply = self.platform.feishu.read_reply(message, cfg["desk"], payload.get("parent"))
-            return self.desk.reply(chat=cfg["desk"], sender=payload["sender"], message=message, **reply)
+            with self.cards.lock:
+                if self.cards.active and not reply["parent"] and reply["text"] in ("记一笔", "人工成交", "我要录入成交", "打开记账表单"):
+                    self.cards.manual({}, message)
+                    return {"sent": True}
+                return self.desk.reply(chat=cfg["desk"], sender=payload["sender"], message=message, **reply)
         agent = payload["agent"]
         if agent == "main":
             require(session == f"agent:main:feishu:direct:{cfg['owner']}", "owner DM required", "forbidden")
@@ -144,11 +162,15 @@ def create_app(bridge):
     async def lifespan(app):
         thread = threading.Thread(target=bridge.reconcile, daemon=True)
         thread.start()
+        worker = threading.Thread(target=bridge.cards.run, args=(bridge.stop,), daemon=True)
+        worker.start()
         try:
             yield
         finally:
             bridge.stop.set()
             bridge.wake.set()
+            bridge.cards.ready.set()
+            await run_in_threadpool(worker.join, 60)
             await run_in_threadpool(thread.join, 60)
 
     async def post(request: Request):

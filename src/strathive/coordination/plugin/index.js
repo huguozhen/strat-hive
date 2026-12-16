@@ -1,3 +1,4 @@
+import {installCards} from "./cards.js";
 import {readFileSync} from "node:fs";
 import {join} from "node:path";
 
@@ -12,15 +13,17 @@ export default {
     const {directory, port, owner, chat} = api.pluginConfig;
     const direct = "agent:main:feishu:direct:" + owner;
     const desk = "agent:instruction:feishu:group:" + chat;
-    async function post(payload) {
+    async function post(payload, timeout=90000) {
       const secret = readFileSync(join(directory, "bridge.token"), "utf8").trim();
       const res = await fetch("http://127.0.0.1:" + port + "/bridge", {
-        method: "POST", redirect: "error", signal: AbortSignal.timeout(90000),
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(timeout),
         headers: {"Content-Type":"application/json", Authorization:"Bearer " + secret},
         body: JSON.stringify(payload)
       });
       return res.json();
     }
+
+    if (api.logger) installCards({chat, owner, post, session:desk}, api.logger);
 
     api.on("before_dispatch", async (event, ctx) => {
       if ((ctx.sessionKey ?? event.sessionKey) !== desk) return;
@@ -31,7 +34,7 @@ export default {
           message:ctx.messageId ?? event.messageId,
           parent:ctx.replyToIdFull ?? event.replyToIdFull ?? ctx.replyToId ?? event.replyToId});
         if (data.result?.dispatch === true) return;
-        if (data.result?.duplicate === true) return {handled:true};
+        if (data.result?.sent === true || data.result?.duplicate === true) return {handled:true};
         return {handled:true, text:data.result ?? data.message ?? "处理未确认，请核对记录。"};
       } catch {
         return {handled:true, text:"未取得中台回执，请核对账本，勿重复提交。"};
@@ -41,9 +44,9 @@ export default {
     api.registerTool(ctx => {
       if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || ctx.backgroundRun) return null;
       return {
-        name:"strathive_desk", label:"指令核对与预览",
-        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，独立人工成交填 strategy_id, security, side, quantity, price, reason。指令成交填 security, side, quantity, price, effective_at, external_source, external_trade_id。不得代确认。",
-        parameters:schema({action:{type:"string",enum:["inspect","clarify","停止","备注","成交","人工成交","更正","作废","待归属","认领"]},
+        name:"strathive_desk", label:"指令和成交记账",
+        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，独立人工成交填 strategy_id, security, side, quantity, price, reason。指令成交只填实际 quantity 和 price。时间、券商和编号可省略。人工表单可带已知字段。收到 receipt 才算成功，preview 需本人确认。查询成交按 strategy_id 或 trade_id。",
+        parameters:schema({action:{type:"string",enum:["inspect","clarify","停止","备注","成交","人工成交","人工表单","查询成交","更正","作废","待归属","认领"]},
           turn:str, fields:str},["action"]),
         async execute(id, {action,turn,fields}) {
           return output(await post({op:"desk",session:desk,agent:"instruction",action,turn,

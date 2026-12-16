@@ -46,7 +46,7 @@ def desk(ledger, tmp_path):
 
 
 def confirmation(text):
-    return re.search(r"确认 [0-9a-f]{12}", text)[0]
+    return re.search(r"确认第[0-9]+笔", text)[0]
 
 
 def fill(clock):
@@ -183,7 +183,11 @@ def test_chat_and_card_race(desk, ledger):
     from threading import Barrier
 
     reply, _, plan, _, _, _, service, draft = desk
-    code = confirmation(draft("备注", {"reason": "等待成交"}))
+    preview = draft("备注", {"reason": "等待成交"})
+    code = confirmation(preview)
+    import sqlite3
+    with sqlite3.connect(service.inbox.path) as db:
+        token = db.execute("SELECT code FROM confirmation").fetchone()[0]
     barrier = Barrier(2)
 
     def confirm(channel):
@@ -191,7 +195,7 @@ def test_chat_and_card_race(desk, ledger):
         try:
             if channel == "chat":
                 return reply(code, "ok", None)
-            return service.card_event(chat="chat", sender="owner", event="ok", code=code.split()[1])
+            return service.card_event(chat="chat", sender="owner", event="ok", code=token)
         except LedgerError as exc:
             assert "已使用" in str(exc)
             return None
