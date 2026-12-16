@@ -6,14 +6,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import time
 from urllib.parse import urlsplit
 
 from strathive import schedule
 from strathive.core.rules import require
 from strathive.remote import access, notify
 from .hosting import Registry
-from .platform import feishu_account, feishu_credentials, openclaw_command
+from .platform import desk_tools, feishu_account, feishu_credentials, openclaw_command
 
 UNIT = "strathive-bridge"
 ASSISTANT = {"strategy_create", "strategy_start", "account_open"}
@@ -52,10 +51,8 @@ def run(cfg, root, platform):
     report.guard("openclaw.validate", lambda: _validate(cfg))
     oc = _read(cfg["openclaw_config"])
     report.guard("openclaw.plugin", lambda: _plugin(cfg, root, oc))
-    heartbeat = root / "cards.ready"
-    connected = heartbeat.exists() and 0 <= time.time() - heartbeat.stat().st_mtime < 55
-    report.add("openclaw.cards", connected, "local adapter ready" if connected else "no heartbeat, using text", warn=True)
     report.guard("openclaw.agents", lambda: _agents(cfg, root, oc))
+    report.guard("openclaw.desk_tools", lambda: _desk_tools(oc))
     report.guard("openclaw.main_tools", lambda: _main_tools(oc), warn=True)
     remote = access.load()
     report.guard("mcp.assistant", lambda: _role(cfg, "assistant_token", ASSISTANT, DESK))
@@ -102,6 +99,16 @@ def _plugin(cfg, root, oc):
     return ok and not stale, {"loaded_from": plugin, "stale_paths": stale} if stale or not ok else "configured"
 
 
+def _desk_tools(oc):
+    tools = oc.get("agents", {}).get("entries", {}).get("instruction", {}).get("tools", {})
+    allowed = set(tools.get("alsoAllow", []))
+    expected = set(desk_tools())
+    if allowed != expected or tools.get("profile") != "minimal":
+        return False, dict(missing=sorted(expected - allowed), unexpected=sorted(allowed - expected),
+                           fix="重新运行 strathive-bridge install，重启 OpenClaw Gateway")
+    return True, sorted(expected)
+
+
 def _agents(cfg, root, oc):
     entries = oc.get("agents", {}).get("entries", {})
     desk = entries.get("instruction", {})
@@ -144,7 +151,12 @@ def _main_tools(oc):
 
 def _role(cfg, key, present, absent):
     from .service import mcp_client
-    names = set(mcp_client(cfg["mcp"], cfg[key])("tools/list", {}))
+    call = mcp_client(cfg["mcp"], cfg[key])
+    names = set(call("tools/list", {}))
+    if key == "instruction_token" and "trade_record" in names:
+        schema = call("tools/list", {"name": "trade_record"})["trade_record"]
+        if "warn_on_duplicate" not in schema.get("properties", {}):
+            return False, "当前 MCP 服务缺少成交核对参数，请升级并重启 StratHive 业务服务。"
     return present <= names and not absent & names, {"tools": len(names)}
 
 

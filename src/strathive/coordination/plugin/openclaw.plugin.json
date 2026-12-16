@@ -2,15 +2,54 @@
   "id": "strathive-bridge",
   "name": "StratHive",
   "description": "Role-scoped StratHive tools and Feishu instruction replies",
-  "categories": ["other"],
-  "activation": {"onStartup": true},
-  "contracts": {"tools": ["strathive_call", "strathive_host", "strathive_desk"]},
+  "categories": [
+    "other"
+  ],
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": [
+      "strathive_call",
+      "strathive_host",
+      "strategy_query",
+      "security_lookup",
+      "position_query",
+      "instruction_query",
+      "trade_query",
+      "trade_record",
+      "trade_correct",
+      "trade_void",
+      "instruction_feedback",
+      "pending_fill_query",
+      "pending_fill_receive",
+      "pending_fill_resolve"
+    ]
+  },
   "configSchema": {
-    "type": "object", "additionalProperties": false,
-    "required": ["directory", "port", "owner", "chat"],
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "directory",
+      "port",
+      "owner",
+      "chat"
+    ],
     "properties": {
-      "directory": {"type":"string"}, "port": {"type":"integer", "minimum":1,"maximum":65535},
-      "owner": {"type":"string"}, "chat":{"type":"string"}
+      "directory": {
+        "type": "string"
+      },
+      "port": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535
+      },
+      "owner": {
+        "type": "string"
+      },
+      "chat": {
+        "type": "string"
+      }
     }
   }
 }

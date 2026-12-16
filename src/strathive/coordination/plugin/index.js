@@ -1,10 +1,41 @@
-import {installCards} from "./cards.js";
+import {randomUUID} from "node:crypto";
 import {readFileSync} from "node:fs";
 import {join} from "node:path";
 
-const output = result => ({content: [{type:"text", text:JSON.stringify(result)}], details:{}});
+const output = result => ({content: [{type:"text", text:JSON.stringify(result)}], details:result});
 const schema = (properties, required) => ({type:"object", additionalProperties:false, properties, required});
 const str = {type:"string"};
+
+const integer = {type:"integer", minimum:1};
+const change = {side:{type:"string",enum:["buy","sell"]}, security:str, quantity:integer,
+  price:{type:["string","number"],description:"实际成交价，如 0.678"}, reason:str,note:str,
+  effective_at:{type:"string",description:"实际成交时间，ISO 8601 北京时间。未说时间可省略。"},
+  overrides:schema({commission:str,transfer_fee:str,stamp_duty:str},[])};
+const fill = {...change, strategy_id:integer, instruction_id:integer, external_source:str, external_trade_id:str,
+  distinct_fill:{type:"boolean",description:"收到完全相同的成交提醒，结合上下文确认是独立另一笔时传 true。只重新提交该笔。"},
+  finish_reason:{type:"string",description:"仅本人明确要求结束剩余指令时使用"}};
+const strategy = {strategy_id:integer};
+const deskTools = [
+  ["strategy_query","查询可用策略和编号，查全部传 {}，查单个传 {strategy_id:1}。",schema(strategy,[])],
+  ["security_lookup","按代码或名称查询证券。",schema({query:str},["query"])],
+  ["position_query","查询策略的资金及持仓，如 {strategy_id:1}。",schema(strategy,["strategy_id"])],
+  ["instruction_query","查询指令，传 {instruction_id:28} 或 {strategy_id:1}。",schema({...strategy,instruction_id:integer},[])],
+  ["trade_query","按策略、指令或成交编号查成交，三选一。策略查询可按证券和日期筛选。",
+    schema({...strategy,instruction_id:integer,trade_id:integer,security:str,date:str},[])],
+  ["trade_record","仅记本人实际成交。单笔直接填字段，多笔只填 trades。指令成交提供指令号、数量和价格。人工成交还要策略号、证券和方向。逐笔检查结果。",
+    schema({...fill,trades:{type:"array",items:schema(fill,[])}},[])],
+  ["trade_correct","仅修改指定成交的错误字段。可以更正指令关联，传 null 解除关联。",
+    schema({trade_id:integer,changes:schema({...change,instruction_id:{type:["integer","null"],minimum:1}},[]),reason:str},["trade_id","changes"])],
+  ["trade_void","作废本人明确要求撤销的成交，目标不清时先查询或澄清。",
+    schema({trade_id:integer,reason:str},["trade_id"])],
+  ["instruction_feedback","不执行或结束剩余用 stop，备注用 note。",
+    schema({instruction_id:integer,action:{type:"string",enum:["stop","note"]},reason:str},["instruction_id","action"])],
+  ["pending_fill_query","查询账户待归属回单。",schema({account_id:integer},["account_id"])],
+  ["pending_fill_receive","仅登记无法归属的真实回单。",schema({account_id:integer,source:str,reason:str,
+    payload:schema({security:str,count:integer,price:str,side:change.side,effective_at:str},["security","count","price","side","effective_at"]),
+    candidate_strategy_id:integer,external_trade_id:str},["account_id","source","reason","payload"])],
+  ["pending_fill_resolve","核对账户回单后认领。",schema({fact_id:integer,...strategy,trade_id:integer},["fact_id","strategy_id"])]
+];
 
 export default {
   id: "strathive-bridge",
@@ -23,37 +54,23 @@ export default {
       return res.json();
     }
 
-    if (api.logger) installCards({chat, owner, post, session:desk}, api.logger);
-
-    api.on("before_dispatch", async (event, ctx) => {
-      if ((ctx.sessionKey ?? event.sessionKey) !== desk) return;
-      const sender = ctx.senderId ?? event.senderId;
-      if (sender !== owner && sender !== "feishu:" + owner) return {handled:true};
-      try {
-        const data = await post({op:"reply", session:desk, sender:owner,
-          message:ctx.messageId ?? event.messageId,
-          parent:ctx.replyToIdFull ?? event.replyToIdFull ?? ctx.replyToId ?? event.replyToId});
-        if (data.result?.dispatch === true) return;
-        if (data.result?.sent === true || data.result?.duplicate === true) return {handled:true};
-        return {handled:true, text:data.result ?? data.message ?? "处理未确认，请核对记录。"};
-      } catch {
-        return {handled:true, text:"未取得中台回执，请核对账本，勿重复提交。"};
-      }
-    });
-
-    api.registerTool(ctx => {
-      if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || ctx.backgroundRun) return null;
-      return {
-        name:"strathive_desk", label:"指令和成交记账",
-        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，独立人工成交填 strategy_id, security, side, quantity, price, reason。指令成交只填实际 quantity 和 price。本人给出成交时间时用北京时间填 effective_at。未给出时省略。券商和编号可省略。人工表单可带已知字段。收到 receipt 才算成功，preview 需本人确认。查询成交按 strategy_id 或 trade_id。",
-        parameters:schema({action:{type:"string",enum:["inspect","clarify","停止","备注","成交","人工成交","人工表单","查询成交","更正","作废","待归属","认领"]},
-          turn:str, fields:str},["action"]),
-        async execute(id, {action,turn,fields}) {
-          return output(await post({op:"desk",session:desk,agent:"instruction",action,turn,
-            fields:JSON.parse(fields ?? "{}")}));
-        }
-      };
-    }, {name:"strathive_desk", optional:true});
+    for (const [name, description, parameters] of deskTools) {
+      api.registerTool(ctx => {
+        if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || ctx.backgroundRun ||
+            ![owner,"feishu:"+owner].includes(ctx.requesterSenderId)) return null;
+        return {name, label:description, description, parameters,
+          async execute(id, fields) {
+            try {
+              // Namespace the tool call ID only for transport retries. It is not a conversation key.
+              const invocation = JSON.stringify([ctx.runId, id || randomUUID()]);
+              const data = await post({op:"desk",session:desk,agent:"instruction",invocation,sender:owner,tool:name,fields});
+              return output(data.result ?? data);
+            } catch {
+              return output({status:"unknown",message:"中台暂无回执，请先核对成交，不要另起一笔。"});
+            }
+          }};
+      }, {name, optional:true});
+    }
 
     api.registerTool(ctx => {
       const session = ctx.sessionKey;

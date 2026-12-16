@@ -150,13 +150,16 @@ class Business(MarketTools):
                      reason: str = '', note: str = '', instruction_id: int | None = None,
                      instruction_revision_id: int | None = None, external_source: str | None = None,
                      external_trade_id: str | None = None,
-                     expected_instruction_revision: int | None = None, finish_reason: str | None = None):
-        """Record a verified fill from a broker receipt."""
+                     expected_instruction_revision: int | None = None, finish_reason: str | None = None,
+                     warn_on_duplicate: bool = False):
+        """Record a fill. With warn_on_duplicate, an exact match returns a warning without posting."""
         self._strategy(strategy_id)
         args = dict(strategy_id=strategy_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
                     overrides=overrides, reason=reason, note=note, instruction_id=instruction_id,
                     instruction_revision_id=instruction_revision_id, external_source=external_source,
                     external_trade_id=external_trade_id)
+        if warn_on_duplicate:
+            args["warn_on_duplicate"] = True
         inputs = dict(args)
         if expected_instruction_revision is not None:
             require(instruction_id is not None, "instruction ID required for revision check")
@@ -174,6 +177,8 @@ class Business(MarketTools):
                 require(row["strategy_id"] == strategy_id and row["revision"] == expected_instruction_revision,
                         "instruction changed, check the receipt again", "revision_conflict")
             result = app.record_trade(**args)
+            if result.get("status") == "warning":
+                return result
             if finish_reason is not None:
                 require(result.get("instruction_id") == instruction_id, "receipt belongs to another instruction")
                 current = app.instructions(instruction_id)

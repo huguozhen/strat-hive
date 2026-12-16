@@ -1,10 +1,9 @@
-import json
-import re
+from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
 from strathive.coordination.desk import Desk
-from strathive.core.rules import LedgerError
 from strathive.remote import access
 from strathive.remote.business import Business
 from strathive.remote.instruction_inbox import InstructionInbox
@@ -23,8 +22,15 @@ def desk(ledger, tmp_path):
         sent.append(text)
         return f"om{len(sent)}"
 
-    inbox = InstructionInbox(tmp_path/"inbox", source="one", secret=SECRET, chat="chat", owner="owner",
-                             send=send, clock=lambda: clock.time.timestamp())
+    inbox = InstructionInbox(
+        tmp_path / "inbox",
+        source="one",
+        secret=SECRET,
+        chat="chat",
+        owner="owner",
+        send=send,
+        clock=lambda: clock.time.timestamp(),
+    )
     settings = config()
     worker = notifier(ledger, clock, settings, lambda url, body, headers: inbox.receive(body, headers))
     worker.run_once()
@@ -33,189 +39,130 @@ def desk(ledger, tmp_path):
     call = Business(ledger, agent(*access.ROLES["instruction"], all_objects=True, name="hermes"), KEY).call
     service = Desk(inbox, call, clock=lambda: clock.time.timestamp())
 
-    def reply(text, message="one", parent="om1", invoke=call):
-        return Desk(inbox, invoke, clock=service.clock).reply(
-            chat="chat", sender="owner", message=message, parent=parent, text=text)
-
-    def draft(action, fields, message="one", parent="om1", text="这笔先算了"):
-        reply(text, message, parent)
-        turn = service.propose("inspect", {})["turn"]
-        return service.propose(action, fields, turn)["preview"]
-
-    return reply, clock, plan, worker, call, sent, service, draft
+    return SimpleNamespace(clock=clock, plan=plan, worker=worker, sent=sent, service=service, call=call)
 
 
-def confirmation(text):
-    return re.search(r"确认第[0-9]+笔", text)[0]
+def manual(**kw):
+    return dict(dict(strategy_id=1, security="159915", side="buy", price="3.40", quantity=100), **kw)
 
 
-def fill(clock):
-    return dict(security="159915", side="buy", price="3.40", quantity=100, effective_at=clock.advance(),
-                external_source="broker", external_trade_id="No1")
+def test_lost_receipt_restart_and_race(desk, ledger):
+    from concurrent.futures import ThreadPoolExecutor
 
+    call, d = desk.call, desk.service
 
-def test_desk_recovers_committed_response_after_restart(desk, ledger):
-    reply, clock, plan, worker, call, sent, service, draft = desk
-    def timeout(tool, args):
-        result = call(tool, args)
-        if tool == "instruction_transition":
+    def timeout(name, args):
+        result = call(name, args)
+        if name == "trade_record":
             raise TimeoutError
         return result
 
-    code = confirmation(draft("停止", {"reason":"等待"}))
-    with pytest.raises(TimeoutError):
-        reply(code, "confirmed", None, invoke=timeout)
-    assert ledger.instructions(plan["id"])["status"] == "rejected"
-    assert "rejected" in reply(code, "confirmed", None)
-    assert reply(code, "confirmed", None, invoke=None) == reply(code, "confirmed", None)
-    worker.run_once()
-    assert len(sent) == 1
+    d.call = timeout
+    assert d.execute("m", "trade_record", manual())["status"] == "unknown"
+    restart = Desk(d.inbox, call, clock=d.clock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: restart.execute("m", "trade_record", manual()), range(2)))
+    assert results[0] == results[1] and results[0]["status"] == "recorded"
+    assert restart.execute("m", "trade_record", manual(price="3.43"))["error"] == "request_conflict"
+    assert len(ledger.trades()) == 1
 
 
-def test_partial_fill_and_stop(desk, ledger):
-    reply, clock, plan, worker, call, sent, service, draft = desk
-    with pytest.raises(LedgerError):
-        draft("成交", {})
-    with pytest.raises(LedgerError):
-        draft("停止", {}, "wrong", text="#9 不做")
-    preview = desk[-1]("成交", fill(clock), "fill", text="回单")
-    assert ledger.instructions(plan["id"])["filled_quantity"] == 0
-    code = confirmation(preview)
-    assert "剩余 1900" in reply(code, "two", None)
-    with pytest.raises(LedgerError):
-        reply(code, "again", None)
-    assert "已成交 100" in reply(confirmation(draft("备注", {"reason":"暂停"}, "note")), "noted", None)
-    assert "cancelled" in reply(confirmation(draft("停止", {"reason":"结束"}, "stop")), "stopped", None)
-    worker.run_once()
-    assert len(sent) == 1
+def test_independent_tools_change_and_void_without_conversation(desk, ledger):
+    d = desk.service
+    t = d.execute("first", "trade_record", manual())["trade_id"]
+    assert ledger.trade(t)["reason"] == ""
+    desk.clock.advance(2000)
+    changed = d.execute(
+        "edit",
+        "trade_correct",
+        dict(trade_id=t, changes=dict(price="3.35", reason="补仓", instruction_id=desk.plan["id"])),
+    )
+    assert changed["status"] == "corrected"
+    assert ledger.trade(t)["instruction_id"] == desk.plan["id"]
+    assert ledger.trade(t)["reason"] == "补仓" and Decimal(ledger.trade(t)["price"]) == Decimal("3.35")
+    assert (
+        d.execute("detach", "trade_correct", dict(trade_id=t, changes={"instruction_id": None}))["status"]
+        == "corrected"
+    )
+    assert ledger.instructions(desk.plan["id"])["filled_quantity"] == 0
+    result = d.execute("void", "trade_void", dict(trade_id=t))
+    assert result["status"] == "voided" and not ledger.trades()
+    assert d.execute("void", "trade_void", dict(trade_id=t)) == result
 
 
-def test_revise_before_confirmation(desk, ledger):
-    reply, clock, plan, worker, *_ = desk
-    code = confirmation(desk[-1]("成交", fill(clock), "fill", text="回单"))
-    ledger.change_instruction(plan["id"], "revise", terms={**plan["revision_record"]["terms"], "price_max": "3"})
-    worker.run_once()
-    with pytest.raises(LedgerError, match="instruction changed"):
-        reply(code, "confirm", None)
-    with pytest.raises(LedgerError, match="条款已变"):
-        desk[-1]("停止", {}, "old")
-    assert "rejected" in reply(confirmation(desk[-1]("停止", {"reason":"不做"}, "updated", "om2")), "new", None)
+def test_exact_match_warns_without_writing_and_agent_can_proceed(desk, ledger):
+    d = desk.service
+    at = desk.clock.advance(1200)
+    first = d.execute("first", "trade_record", manual(effective_at=at))
+    fields = manual(
+        price="3.400", security="SZ.159915", effective_at=ledger.trade(first["trade_id"])["effective_at"]
+    )
+    warning = d.execute("second", "trade_record", fields)
+    assert warning["status"] == "warning" and warning["warning"] == "possible_duplicate"
+    assert warning["trade_ids"] == [first["trade_id"]] and not warning["recorded"]
+    assert len(ledger.trades()) == 1
+    assert d.execute("retry", "trade_record", dict(fields, distinct_fill=True))["status"] == "recorded"
+    assert len(ledger.trades()) == 2
+    # One second later, the same quantity and price should post without any further prompt.
+    assert (
+        d.execute("later", "trade_record", manual(effective_at=desk.clock.advance(1)))["status"] == "recorded"
+    )
+    assert len(ledger.trades()) == 3
 
 
-def test_explicit_id_expires(desk):
-    reply, clock, plan, *_ = desk
-    code = confirmation(desk[-1]("停止", {"reason":"不做"}, text=f"#{plan['id']} 不做", parent=None))
-    clock.advance(601)
-    with pytest.raises(LedgerError, match="过期"):
-        reply(code, "confirm", None)
+def test_distinct_broker_ids_and_transport_retries(desk, ledger):
+    d = desk.service
+    fields = manual(external_source="broker", external_trade_id="a")
+    first = d.execute("one", "trade_record", fields)
+    second = d.execute("two", "trade_record", dict(fields, external_trade_id="b"))
+    assert first["trade_id"] != second["trade_id"]
+    assert d.execute("three", "trade_record", fields)["trade_id"] == first["trade_id"]
+    assert len(ledger.trades()) == 2
 
 
-def test_correct_void_and_pending_fill(desk, ledger):
-    reply, clock, plan, *_ = desk
-    confirm = confirmation(desk[-1]("成交", fill(clock), "fill", text="回单"))
-    reply(confirm, "confirm", None)
-    trade = ledger.instructions(plan["id"])["fills"][0]["trade_id"]
-    preview = desk[-1]("更正", dict(trade_id=trade, reason="核对", changes={"quantity":110}), "edit", None)
-    assert ledger.instructions(plan["id"])["filled_quantity"] == 100
-    reply(confirmation(preview), "confirmed", None)
-    assert ledger.instructions(plan["id"])["filled_quantity"] == 110
-    preview = desk[-1]("作废", dict(trade_id=trade, reason="重复"), "void", None)
-    reply(confirmation(preview), "voided", None)
-    assert not ledger.instructions(plan["id"])["fills"]
-    args = ('{"account_id":1,"source":"broker","reason":"未识别","external_trade_id":"other",'
-            '"payload":{"security":"159915","side":"buy","count":100,"price":"3.40",'
-            '"effective_at":"%s"}}' % clock.advance())
-    reply(confirmation(desk[-1]("待归属", json.loads(args), "fact", None)), "received", None)
-    fact = ledger.trade_facts(1)[0]
-    claim = '{"fact_id":%d,"strategy_id":%d}' % (fact["id"], plan["strategy_id"])
-    reply(confirmation(desk[-1]("认领", json.loads(claim), "assign", None)), "assigned", None)
-    assert ledger.trade_facts(1)[0]["resolved_trade_id"]
+def test_friendly_errors_and_instruction_integrity(desk, ledger):
+    d = desk.service
+    assert d.execute("bad", "trade_record", manual(price="xx"))["status"] == "rejected"
+    assert d.execute("forged", "trade_record", manual(request_id="forged"))["status"] == "rejected"
+    assert (
+        d.execute("wrong", "trade_record", manual(instruction_id=desk.plan["id"], side="sell"))["status"]
+        == "rejected"
+    )
+    assert not ledger.trades()
 
 
-def test_card_handoff_and_shared_confirmation(desk, ledger):
-    reply, clock, plan, _, _, _, service, _ = desk
-    card = dict(chat="chat", sender="owner")
-    with pytest.raises(LedgerError):
-        service.card_event(**dict(card, sender="other"), event="e", notification="om1", action="成交")
-    service.card_event(**card, event="e", notification="om1", action="成交")
-    context = service.propose("inspect", {})
-    assert context["card_action"] == "成交"
-    with pytest.raises(LedgerError, match="卡片"):
-        service.propose("停止", {"reason": "取消"}, context["turn"])
-    service.propose("clarify", {}, context["turn"])
-    reply("100 份，成交价 3.40，见回单", parent=None)
-    with pytest.raises(LedgerError, match="更新"):
-        service.propose("成交", fill(clock), context["turn"])
-    current = service.propose("inspect", {})
-    assert current["continuation"] and current["instruction"]["id"] == plan["id"]
-    draft = service.propose("成交", fill(clock), current["turn"])
-    assert "买入 100" in draft["preview"]
-    result = service.card_event(**card, event="ok", code=draft["code"])
-    assert service.card_event(**card, event="ok", code=draft["code"]) == result
-    with pytest.raises(LedgerError, match="已使用"):
-        reply(confirmation(draft["preview"]), "chat-confirm", None)
-    assert ledger.instructions(plan["id"])["filled_quantity"] == 100
+def test_partial_failure_keeps_other_fills(desk, ledger):
+    plan, d = desk.plan, desk.service
+    result = d.execute(
+        "m",
+        "trade_record",
+        dict(
+            trades=[
+                manual(),
+                dict(instruction_id=plan["id"], quantity=100),
+                dict(instruction_id=plan["id"], quantity=150, price="3.41"),
+            ]
+        ),
+    )
+    assert [r["status"] for r in result["results"]] == ["recorded", "needs_input", "recorded"]
+    assert result["results"][1]["missing"] == ["price"]
+    assert len(ledger.trades()) == 2
+    d.execute("n", "trade_record", dict(instruction_id=plan["id"], quantity=100, price="3.42"))
+    assert len(ledger.trades()) == 3
 
 
-def test_only_current_proposal_and_verified_target(desk, ledger):
-    reply, clock, plan, _, _, _, service, draft = desk
-    old = confirmation(draft("停止", {"reason": "不做"}))
-    reply("先等等，可能已经成交了一部分", "change")
-    with pytest.raises(LedgerError):
-        reply(old, "stale", None)
-    token = service.propose("inspect", {})["turn"]
-    for action, fields in [("确认", {"code": old}), ("备注", dict(reason="1", instruction_id=2)),
-                           ("成交", dict(fill(clock), price="三块左右"))]:
-        with pytest.raises(LedgerError):
-            service.propose(action, fields, token)
-    service.propose("clarify", {}, token)
-    ledger.change_instruction(plan["id"], "revise", terms={**plan["revision_record"]["terms"], "price_max": "3"})
-    reply("刚才是三块二", "late", None)
-    with pytest.raises(LedgerError, match="条款已变"):
-        service.propose("inspect", {})
-    reply("要不要一起放弃 #1 和 #2？", "multi", None)
-    with pytest.raises(LedgerError, match="一次只"):
-        service.propose("inspect", {})
-
-
-def test_chat_and_card_race(desk, ledger):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
-    reply, _, plan, _, _, _, service, draft = desk
-    preview = draft("备注", {"reason": "等待成交"})
-    code = confirmation(preview)
-    import sqlite3
-    with sqlite3.connect(service.inbox.path) as db:
-        token = db.execute("SELECT code FROM confirmation").fetchone()[0]
-    barrier = Barrier(2)
-
-    def confirm(channel):
-        barrier.wait(timeout=10)
-        try:
-            if channel == "chat":
-                return reply(code, "ok", None)
-            return service.card_event(chat="chat", sender="owner", event="ok", code=token)
-        except LedgerError as exc:
-            assert "已使用" in str(exc)
-            return None
-
-    with ThreadPoolExecutor(2) as pool:
-        assert len(list(filter(None, pool.map(confirm, ["chat", "card"])))) == 1
-
-
-def test_manual_trade_confirm_once_without_instruction(desk, ledger):
-    reply, clock, plan, _, call, _, service, draft = desk
-    reply("人工成交 策略 #1", "ask", None)
-    turn = service.propose("inspect", {})["turn"]
-    service.propose("clarify", {"action": "人工成交"}, turn)
-    fields = dict(strategy_id=plan["strategy_id"], security="159915", side="buy",
-                  quantity=100, price="3.40", reason="计划内补仓")
-    preview = draft("人工成交", fields, "fill", None, "补仓")
-    assert clock.at in preview and "计划内补仓" in preview
-    code = confirmation(preview)
-    result = reply(code, "confirm", None)
-    assert "人工成交已记录" in result and reply(code, "confirm", None, invoke=None) == result
-    assert ledger.instructions(plan["id"])["filled_quantity"] == 0
-    with pytest.raises(LedgerError):
-        draft("人工成交", fields, "linked", "om1")
+def test_pending_fact_can_still_be_resolved(desk, ledger):
+    clock, plan, d = desk.clock, desk.plan, desk.service
+    payload = dict(security="159915", side="buy", count=100, price="3.4", effective_at=clock.advance())
+    result = d.execute(
+        "m", "pending_fill_receive", dict(account_id=1, source="broker", reason="待核实", payload=payload)
+    )
+    assert result["status"] == "recorded"
+    fact = d.execute("m", "pending_fill_query", dict(account_id=1))[0]
+    assert (
+        d.execute("n", "pending_fill_resolve", dict(fact_id=fact["id"], strategy_id=plan["strategy_id"]))[
+            "status"
+        ]
+        == "recorded"
+    )
+    assert len(ledger.trades()) == 1
