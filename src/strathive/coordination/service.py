@@ -63,8 +63,7 @@ class Bridge:
                                       secret=Path(cfg["webhook_secret"]).read_text().strip(),
                                       chat=cfg["desk"], owner=cfg["owner"], send=FeishuSender(platform.feishu.token))
         self.desk = Desk(self.inbox, mcp_client(self.url, cfg["instruction_token"]),
-                         lookup=lambda tool, fields: self.host.call(tool, fields),
-                         read_original=lambda mid: platform.feishu.read_reply(mid, cfg["desk"], None, reference=True))
+                         lookup=lambda tool, fields: self.host.call(tool, fields))
         self.host = Coordinator(Registry(root / "hosting.db", cfg["instance"]),
                                 mcp_client(self.url, cfg["assistant_token"]), platform)
         self.cards = CardFlow(self.desk, platform.feishu)
@@ -90,21 +89,11 @@ class Bridge:
         cfg = self.platform.cfg
         op = payload["op"]
         session = payload["session"]
-        if op in {"reply", "desk"}:
+        if op == "desk":
             require(session == f"agent:instruction:feishu:group:{cfg['desk']}", "wrong group", "forbidden")
-            if op == "desk":
-                require(payload["agent"] == "instruction", "wrong agent", "forbidden")
-                run = payload.get("run")
-                require(isinstance(run, str) and run and payload.get("sender") == cfg["owner"], "wrong sender or run", "forbidden")
-                return self.desk.execute(None, payload["tool"], payload.get("fields", {}), run=run)
-            require(payload["sender"] == cfg["owner"], "wrong sender", "forbidden")
-            message = payload["message"]
-            if message.startswith("card-action-"):
-                reply = self.cards.intent(payload.get("actionText", ""), payload.get("parent"))
-            else:
-                require(re.fullmatch(r"om_[a-zA-Z0-9_-]+", message), "message ID required")
-                reply = self.platform.feishu.read_reply(message, cfg["desk"], payload.get("parent"))
-            return self.desk.reply(chat=cfg["desk"], sender=payload["sender"], message=message, **reply)
+            require(payload["agent"] == "instruction" and payload.get("sender") == cfg["owner"],
+                    "wrong agent or sender", "forbidden")
+            return self.desk.execute(payload.get("invocation"), payload["tool"], payload.get("fields", {}))
         agent = payload["agent"]
         if agent == "main":
             require(session == f"agent:main:feishu:direct:{cfg['owner']}", "owner DM required", "forbidden")

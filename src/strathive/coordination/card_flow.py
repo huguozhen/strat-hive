@@ -4,12 +4,9 @@ from contextlib import closing
 from decimal import Decimal
 import json
 import logging
-import re
-import secrets
 import uuid
 
 from strathive.core.events import TITLES
-from strathive.core.rules import require
 from strathive.remote.instruction_inbox import NotSent
 from . import cards
 
@@ -19,15 +16,16 @@ class CardFlow:
         self.desk, self.feishu, self.buttons = desk, feishu, buttons
         self.inbox = desk.inbox
         with closing(desk.db()) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS instruction_card (
-                scope TEXT, message TEXT, fill TEXT, stop TEXT, data TEXT, PRIMARY KEY(scope,message))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS instruction_view (
+                scope TEXT, message TEXT, data TEXT, PRIMARY KEY(scope,message))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS receipt_ref (
+                scope TEXT, message TEXT, trade_id INTEGER, PRIMARY KEY(scope,message))""")
         self.inbox.send_instruction = self.notify
         desk.on_write = self.refresh
         desk.on_receipt = self.send_receipt
         desk.on_change = self.update_receipt
 
     def _publish(self, data, *, message=None, token=None, notice=""):
-        tokens = {op: secrets.token_hex(16) for op in ("fill", "stop")}
         intents = None
         if self.buttons:
             intents = {
@@ -35,10 +33,13 @@ class CardFlow:
                     "oc": "ocf1",
                     "k": "quick",
                     "a": "strathive." + op,
-                    "q": f"{label} #{data['instruction_id']} [sh:{op}:{tokens[op]}]",
+                    "q": f"{label}指令 #{data['instruction_id']}（第 {data['revision']} 版）{detail}",
                     "c": {"u": self.inbox.owner, "h": self.inbox.chat, "t": "group"},
                 }
-                for op, label in (("fill", "记录成交"), ("stop", "结束指令"))
+                for op, label, detail in (
+                    ("fill", "我想登记", "的成交，请问我实际成交数量和价格。"),
+                    ("stop", "不再执行", "的剩余部分。"),
+                )
             }
         view = cards.order(data, notice, intents)
         if message:
@@ -49,8 +50,8 @@ class CardFlow:
             message = self.inbox.send(self.inbox.chat, view, token)
         with closing(self.desk.db()) as db, db:
             db.execute(
-                "INSERT OR REPLACE INTO instruction_card VALUES (?,?,?,?,?)",
-                (self.desk.scope, message, tokens["fill"], tokens["stop"], json.dumps(data)),
+                "INSERT OR REPLACE INTO instruction_view VALUES (?,?,?)",
+                (self.desk.scope, message, json.dumps(data)),
             )
         return message
 
@@ -62,19 +63,6 @@ class CardFlow:
             except NotSent:
                 logging.getLogger(__name__).warning("Card rejected, falling back to text")
         return self.inbox.send(self.inbox.chat, data["text"], token)
-
-    def intent(self, text, parent):
-        match = re.search(r"\[sh:(fill|stop):([0-9a-f]{32})\]", text)
-        require(self.buttons and match, "请引用原指令回复成交信息。", "forbidden")
-        with closing(self.desk.db()) as db:
-            row = db.execute(
-                f"SELECT message,data FROM instruction_card WHERE scope=? AND {match[1]}=?",
-                (self.desk.scope, match[2]),
-            ).fetchone()
-        require(row and (not parent or parent == row[0]), "卡片已更新，请使用最新指令。")
-        data = json.loads(row[1])
-        require(data["status"] in ("pending", "executing"), "指令已结束，请直接说明需要补录的成交。")
-        return dict(parent=row[0], button=match[1], text="记录成交" if match[1] == "fill" else "结束剩余指令")
 
     def send_receipt(self, key, trade):
         token = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
@@ -98,7 +86,7 @@ class CardFlow:
     def refresh(self, instruction_id):
         with closing(self.desk.db()) as db:
             row = db.execute(
-                """SELECT v.message,v.data FROM instruction_card v JOIN delivery d ON v.message=d.message
+                """SELECT v.message,v.data FROM instruction_view v JOIN delivery d ON v.message=d.message
                 WHERE v.scope=? AND d.source=? AND d.instruction_id=? ORDER BY d.rowid DESC LIMIT 1""",
                 (self.desk.scope, self.inbox.source, instruction_id),
             ).fetchone()

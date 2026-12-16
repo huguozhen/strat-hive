@@ -12,7 +12,6 @@
     "tools": [
       "strathive_call",
       "strathive_host",
-      "desk_context",
       "strategy_query",
       "security_lookup",
       "position_query",

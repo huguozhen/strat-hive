@@ -151,7 +151,12 @@ def _main_tools(oc):
 
 def _role(cfg, key, present, absent):
     from .service import mcp_client
-    names = set(mcp_client(cfg["mcp"], cfg[key])("tools/list", {}))
+    call = mcp_client(cfg["mcp"], cfg[key])
+    names = set(call("tools/list", {}))
+    if key == "instruction_token" and "trade_record" in names:
+        schema = call("tools/list", {"name": "trade_record"})["trade_record"]
+        if "warn_on_duplicate" not in schema.get("properties", {}):
+            return False, "当前 MCP 服务缺少成交核对参数，请升级并重启 StratHive 业务服务。"
     return present <= names and not absent & names, {"tools": len(names)}
 
 

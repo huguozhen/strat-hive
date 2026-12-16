@@ -119,8 +119,8 @@ def order(d, notice="", intents=None):
     elif d["status"] in ("expired", "suspended", "cancelled"):
         elements.append(md(STOP))
     return card(
-        f"{direction(d['side'])}　{d['security_name']} · {d['code']}",
-        f"{d['strategy_name']}　/　指令 #{d['instruction_id']}　/　{status}",
+        f"指令 #{d['instruction_id']} · {direction(d['side'])}　{d['security_name']} · {d['code']}",
+        f"{d['strategy_name']}　/　第 {d['revision']} 版　/　{status}",
         theme,
         elements,
     )
@@ -138,8 +138,8 @@ def receipt(trade, *, corrected=False):
     if trade.get("reason"):
         elements.append(md("**理由**　" + plain(trade["reason"])[:80]))
     return card(
-        f"{status} · {direction(trade['side'])} {trade['security_name']}",
-        f"{trade['symbol']}　/　策略 {trade['strategy_id']}　/　成交 #{trade['id']}",
+        f"成交 #{trade['id']} · {status} · {direction(trade['side'])} {trade['security_name']}",
+        f"{trade['symbol']}　/　策略 {trade['strategy_id']}",
         "red" if buy else "green",
         elements,
     )

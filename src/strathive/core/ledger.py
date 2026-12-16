@@ -305,17 +305,21 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
 
     def record_trade(self, strategy_id, security, side, count, price, effective_at, overrides=None,
                      reason="", note="", *, request_id=None, instruction_id=None,
-                     instruction_revision_id=None, external_source=None, external_trade_id=None):
+                     instruction_revision_id=None, external_source=None, external_trade_id=None,
+                     warn_on_duplicate=False):
         """记录真实成交并在同一事务重算受影响的运行。"""
         optional = {k: v for k, v in dict(instruction_id=instruction_id, instruction_revision_id=instruction_revision_id,
                                         external_source=external_source, external_trade_id=external_trade_id).items()
                     if v is not None}
+        if warn_on_duplicate:
+            optional["warn_on_duplicate"] = True
         return recoverable_write(self.store, "trade.add", self._record_trade, request_id, strategy_id=strategy_id, security=security,
                                  side=side, count=count, price=price, effective_at=effective_at,
                                  overrides=overrides, reason=reason, note=note, **optional)
 
     def _record_trade(self, tx, strategy_id, security, side, count, price, effective_at, overrides, reason, note,
-                      instruction_id=None, instruction_revision_id=None, external_source=None, external_trade_id=None):
+                      instruction_id=None, instruction_revision_id=None, external_source=None, external_trade_id=None,
+                      warn_on_duplicate=False):
         strategy = tx.get("strategy", strategy_id)
         require(strategy["account_id"] is not None, "before strategy start", "ledger_conflict")
         account = tx.get("account", strategy["account_id"])
@@ -335,6 +339,23 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
                     (link is None or link == previous["instruction_revision_id"]),
                     "external trade ID has different content", "request_conflict")
             return self._trade_result(tx, previous, event, instrument)
+        if warn_on_duplicate:
+            # Compare normalized facts inside the same transaction as the insert.
+            events = tx.find("ledger_event", kind="trade", strategy_id=strategy_id, effective_at=effective_at)
+            matches = []
+            for row in events:
+                trade = tx.get("trade", row["id"])
+                if (external_trade_id and trade.get("external_trade_id") and
+                        external_source == trade["external_source"]):
+                    # Identical broker IDs were already handled by trade_identity above.
+                    continue
+                if (all(trade[k] == details[k] for k in ("symbol", "side", "quantity")) and
+                        Decimal(trade["price"]) == Decimal(details["price"])):
+                    matches.append(trade["id"])
+            if matches:
+                return dict(status="warning", warning="possible_duplicate", recorded=False,
+                            trade_ids=matches, effective_at=effective_at, strategy_id=strategy_id,
+                            symbol=details["symbol"], side=side, quantity=count, price=details["price"])
         event = self._event(tx, account["id"], "trade", effective_at, strategy_id=strategy_id)
         trade = tx.add("trade", id=event["id"], strategy_id=strategy_id, reason=reason, note=note, instruction_revision_id=link,
                        external_source=external_source, external_trade_id=external_trade_id, **details)

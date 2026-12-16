@@ -1,6 +1,6 @@
 # 中台工具示例
 
-先调用 `desk_context({})`。以下示例只说明字段结构，实际参数取自本人消息与账本。
+以下示例只说明字段结构，实际参数取自本人消息与账本。
 
 ## 人工成交与指令成交
 
@@ -21,7 +21,8 @@
 
 - `trade_query({"instruction_id":28})` 查看该指令的成交。按策略和日期查用 `trade_query({"strategy_id":1,"date":"2026-12-16"})`。
 - 确认目标后，数量错误用 `trade_correct({"trade_id":5,"changes":{"quantity":2000}})`。
-- `trade_void({"trade_id":5})` 先返回影响。本人下一条消息明确确认后才用 `trade_void({"trade_id":5,"confirm":true})`。若预览已失效，重新说明影响。
+- “这笔应该关联到指令 28”用 `trade_correct({"trade_id":5,"changes":{"instruction_id":28}})`。解除关联传 `null`。
+- 用户明确要求作废成交 5 时调用 `trade_void({"trade_id":5})`。
 - `instruction_feedback({"instruction_id":28,"action":"stop"})` 表示本人决定结束该指令。只做备注时用 `action="note"` 并传 `reason`。
 
 ## 待归属成交回单

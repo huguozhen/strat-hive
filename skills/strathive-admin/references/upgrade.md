@@ -278,4 +278,4 @@ strathive remote service enable
 
 ### 升级指令中台
 
-保留整个 Bridge 目录，包含 desk.db 及投递映射。原生表单已移除，不恢复未提交的表单。升级前已生成的预览不会自动写入。补录前先查成交，使用[飞书指令卡和文字记账](install.md#飞书指令卡和文字记账)核对新工具与指令引用。
+确认业务服务与 Bridge 都已升级并重启。检查 `strathive-bridge check` 的 `mcp.instruction` 和 `openclaw.desk_tools`，旧业务服务无法识别成交核对参数。保留整个 Bridge 目录，包含 desk.db 及投递映射。原生表单已移除，不恢复未提交的表单。升级前已生成的预览不会自动写入。补录前先查成交，使用[飞书指令卡和文字记账](install.md#飞书指令卡和文字记账)核对新工具与指令引用。

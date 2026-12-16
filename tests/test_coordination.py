@@ -14,8 +14,6 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
     clock, _, sid = setup_strategy(ledger)
     p = host.platform
     p.feishu.token = lambda: "fake"
-    original = "这笔先算了，今天行情不太对"
-    p.feishu.read_reply = lambda message, chat, parent: dict(parent=parent, text=original)
     p.cfg.update(
         mcp=url, owner="owner", instance="demo", subscription="test", webhook_secret=tmp_path / "secret"
     )
@@ -26,6 +24,9 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         path = tmp_path / role
         p.cfg[role + "_token"] = path
         path.write_text(access.grant(access.load(), role, [], roles=[role], all_objects=True))
+    from strathive.coordination import check
+
+    assert check._role(p.cfg, "instruction_token", check.DESK, check.ASSISTANT)[0]
     bridge = Bridge(p)
     sent = []
 
@@ -77,22 +78,16 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         other = dict(manager, session="agent:main:cron:mine:run:x")
         assert call(**other, tool="strategy_query", args={"strategy_id": sid})["error"] == "forbidden"
         assert call(**dm, op="call", tool="instruction_submit", args={})["error"] == "forbidden"
-        reply = dict(
-            op="reply",
-            session="agent:instruction:feishu:group:oc_desk",
-            text="不做",
-            message="om_reply",
-            parent="om2",
+        desk = dict(
+            op="desk", session="agent:instruction:feishu:group:oc_desk", agent="instruction", sender="owner"
         )
-        assert call(**reply, sender="intruder")["error"] == "forbidden"
-        result = call(**reply, sender="owner")
-        assert result["result"]["dispatch"]
-        assert call(**reply, sender="owner")["result"]["duplicate"]
-        desk = dict(op="desk", session=reply["session"], agent="instruction", run="run1", sender="owner")
-        assert call(**dict(desk, session=dm["session"]), tool="desk_context")["error"] == "forbidden"
-        context = call(**desk, tool="desk_context")["result"]
-        assert context["text"] == original
-        assert context["instruction"]["id"] == plan["id"]
+        for change in (dict(agent="other"), dict(sender="intruder"), dict(session=dm["session"])):
+            assert call(**dict(desk, **change), tool="strategy_query")["error"] == "forbidden"
+        assert (
+            call(**desk, tool="instruction_query", fields={"instruction_id": plan["id"]})["result"]["id"]
+            == plan["id"]
+        )
+        desk["invocation"] = "stop"
         import json
 
         def patch(method, path, **kw):
@@ -110,50 +105,13 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         assert "positions" in call(**desk, tool="position_query", fields={"strategy_id": sid})["result"]
         assert call(**desk, tool="account_update")["result"]["error"] == "forbidden"
 
-        # #51: read both messages from Feishu, never trust a model's quoted text.
+        # OpenClaw supplies the context. Recording requires no Feishu reads, message or run.
         from datetime import datetime
-        from strathive.coordination.platform import Feishu
         from strathive.adapters.files import catalog_file
 
         ledger.store.catalog.update([row for row in catalog_file() if row["symbol"] == "SZ.158041"])
         clock.time = datetime.fromisoformat("2026-12-16T13:56:00+08:00")
-        report = "策略 1，买入 SZ.158041 3000 份，成交价 0.678，理由看好科技，低开加仓"
-        author = "intruder"
-
-        def read(method, path):
-            mid = path.split("/")[-1]
-            assert method == "GET" and mid in ("om_trade", "om_time")
-            return {
-                "items": [
-                    dict(
-                        message_id=mid,
-                        chat_id="oc_desk",
-                        msg_type="text",
-                        sender=dict(id=author if mid == "om_trade" else "owner", sender_type="user"),
-                        create_time=str(int(clock.time.timestamp() * 1000)),
-                        parent_id="om_trade" if mid == "om_time" else None,
-                        body=dict(
-                            content=json.dumps(
-                                {
-                                    "text": report
-                                    if mid == "om_trade"
-                                    else "系统升级了，能记录了吧，这是早上9：43成交的"
-                                }
-                            )
-                        ),
-                    )
-                ]
-            }
-
-        p.feishu.request = read
-        p.feishu.read_reply = Feishu.read_reply.__get__(p.feishu)
-        reply.update(message="om_time", parent="om_trade", sender="owner")
-        assert call(**reply)["error"] == "forbidden"
-        author = "owner"
-        assert call(**reply)["result"]["dispatch"]
-        desk["run"] = "run2"
-        context = call(**desk, tool="desk_context")["result"]
-        assert context["original"] == report
+        desk["invocation"] = "record"
         fields = dict(
             strategy_id=1,
             security="SZ.158041",
@@ -165,36 +123,33 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         )
         result = call(**desk, tool="trade_record", fields=fields)
         assert "receipt" in result["result"], result
-        assert call(**reply)["result"]["operations"] == [result["result"]]
+        assert call(**desk, tool="trade_record", fields=fields) == result
+        desk["invocation"] = "repeat"
+        warning = call(**desk, tool="trade_record", fields=fields)["result"]
+        assert warning["status"] == "warning" and warning["trade_ids"] == [result["result"]["trade_id"]]
         assert len(ledger.trades()) == 1
         (trade,) = [t for t in ledger.trades() if t["symbol"] == "SZ.158041"]
         assert (
             datetime.fromisoformat(trade["effective_at"]) == datetime.fromisoformat(fields["effective_at"])
             and trade["quantity"] == 3000
         )
+        desk["invocation"] = "distinct"
+        assert (
+            call(**desk, tool="trade_record", fields=dict(fields, distinct_fill=True))["result"]["status"]
+            == "recorded"
+        )
+        assert len(ledger.trades()) == 2
 
 
-def test_bot_followup_can_be_quoted_but_cannot_authorize_writes():
-    import pytest
-    from strathive.coordination.platform import Feishu
-    from strathive.core.rules import LedgerError
+def test_check_reports_outdated_trade_service(monkeypatch):
+    from strathive.coordination import check
+    from strathive.coordination import service as remote
 
-    feishu = Feishu("owner", "app_id", "unused")
-    row = dict(
-        message_id="om_bot",
-        chat_id="oc_desk",
-        sender={"id": "app_id", "sender_type": "app"},
-        msg_type="text",
-        body=dict(content='{"text":"价格是多少？"}'),
+    def old_list(name, args):
+        return {"trade_record": {"properties": {}}} if args else list(check.DESK)
+
+    monkeypatch.setattr(remote, "mcp_client", lambda *_: old_list)
+    ok, detail = check._role(
+        {"mcp": "url", "instruction_token": "path"}, "instruction_token", check.DESK, check.ASSISTANT
     )
-    feishu.request = lambda *args: {"items": [row]}
-    assert feishu.read_reply("om_bot", "oc_desk", None, reference=True)["text"] == ""
-    with pytest.raises(LedgerError):
-        feishu.read_reply("om_bot", "oc_desk", None)
-    row.update(
-        sender={"id": "owner", "sender_type": "user"},
-        msg_type="post",
-        create_time="10000",
-        body=dict(content='{"content":[[{"tag":"at"},{"tag":"text","text":"3.48 元"}]]}'),
-    )
-    assert feishu.read_reply("om_bot", "oc_desk", None) == dict(text="3.48 元", parent=None, sent_at=10)
+    assert not ok and "升级" in detail

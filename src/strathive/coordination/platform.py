@@ -148,33 +148,6 @@ class Feishu:
         require(data["code"] == 0, "Feishu request rejected", f"feishu_{data['code']}")
         return data["data"] if auth else data
 
-    def read_reply(self, message, chat, parent, *, reference=False):
-        items = self.request("GET", "im/v1/messages/" + message)["items"]
-        require(len(items) == 1, "message missing")
-        row = items[0]
-        sender = row["sender"]
-        by_owner = sender["sender_type"] == "user" and sender["id"] == self.owner
-        # A user may quote the bot's follow-up question. It is never a source of trade facts.
-        bot_question = reference and sender["sender_type"] == "app" and sender["id"] == self.app_id
-        require(row["message_id"] == message and row["chat_id"] == chat and (by_owner or bot_question)
-                and not row.get("deleted"), "sender or group mismatch", "forbidden")
-        if bot_question:
-            return dict(text="", parent=None)
-        require(row["msg_type"] in {"text", "image", "post"}, "请用文字或图片提供回单。")
-        actual = row.get("parent_id") or None
-        require(not parent or parent == actual, "引用与原消息不符，请重新核对。")
-        text = ""
-        if row["msg_type"] == "text":
-            text = json.loads(row["body"]["content"])["text"]
-        elif row["msg_type"] == "post":
-            post = json.loads(row["body"]["content"])
-            lines = ["".join(x.get("text", "") for x in line if x.get("tag") == "text")
-                     for line in post.get("content", [])]
-            text = "\n".join([post.get("title", ""), *lines])
-        for mention in row.get("mentions") or []:
-            text = text.replace(mention["key"], "")
-        return dict(parent=actual, text=text.strip(), sent_at=int(row.get("create_time") or 0) / 1000)
-
     def verify(self, chat):
         info = self.request("GET", "im/v1/chats/" + chat)
         require(info["chat_type"] == "private" and int(info["bot_count"]) == int(info["user_count"]) == 1,
