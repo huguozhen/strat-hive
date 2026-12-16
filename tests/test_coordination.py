@@ -112,3 +112,38 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         assert updated.wait(15)
         assert "已记账" in str(sent[2])
         assert len(ledger.trades()) == 1
+
+        # #51: read both messages from Feishu, never trust a model's quoted text.
+        from datetime import datetime
+        from strathive.coordination.platform import Feishu
+        from strathive.adapters.files import catalog_file
+        ledger.store.catalog.update([row for row in catalog_file() if row["symbol"] == "SZ.158041"])
+        clock.time = datetime.fromisoformat("2026-12-16T13:56:00+08:00")
+        report = "策略 1，买入 SZ.158041 3000 份，成交价 0.678，理由看好科技，低开加仓"
+        author = "intruder"
+
+        def read(method, path):
+            mid = path.split("/")[-1]
+            assert method == "GET" and mid in ("om_trade", "om_time")
+            return {"items": [dict(message_id=mid, chat_id="oc_desk", msg_type="text",
+                sender=dict(id=author if mid == "om_trade" else "owner", sender_type="user"),
+                create_time=str(int(clock.time.timestamp()*1000)),
+                parent_id="om_trade" if mid == "om_time" else None,
+                body=dict(content=json.dumps({"text": report if mid == "om_trade" else
+                    "系统升级了，能记录了吧，这是早上9：43成交的"})))]}
+        p.feishu.request = read
+        p.feishu.read_reply = Feishu.read_reply.__get__(p.feishu)
+        reply.update(message="om_time", parent="om_trade", sender="owner")
+        assert call(**reply)["error"] == "forbidden"
+        author = "owner"
+        assert call(**reply)["result"]["dispatch"]
+        context = call(**desk, action="inspect")["result"]
+        assert context["original"] == report and context["continuation"]
+        fields = dict(strategy_id=1, security="SZ.158041", side="buy", quantity=3000, price="0.678",
+                      reason="看好科技，低开加仓", effective_at="2026-12-16T09:43:00+08:00")
+        result = call(**desk, action="人工成交", fields=fields, turn=context["turn"])
+        assert "receipt" in result["result"], result
+        assert "已记录" in call(**reply)["result"]
+        assert len(ledger.trades()) == 2
+        trade, = [t for t in ledger.trades() if t["symbol"] == "SZ.158041"]
+        assert datetime.fromisoformat(trade["effective_at"]) == datetime.fromisoformat(fields["effective_at"]) and trade["quantity"] == 3000

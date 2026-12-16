@@ -158,7 +158,7 @@ class Feishu:
         text = json.loads(row["body"]["content"])["text"]
         for mention in row.get("mentions") or []:
             text = text.replace(mention["key"], "")
-        return dict(parent=actual, text=text.strip())
+        return dict(parent=actual, text=text.strip(), sent_at=int(row.get("create_time") or 0) / 1000)
 
     def verify(self, chat):
         info = self.request("GET", "im/v1/chats/" + chat)
