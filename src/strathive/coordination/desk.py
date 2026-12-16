@@ -5,7 +5,7 @@ therefore recover a lost receipt even after the instruction has changed state.
 """
 
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -36,19 +36,58 @@ def _fill_price(fill):
     return price
 
 
+_CLOCK = re.compile(r"(?<!\d)(上午|早上|下午|晚上|中午)?\s*(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?(?!\d)")
+_DATE = re.compile(r"(?<!\d)(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})日?(?!\d)|今天|今日|昨天|昨日|前天")
+
+
+def _matches_time(raw, context, at):
+    """Check the submitted instant against the owner's Beijing wall clock."""
+    clocks = _CLOCK.findall(raw)
+    if not clocks:
+        return not context["supplied_time"] and all(m[0] in ("今天", "今日") for m in _DATE.finditer(raw))
+    if len(clocks) != 1 or not context["supplied_time"]:
+        return False
+    period, hour, minute, second = clocks[0]
+    hour = int(hour)
+    if period and hour > 12:
+        return False
+    if period in ("下午", "晚上", "中午") and hour < 12:
+        hour += 12
+    sent = datetime.fromtimestamp(context["sent_at"], SHANGHAI)
+    day = sent.date()
+    for match in _DATE.finditer(raw):
+        if match[1]:
+            if tuple(map(int, match.groups())) != (at.year, at.month, at.day):
+                return False
+            day = at.date()
+        else:
+            day = sent.date() - timedelta(days={"昨天": 1, "昨日": 1, "前天": 2}.get(match[0], 0))
+        if day != at.date():
+            return False
+    return at <= sent and day == at.date() and (hour, int(minute), int(second or 0), 0) == (
+        at.hour, at.minute, at.second, at.microsecond
+    )
+
+
 def _explicit_report(context, args, item):
     """Only auto-post one unambiguous report with independently matching numbers."""
-    if context.get("supplied_time") or any(
+    if not context.get("text") or any(
         k in args for k in ("overrides", "external_source", "external_trade_id", "note")
     ):
         return False
     raw = context.get("original", "") + " " + context.get("text", "")
+    if context.get("quoted") and not re.search("记账|记一笔|记录|录入|补录|成交|买了|卖了", context["text"]):
+        return False
+    if context.get("ambiguous_date"):
+        return False
+    if not _matches_time(raw, context, datetime.fromisoformat(args["effective_at"]).astimezone(SHANGHAI)):
+        return False
     if args.get("finish_reason"):
         raw = re.split("剩下|剩余|余下", raw)[0]
     if re.search(
-        r"如果|假如|假设|明天|昨天|昨日|前天|上周|计划[买卖]|准备|打算|预计|考虑|设想|模拟|测试|举例|示例|比如|"
+        r"如果|假如|假设|明天|上周|上月|上个|计划[买卖]|准备|打算|预计|考虑|设想|模拟|测试|举例|示例|比如|"
         r"委托|挂单|暂缓|撤销|取消|错了|更正|请问|是否|能否|建议|大约|左右|可能|应该|"
-        r"想买|想卖|别记|别录|不要|不会|不买|不卖|不记|不录|未|没|[?？]|\d{1,2}[:：]\d{2}",
+        r"想买|想卖|别记|别录|不要|不会|不买|不卖|不记|不录|未|没|[?？]|不曾|不想|不需要|别帮|不必|无需|还要|怎么|为何|吗",
         raw,
     ):
         return False
@@ -67,7 +106,13 @@ def _explicit_report(context, args, item):
     ):
         return False
     if not item:
-        if not (code in raw and ("买" if args["side"] == "buy" else "卖") in raw and args["reason"].strip() in raw):
+        reason = re.sub(r"[，,。\s]", "", args["reason"])
+        if not (
+            re.search(r"(?<!\d)" + code + r"(?!\d)", raw)
+            and ("买" if args["side"] == "buy" else "卖") in raw
+            and reason
+            and reason in re.sub(r"[，,。\s]", "", raw)
+        ):
             return False
         if re.findall(r"策略\s*[#＃]?\s*(\d+)", raw) != [str(args["strategy_id"])]:
             return False
@@ -76,21 +121,29 @@ def _explicit_report(context, args, item):
     ):
         return False
     # Strategy and security IDs must never double as quantity or price.
-    evidence = re.sub(r"(?:策略\s*[#＃]?|[#＃])\s*\d+", " ", raw)
+    evidence = _CLOCK.sub(" ", _DATE.sub(" ", raw))
+    if not item:
+        evidence = re.sub(r"(理由|原因)[:：是 ]*" + re.escape(args["reason"].strip()), " ", evidence, count=1)
+    evidence = re.sub(r"(?:策略\s*[#＃]?|[#＃])\s*\d+", " ", evidence)
     evidence = re.sub(r"(?<!\d)" + code + r"(?!\d)", " ", evidence)
     evidence = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", evidence)
     numbers = re.findall(r"[-+]?\d+(?:\.\d+)?", evidence)
-    if len(numbers) != 2 or str(args["quantity"]) not in numbers:
+    prices = re.findall(r"(?:成交价|价格|单价)[:：为是 ]*(\d+(?:\.\d+)?)", evidence)
+    if any(Decimal(p) != Decimal(str(args["price"])) for p in prices):
+        return False
+    if str(args["quantity"]) not in numbers:
         return False
     quantities = re.findall(r"(\d+)\s*(?:份|股)", evidence)
     if quantities and quantities != [str(args["quantity"])]:
         return False
     numbers.remove(str(args["quantity"]))
-    return Decimal(numbers[0]) == Decimal(str(args["price"]))
+    # Any unexplained additional value could be a second fill or a correction.
+    return len(numbers) == 1 and Decimal(numbers[0]) == Decimal(str(args["price"]))
 
 
 class Desk:
-    def __init__(self, inbox: InstructionInbox, call, clock=time.time):
+    def __init__(self, inbox: InstructionInbox, call, clock=time.time, *, read_original=None):
+        self.read_original = read_original
         self.inbox, self.call, self.clock = inbox, call, clock
         self.manual = self.on_write = self.on_receipt = None
         with closing(sqlite3.connect(inbox.path)) as db:
@@ -111,7 +164,7 @@ class Desk:
             """)
         self.scope = _key(inbox.source, inbox.chat, inbox.owner)
 
-    def reply(self, *, chat, sender, message, parent, text):
+    def reply(self, *, chat, sender, message, parent, text, sent_at=None):
         require(
             chat == self.inbox.chat and sender == self.inbox.owner and message and isinstance(text, str),
             "消息来源不匹配",
@@ -172,7 +225,17 @@ class Desk:
                     (self.scope, self.clock()),
                 ).fetchone():
                     return "待确认的记录已保留。请回复“确认”或“取消确认”，需要修改请说明具体字段。"
-        return self._begin(key, fingerprint, parent, text)
+        original = None
+        if parent and self.read_original and not self.inbox.resolve(chat=chat, sender=sender, parent_id=parent):
+            with closing(sqlite3.connect(self.inbox.path)) as db:
+                receipt = db.execute(
+                    "SELECT 1 FROM receipt_ref WHERE scope=? AND message=?", (self.scope, parent)
+                ).fetchone()
+            if not receipt:
+                require(re.fullmatch(r"om_[a-zA-Z0-9_-]+", parent), "请核对引用消息。")
+                original = self.read_original(parent)
+                require(not original["parent"] and original["text"], "请直接引用本人的文字成交记录。")
+        return self._begin(key, fingerprint, parent, text, original=original, sent_at=sent_at)
 
     def card_event(self, *, chat, sender, event, notification=None, action=None, code=None):
         """Internal adapter seam only. The caller must verify the platform signature
@@ -185,7 +248,7 @@ class Desk:
         require(notification and action in {"停止", "成交", "备注"}, "请核对卡片操作。")
         return self._begin(key, _key(notification, action), notification, "", action)
 
-    def _begin(self, key, fingerprint, parent, text, card_action=None):
+    def _begin(self, key, fingerprint, parent, text, card_action=None, *, original=None, sent_at=None):
         """Called only after channel verification. A verified card can supply its original
         notification as parent and a namespaced event key, then use propose like chat.
         """
@@ -197,7 +260,9 @@ class Desk:
                 return {"duplicate": True}
             context = {"text": text, "parent": parent, "card_action": card_action}
             ids = set(re.findall(r"[#＃]([1-9][0-9]{0,17})(?![0-9])", re.sub(r"策略\s*[#＃]", "策略", text)))
-            if parent:
+            if original:
+                context.update(parent=None, original=original["text"], quoted=True, continuation=True)
+            elif parent:
                 linked = db.execute(
                     "SELECT trade_id FROM receipt_ref WHERE scope=? AND message=?", (self.scope, parent)
                 ).fetchone()
@@ -222,6 +287,12 @@ class Desk:
                         original=(prior.get("original", "") + " " + prior["text"]).strip(),
                     )
             db.execute("INSERT INTO answer(id,fingerprint) VALUES (?,?)", (key, fingerprint))
+            previous_time = (original or context).get("sent_at")
+            context["sent_at"] = sent_at or self.clock()
+            if previous_time and datetime.fromtimestamp(previous_time, SHANGHAI).date() != datetime.fromtimestamp(
+                context["sent_at"], SHANGHAI
+            ).date():
+                context["ambiguous_date"] = True
             context["message_key"] = key
             if parent and re.search("等等|取消确认|先暂停|先别", text):
                 # Only an explicit pause cancels a preview for this instruction.

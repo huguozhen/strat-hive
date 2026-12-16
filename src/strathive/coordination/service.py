@@ -63,7 +63,8 @@ class Bridge:
         self.inbox = InstructionInbox(root / "desk.db", source=cfg["instance"] + "/" + cfg["subscription"],
                                       secret=Path(cfg["webhook_secret"]).read_text().strip(),
                                       chat=cfg["desk"], owner=cfg["owner"], send=FeishuSender(platform.feishu.token))
-        self.desk = Desk(self.inbox, mcp_client(self.url, cfg["instruction_token"]))
+        self.desk = Desk(self.inbox, mcp_client(self.url, cfg["instruction_token"]),
+                         read_original=lambda mid: platform.feishu.read_reply(mid, cfg["desk"], None))
         self.host = Coordinator(Registry(root / "hosting.db", cfg["instance"]),
                                 mcp_client(self.url, cfg["assistant_token"]), platform)
         self.cards = CardFlow(self.desk, platform.feishu, lambda: self.host.call("strategy_query", {}))

@@ -45,7 +45,7 @@ export default {
       if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || ctx.backgroundRun) return null;
       return {
         name:"strathive_desk", label:"指令和成交记账",
-        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，独立人工成交填 strategy_id, security, side, quantity, price, reason。指令成交只填实际 quantity 和 price。时间、券商和编号可省略。人工表单可带已知字段。收到 receipt 才算成功，preview 需本人确认。查询成交按 strategy_id 或 trade_id。",
+        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，独立人工成交填 strategy_id, security, side, quantity, price, reason。指令成交只填实际 quantity 和 price。本人给出成交时间时用北京时间填 effective_at。未给出时省略。券商和编号可省略。人工表单可带已知字段。收到 receipt 才算成功，preview 需本人确认。查询成交按 strategy_id 或 trade_id。",
         parameters:schema({action:{type:"string",enum:["inspect","clarify","停止","备注","成交","人工成交","人工表单","查询成交","更正","作废","待归属","认领"]},
           turn:str, fields:str},["action"]),
         async execute(id, {action,turn,fields}) {

@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
+import {mkdtempSync, mkdirSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import plugin from "../src/strathive/coordination/plugin/index.js";
@@ -43,7 +43,7 @@ test("only the owner's assistant session can delegate, and the desk claims only 
   assert.deepEqual(await hook({...event,messageId:"om_confirm"},desk), {handled:true,text:"已记录"});
 });
 
-import {attachCards} from "../src/strathive/coordination/plugin/cards.js";
+import {attachCards, installCards} from "../src/strathive/coordination/plugin/cards.js";
 
 test("card adapter preserves submitted fields, checks actor and chat, and delegates unrelated events", async () => {
   class Dispatcher {
@@ -62,4 +62,48 @@ test("card adapter preserves submitted fields, checks actor and chat, and delega
   assert.equal((await dispatcher.handler(event)).toast.type,"info");
   assert.deepEqual(sent,[{op:"cards_ready",session:"session"},
     {op:"card",session:"session",sender:"owner",message:"om_test",action:"submit",version:"v1",fields}]);
+});
+
+test("already registered dispatcher receives form on first SDK invocation", async () => {
+  class Dispatcher {
+    handles = new Map([["card.action.trigger",async () => "original"]]);
+    register() {}
+    invokeWithHandle(event) { return this.handles.get("card.action.trigger")(event); }
+  }
+  const d = new Dispatcher();
+  const sent = [];
+  attachCards(Dispatcher,{owner:"owner",chat:"desk",session:"session",
+    post:async body=>{sent.push(body);return {result:{accepted:true,ready:true}}}});
+  const event = {operator:{open_id:"owner"},context:{open_chat_id:"desk",open_message_id:"om_test"},
+    action:{value:{strathive:"submit",version:"v1"},form_value:{quantity:"3000"}}};
+  await d.invokeWithHandle(event);
+  await d.invokeWithHandle(event);
+  assert.deepEqual(sent.map(x=>x.op),["cards_ready","card","card"]);
+  assert.deepEqual(sent[1].fields,event.action.form_value);
+  assert.equal(await d.invokeWithHandle({}),"original");
+});
+
+test("gateway installation layout finds nested SDK without an extensions symlink", async t => {
+  const home = mkdtempSync(join(tmpdir(),"strathive-"));
+  const {HOME,OPENCLAW_STATE_DIR} = process.env;
+  t.after(()=>{
+    if (HOME === undefined) delete process.env.HOME; else process.env.HOME = HOME;
+    if (OPENCLAW_STATE_DIR === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = OPENCLAW_STATE_DIR;
+    rmSync(home,{recursive:true});
+  });
+  process.env.HOME = home;
+  process.env.OPENCLAW_STATE_DIR = home;
+  const feishu = join(home,".local/opt/openclaw/node_modules/@openclaw/feishu");
+  const sdk = join(feishu,"node_modules/@larksuiteoapi/node-sdk/lib");
+  mkdirSync(sdk,{recursive:true});
+  writeFileSync(join(feishu,"package.json"),"{}");
+  writeFileSync(join(sdk,"../package.json"),'{"main":"lib/index.js"}');
+  writeFileSync(join(sdk,"index.js"),"exports.EventDispatcher = class {register() {}};");
+  const sent = [];
+  installCards({session:"desk",post:async x=>{sent.push(x);return {result:{ready:true}}}},console);
+  assert.deepEqual(sent,[]);
+  const {EventDispatcher} = (await import(join(sdk,"index.js"))).default;
+  new EventDispatcher().register({"card.action.trigger":async()=>{}});
+  assert.deepEqual(sent,[{op:"cards_ready",session:"desk"}]);
 });

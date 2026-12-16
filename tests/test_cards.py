@@ -174,3 +174,40 @@ def test_missing_reason_then_continue_after_query(desk, ledger):
         context["turn"],
     )
     assert "receipt" in result and len(ledger.trades()) == 1
+
+
+def test_timed_report(desk, ledger):
+    from strathive.adapters.files import catalog_file
+    ledger.store.catalog.update([row for row in catalog_file() if row["symbol"] == "SZ.158041"])
+    reply, clock, _, _, _, _, service, _ = desk
+    clock.advance(3600)
+    text = "策略1，SZ.158041，买入3000份，成交价0.678，今天上午9:43成交，理由看好科技，低开加仓。"
+    fields = dict(strategy_id=1, security="SZ.158041", side="buy", quantity=3000, price="0.678",
+                  reason="看好科技，低开加仓", effective_at="2026-11-02T09:43:00+08:00")
+    reply(text, "time", None)
+    result = service.propose("人工成交", fields, service.propose("inspect", {})["turn"])
+    assert "receipt" in result, result
+    current = ledger.accounts(1)["current"]
+    assert current["positions"][0]["quantity"] == 3000
+    assert current["cash"] == "7961.00"
+
+
+def test_no_direct_post_for_conflicting_evidence(desk, ledger):
+    reply, clock, _, _, _, _, service, _ = desk
+    clock.advance(3600)
+    fields = dict(strategy_id=1, security="SZ.159915", side="buy", quantity=3000, price="0.678",
+                  reason="低开加仓", effective_at="2026-11-02T09:43:00+08:00")
+    for i, when in enumerate(["", "9:44", "昨天9:43", "下午9：43", "9:43或9:44", "如果9:43", "9:43未"]):
+        reply(f"策略1，SZ.159915，买入3000份，成交价0.678，{when}成交，理由低开加仓", str(i), None)
+        assert "preview" in service.propose("人工成交", fields, service.propose("inspect", {})["turn"])
+    assert not ledger.trades()
+
+
+def test_timed_instruction_reply(desk, ledger):
+    reply, clock, plan, _, _, _, service, _ = desk
+    clock.advance(1200)
+    reply("9：43 成交100份，成交价3.40")
+    turn = service.propose("inspect", {})["turn"]
+    result = service.propose("成交", dict(quantity=100, price="3.40", effective_at="2026-11-02T09:43:00+08:00"), turn)
+    assert "receipt" in result
+    assert ledger.instructions(plan["id"])["filled_quantity"] == 100
