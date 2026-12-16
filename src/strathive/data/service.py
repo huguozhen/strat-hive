@@ -61,13 +61,26 @@ class Data:
                 if name in self.providers]
 
     def calendar(self, market):
+        return self.calendar_range(market)[1]
+
+    def calendar_range(self, market, start=None, end=None, *, latest=False):
+        """Only infer closures inside a single source's observed trading dates."""
+        best = None
         for name, provider in self._sources("calendar"):
             try:
-                dates = provider.calendar(market)
-                return sorted({str(value) for value in dates})
+                dates = sorted({str(value) for value in provider.calendar(market)})
+                if not dates or (start and not dates[0] <= start <= dates[-1]) or (
+                        end and not dates[0] <= end <= dates[-1]):
+                    continue
+                if not latest or end:
+                    return name, dates
+                if best is None or dates[-1] > best[1][-1]:
+                    best = name, dates
             except (LedgerError, ValueError, TypeError, AttributeError):
                 continue
-        raise LedgerError("source_unavailable", "交易日历不可用。")
+        if best:
+            return best
+        raise LedgerError("source_unavailable", "交易日历未覆盖查询日期或不可用，不能判定休市。")
 
     def boundary_date(self, effective_at):
         at = datetime.fromisoformat(effective_at).astimezone(SHANGHAI)

@@ -42,8 +42,8 @@ export default {
       if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || ctx.backgroundRun) return null;
       return {
         name:"strathive_desk", label:"指令核对与预览",
-        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，成交填 security, side, quantity, price, effective_at, external_source, external_trade_id。不得代确认。",
-        parameters:schema({action:{type:"string",enum:["inspect","clarify","停止","备注","成交","更正","作废","待归属","认领"]},
+        description:"先 inspect 核对本轮原文和指令。其他动作带回 turn。追问前用 clarify，预览用 fields 填 JSON 对象字符串。停止和备注填 reason，独立人工成交填 strategy_id, security, side, quantity, price, reason。指令成交填 security, side, quantity, price, effective_at, external_source, external_trade_id。不得代确认。",
+        parameters:schema({action:{type:"string",enum:["inspect","clarify","停止","备注","成交","人工成交","更正","作废","待归属","认领"]},
           turn:str, fields:str},["action"]),
         async execute(id, {action,turn,fields}) {
           return output(await post({op:"desk",session:desk,agent:"instruction",action,turn,

@@ -61,6 +61,8 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         # Checks the manager scheduled for itself run with its ordinary rights; other agents' sessions do not.
         own = dict(manager, session=f"agent:{manager['agent']}:cron:mine:run:x")
         assert call(**own, tool="strategy_query", args={"strategy_id": sid})["result"]["identity"]["id"] == sid
+        tick = dict(manager, session=f"agent:{manager['agent']}:tick")
+        assert "strategy_query" in call(**tick, tool="tools/list", args={})["result"]
         other = dict(manager, session="agent:main:cron:mine:run:x")
         assert call(**other, tool="strategy_query", args={"strategy_id": sid})["error"] == "forbidden"
         assert call(**dm, op="call", tool="instruction_submit", args={})["error"] == "forbidden"

@@ -18,7 +18,7 @@ TITLES = {"instruction.submitted": "新指令", "instruction.revised": "指令�
           "instruction.rejected": "指令不执行", "instruction.filled": "指令有新成交",
           "instruction.fill_changed": "指令成交已更正", "instruction.completed": "指令已完结",
           "instruction.noted": "指令备注"}
-ACT = "成交后把回单发给我；不做请回复“不做 {id} + 原因”。"
+ACT = "请引用回复回单或“不做 {id} + 原因”。"
 STOP = "请勿再按此指令下单；已挂出的委托请自行撤单。"
 FOOTERS = {"instruction.submitted": ACT, "instruction.revised": ACT, "instruction.resumed": ACT,
            "instruction.expiring": ACT, "instruction.cancelled": STOP, "instruction.suspended": STOP,
@@ -44,16 +44,21 @@ def card(name, summary, reason=""):
     else:
         price = "不限价"
     side = "买入" if summary["side"] == "buy" else "卖出"
-    lines = [f"【{TITLES[name]} #{summary['instruction_id']}】{summary['strategy_name']}"
-             f"（策略 {summary['strategy_id']}）",
-             f"{side} {summary['code']} {summary['security_name']}  数量 {amount}  {price}",
-             f"有效期：{local(terms['valid_from'])} 至 {local(terms['valid_until'])}"]
+    lines = [f"【{TITLES[name]} #{summary['instruction_id']}】策略 {summary['strategy_id']} · {summary['strategy_name']}",
+             "",
+             f"{side} {summary['code']} · {summary['security_name']}",
+             f"数量 {amount}  ｜  {price}",
+             f"有效期 {local(terms['valid_from'])} 至 {local(terms['valid_until'])}"]
     if summary["filled_quantity"] or name not in {"instruction.submitted", "instruction.revised"}:
         lines.append(f"已成交 {summary['filled_quantity']}，剩余 {summary['remaining_quantity']}")
     why = reason or summary["reason"]
     if why:
-        lines.append(f"{'原因' if reason else '依据'}：{why}")
+        brief = " ".join(why.split())
+        if len(brief) > 48:
+            brief = brief[:47] + "…"
+        lines.append(f"{'原因' if reason else '依据'}  {brief}")
     if name in FOOTERS:
+        lines.append("")
         lines.append(FOOTERS[name].format(id=summary["instruction_id"]))
     return "\n".join(lines)
 

@@ -222,3 +222,22 @@ def test_manager_entry_keeps_owner_fields_and_tool_levels(host, ledger):
     p.config_path.write_text(json.dumps(cfg))
     host.sync(sid)
     assert read()["agents"]["entries"][agent]["tools"]["profile"] == "full"
+
+
+def test_desk_install_preserves_and_recovers_fields(host):
+    p = host.platform
+    cfg = json.loads(p.config_path.read_text())
+    entry = cfg["agents"]["entries"]["instruction"]
+    entry.update(model={"primary": "custom"}, runtime={"x": 1}, identity={"name": "desk"})
+    p.config_path.write_text(json.dumps(cfg))
+    assert not p.install()["changes"]
+    p.backup(p.config_path.read_text())
+    del entry["model"]
+    entry["identity"]["name"] = "updated"
+    p.config_path.write_text(json.dumps(cfg))
+    assert p.install(dry_run=True, restore_desk=True)["desk_backup"]["fields"] == ["model"]
+    assert "warning" in p.install()
+    p.install(restore_desk=True)
+    restored = json.loads(p.config_path.read_text())["agents"]["entries"]["instruction"]
+    assert restored == dict(entry, model={"primary": "custom"})
+    assert not p.install()["changes"]

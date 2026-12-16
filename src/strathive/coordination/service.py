@@ -133,7 +133,8 @@ class Bridge:
         require(tool == "tools/list" or tool in access.Principal(agent, frozenset(access.ROLES["strategy"])).tools,
                 "manager grant required", "forbidden")
         # Its group, and any session it runs for itself, such as checks it scheduled.
-        require(session == self.host.route(item.strategy) or session.startswith(f"agent:{agent}:cron:"),
+        prefix = f"agent:{agent}:"
+        require(session == self.host.route(item.strategy) or (session.startswith(prefix) and session[len(prefix):].strip()),
                 "wrong session", "forbidden")
         return mcp_client(self.url, self.platform.token_file(agent))(tool, payload["args"])
 

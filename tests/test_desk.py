@@ -198,3 +198,20 @@ def test_chat_and_card_race(desk, ledger):
 
     with ThreadPoolExecutor(2) as pool:
         assert len(list(filter(None, pool.map(confirm, ["chat", "card"])))) == 1
+
+
+def test_manual_trade_confirm_once_without_instruction(desk, ledger):
+    reply, clock, plan, _, call, _, service, draft = desk
+    reply("人工成交 策略 #1", "ask", None)
+    turn = service.propose("inspect", {})["turn"]
+    service.propose("clarify", {"action": "人工成交"}, turn)
+    fields = dict(strategy_id=plan["strategy_id"], security="159915", side="buy",
+                  quantity=100, price="3.40", reason="计划内补仓")
+    preview = draft("人工成交", fields, "fill", None, "补仓")
+    assert clock.at in preview and "计划内补仓" in preview
+    code = confirmation(preview)
+    result = reply(code, "confirm", None)
+    assert "人工成交已记录" in result and reply(code, "confirm", None, invoke=None) == result
+    assert ledger.instructions(plan["id"])["filled_quantity"] == 0
+    with pytest.raises(LedgerError):
+        draft("人工成交", fields, "linked", "om1")
