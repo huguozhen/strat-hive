@@ -13,6 +13,7 @@ import uuid
 
 from strathive.core.rules import LedgerError, SHANGHAI, require
 from .bars import day, window
+from strathive.data.indices import is_index
 
 
 def source_message(error):
@@ -186,6 +187,9 @@ def _sync(backend, config, request, now):
             if request.get('retry_only'):
                 tasks = [t for t in journal.pending(request.get('retry_status', 'unfinished'))
                          if t['dataset'] in request.get('_datasets', ('daily_bars', 'minute_bars', 'adj_factors'))]
+                if request.get('scheduled'):
+                    tasks = [t for t in tasks if t['dataset'] != 'minute_bars'
+                             or t['symbol'] in config.get('minute_symbols', [])]
                 if request.get('_datasets'):
                     allowed = {key: {t['symbol'] for t in tasks if t['dataset'] == key} for key in request['_datasets']}
             else:
@@ -199,7 +203,15 @@ def _sync(backend, config, request, now):
                     journal.db.commit()
                     return {'complete': True, 'batches': [], 'pending_batches': len(journal.pending()), 'skipped': 'empty_minute_watchlist', **space(root, config)}
                 scope = request.get('symbols') or (config.get('minute_symbols', []) if 'daily_bars' not in requested_datasets and 'minute_bars' in requested_datasets else None)
-                backend.reference(scope)
+                if scope and set(requested_datasets) <= {'minute_bars', 'adj_factors'} and hasattr(backend, 'lifetime_on'):
+                    # Avoid refreshing the whole live directory on a minute-only job.
+                    with backend.reader() as reader:
+                        spans = backend.lifetime_on(reader, scope)
+                    unknown = [s for s in scope if s not in spans and not is_index(s)]
+                    if unknown or not backend.sessions(str(now.date()-timedelta(days=21)), str(now.date())):
+                        backend.reference(scope)
+                else:
+                    backend.reference(scope)
                 end = request.get('end') or now.astimezone(SHANGHAI).date().isoformat()
                 today = now.astimezone(SHANGHAI)
                 if request.get('end') and end == today.date().isoformat() and today.strftime('%H:%M') < '15:05' and not (request.get('scheduled') or request.get('completed_only')):
@@ -222,7 +234,8 @@ def _sync(backend, config, request, now):
                 tasks = []
                 daily_symbols = request.get('symbols') or (backend.universe() if 'daily_bars' in datasets or datasets == ['adj_factors'] else [])
                 minute_symbols = request.get('symbols') or config.get('minute_symbols', [])
-                factor_symbols = sorted(set(daily_symbols) | set(minute_symbols if 'minute_bars' in datasets else []))
+                factor_symbols = sorted(s for s in set(daily_symbols) | set(minute_symbols if 'minute_bars' in datasets else []) if not is_index(s))
+                daily_symbols = [s for s in daily_symbols if not is_index(s)]
                 allowed = {dataset: set(minute_symbols if dataset == 'minute_bars' else factor_symbols if dataset == 'adj_factors' else daily_symbols) for dataset in datasets}
                 tasks = [t for t in journal.pending() if t['dataset'] in allowed and t['symbol'] in allowed[t['dataset']]]
                 first_task = {}
@@ -248,7 +261,7 @@ def _sync(backend, config, request, now):
                     for security in sorted(set(symbols)):
                         closed = journal.deferred_dates(dataset, security, limit)
                         owed = set(sessions) - journal.covered(dataset, security, limit)
-                        if not resuming:
+                        if not resuming and not (dataset == 'minute_bars' and is_index(security)):
                             owed.update(set(refresh) - closed - journal.excused_dates(dataset, security))
                         if owed:
                             task = first_task.get((dataset, security))

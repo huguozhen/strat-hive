@@ -4,6 +4,7 @@ from datetime import date, timedelta
 import hashlib
 import hmac
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Literal
@@ -13,7 +14,9 @@ from strathive.data import indices
 from strathive.data.intraday.service import Intraday
 from strathive.data.intraday.watch import WatchRegistry, readiness
 
-MARKET_TOOLS = frozenset({"security_lookup", "data_capabilities", "market_snapshot", "intraday_bars", "history_bars",
+MARKET_TOOLS = frozenset({"history_routes", "history_route_change", "history_extend_preview",
+                          "market_close_review", "history_directory", "history_minutes", "history_quality", "history_repair_preview", "history_repair_apply",
+                          "security_lookup", "data_capabilities", "market_snapshot", "intraday_bars", "history_bars",
                           "reference_quote", "market_calendar", "market_close", "market_watch_set",
                           "market_watch_status", "history_export", "history_export_status", "market_bars"})
 LEASE_SECONDS = 3600
@@ -72,6 +75,25 @@ class Market:
         require(isinstance(securities, list) and bool(securities), "give at least one security")
         return [self.lookup(s)["symbol"] for s in securities]
 
+    def history_symbols(self, securities):
+        """Only historical reads may resolve an explicit ID absent from the current catalog."""
+        require(isinstance(securities, list) and bool(securities), "give at least one security")
+        symbols, unknown = [], set()
+        for value in securities:
+            try:
+                code = self.lookup(value)['symbol']
+            except LedgerError as exc:
+                code = str(value).strip().upper()
+                if (exc.code != 'not_found' or not re.fullmatch(r'(?:SH|SZ)\.[0-9]{6}', code)
+                        or indices.is_index(code) or not hasattr(self.history, 'known_instruments')):
+                    raise
+                unknown.add(code)
+            symbols.append(code)
+        if unknown:
+            missing = unknown - set(self.history.known_instruments(sorted(unknown)))
+            require(not missing, f"unknown historical securities: {sorted(missing)}", "not_found")
+        return symbols
+
     def tradable(self, securities):
         """Valuation prices exist only for stocks and ETFs."""
         symbols = self.resolve(securities)
@@ -124,19 +146,87 @@ class MarketTools:
         limit prices. Indices are reference series only and cannot be traded or held."""
         return self._market().lookup(query)
 
+    def _history_service(self):
+        history = self._market().history
+        require(history is not None, "history component not enabled", "history_backend_unavailable")
+        return history
+
+    def market_close_review(self, session_date: str, securities: list[str]):
+        """Recorded close checks, latest scheduled retry and prior decisions. Local only.
+        Supply qualified SH/SZ codes. An absent review is not a successful close."""
+        from strathive.data.history.bars import day, symbol
+        day(session_date)
+        require(1 <= len(securities) <= 20, "request 1-20 securities")
+        codes = sorted({symbol(s) for s in securities})
+        require(all(s.startswith(("SH.", "SZ.")) for s in codes), "only exchange codes supported")
+        book = self._market().intraday.close_book
+        require(book is not None, "close review unavailable", "source_unavailable")
+        return book.report(session_date, codes)
+
+    def history_directory(self, session_date: str, securities: list[str] | None = None,
+                          kind: Literal["stock", "etf"] | None = None, offset: int = 0, limit: int = 100,
+                          snapshot: int | None = None):
+        """Reconstructed historical listings. Use qualified IDs for before/after listing checks.
+        Pin snapshot while paging. Unknown names, risk and tracking are not backdated from today's directory."""
+        return self._history_service().call("directory", request=dict(session_date=session_date, securities=securities,
+                                            kind=kind, offset=offset, limit=limit, snapshot=snapshot))
+
+    def history_minutes(self, offset: int = 0, limit: int = 10):
+        """Local minute registration, daily completeness, missing intervals and sources. No upstream reads."""
+        return self._history_service().call("minute_report", request=dict(offset=offset, limit=limit))
+
+    def history_quality(self, security: str | None = None, plan: str | None = None, offset: int = 0, limit: int = 30):
+        """Daily gap counts, scheduled index results and plan IDs. Supply plan for itemized repair receipts.
+        Security uses its qualified ID. This read never starts a source query."""
+        from pathlib import Path
+        from strathive.data.history.repair import quality
+        return quality(Path(self._history_service().config['root']), security=security, plan=plan,
+                       offset=offset, limit=limit)
+
+    def history_routes(self, revision: int | None = None):
+        """List incremental source policies and observations, without querying any upstream."""
+        return self._history_service().call("migration_status", request=dict(revision=revision))
+
+    def history_route_change(self, dataset: Literal["daily","minute","factor","all"], kind: Literal["stock","etf","all"],
+                             mode: Literal["legacy","shadow","galaxy"], start: str, expected_revision: int,
+                             securities: list[str] | None = None, approved: bool = False):
+        """Dedicated routing operator only. Apply one versioned change. No automatic promotion."""
+        return self._history_service().call("migration_change", request=dict(dataset=dataset,kind=kind,
+            mode=mode,start=start,expected_revision=expected_revision,securities=securities,approved=approved))
+
+    def history_extend_preview(self, securities: list[str], start: str, end: str, period: Literal["1d","1m"]):
+        """Plan missing security-days only. No automatic registration. Apply with history_repair_apply."""
+        return self._history_service().call("extend_preview",request=dict(securities=securities,period=period,
+                                                                        start=start,end=end))
+
+    def history_repair_preview(self, scope: Literal["daily", "index", "all"] = "all",
+                               securities: list[str] | None = None, start: str | None = None, end: str | None = None):
+        """HTTP history operator only. Freeze a local gap plan without upstream calls or price changes."""
+        require(not securities or len(securities) <= 100, "at most 100 symbols")
+        return self._history_service().call('repair_preview', request=dict(scope=scope, securities=securities,
+                                                                          start=start, end=end))
+
+    def history_repair_apply(self, plan: str, expected_processed: int, maximum: int = 1,
+                             actions: list[str] | None = None):
+        """HTTP history operator only. Execute 1-5 plan items. Use processed from history_quality as a cursor.
+        On retry or timeout reread progress. An old cursor cannot start a second batch."""
+        require(1 <= maximum <= 5 and expected_processed >= 0, 'invalid batch size or progress')
+        return self._history_service().call('repair_apply', request=dict(plan=plan, maximum=maximum,
+            actions=actions, expected_processed=expected_processed))
+
     def data_capabilities(self):
         """Sources, depth, periods, limits, freshness, watches, catalog board counts and sync health.
         Board counts describe directory coverage only; they are not an account entitlement model."""
         market = self._market()
         history = market.history.status() if market.history is not None else {"enabled": False}
         result = {"ledger": self.ledger, "intraday_sources": market.intraday.capabilities(),
-                  "intraday_limits": {"snapshot_symbols": 100, "bar_symbols": 20, "periods": ["1m", "5m"],
+                  "intraday_limits": {"snapshot_symbols": 100, "bar_symbols": 20, "periods": ["1m", "5m", "15m", "30m", "60m"],
                                       "depth_max": 5},
                   "history": {k: history.get(k) for k in ("enabled", "installed", "initialized", "version")},
                   "reference_quote": market.data.config.get("selection", {}).get("quote", []),
                   "indices": {"realtime": sorted(indices.MAJOR), "history": "indices tracked by listed ETFs "
                               "(SH/SZ exchange codes, CSI.xxxxxx, CNI.xxxxxx); see security_lookup"},
-                  "merged_bars": {"periods": ["1d", "1w", "1mo", "1q", "1m", "5m"], "max_securities": 20},
+                  "merged_bars": {"periods": ["1d", "1w", "1mo", "1q", "1m", "5m", "15m", "30m", "60m"], "max_securities": 20},
                   "calendar_verified": market.intraday.sessions(market.intraday.clock())[1]}
         result['catalog'] = market.data.catalog_coverage()
         if market.watches is not None:
@@ -160,18 +250,22 @@ class MarketTools:
                                          changed_since=changed_since, epoch=epoch)
         return {**result, 'unsupported': unsupported}
 
-    def intraday_bars(self, securities: list[str], period: Literal["1m", "5m"] = "1m", session_date: str | None = None,
+    def intraday_bars(self, securities: list[str], period: Literal["1m", "5m", "15m", "30m", "60m"] = "1m", session_date: str | None = None,
                       last: int | None = None, start: str | None = None, end: str | None = None,
-                      include_forming: bool = False, after: str | None = None):
+                      include_forming: bool = False, after: str | None = None, revision: int | None = None,
+                      epoch: str | None = None, known_at: str | None = None, raw: bool = False):
         """Closed unadjusted minute bars of one session (default today, last 5); start/end are HH:MM bar starts.
         Coverage lists missing minutes; nothing is filled with earlier prices. For polling, pass each security's
         next_after as after to get only the bars closed since, one security per call so each keeps its own
-        position; drop bars already seen by interval_end, since a late bar can follow ones already returned. An after from an earlier session returns
+        position. Merge bars and revisions by interval_end, accepting newer revisions. An after from an earlier session returns
         today from the open. next_after stops before a gap a late source may still fill and moves past gaps
-        older than two minutes, which are reported once in coverage."""
+        older than two minutes. Pass revision with epoch to receive corrections behind the cursor. A changed
+        epoch restarts from open. known_at replays locally received minutes without upstream reads.
+        raw=true returns unmerged 1m plus the extra prints in outside_session_bars."""
         market = self._market()
         return market.intraday.bars(market.realtime(securities), session_date=session_date, period=period, last=last,
-                                    start=start, end=end, include_forming=include_forming, after=after)
+                                    start=start, end=end, include_forming=include_forming, after=after,
+                                    revision=revision, epoch=epoch, known_at=known_at, raw=raw)
 
     def history_bars(self, securities: list[str] | None = None, start: str | None = None, end: str | None = None,
                      period: Literal["1d", "1w", "1mo", "1q", "1m", "5m", "15m", "30m", "60m"] = "1d",
@@ -189,7 +283,7 @@ class MarketTools:
         else:
             require(bool(securities) and bool(start) and bool(end), "give securities, start and end, or a cursor")
             require(1 <= page_size <= 10000, "page_size is 1-10000")
-            query = dict(symbols=market.resolve(securities), start=start, end=end, period=period,
+            query = dict(symbols=market.history_symbols(securities), start=start, end=end, period=period,
                          adjustment=adjustment, page_size=page_size)
             try:
                 whole = market.history.bars(query["symbols"], start, end, period, adjustment)
@@ -227,18 +321,16 @@ class MarketTools:
                 "next_cursor": self._seal_cursor(following) if following else None}
 
     def market_bars(self, securities: list[str], start: str,
-                    period: Literal["1d", "1w", "1mo", "1q", "1m", "5m"] = "1d",
+                    period: Literal["1d", "1w", "1mo", "1q", "1m", "5m", "15m", "30m", "60m"] = "1d",
                     adjustment: Literal["none", "qfq", "hfq"] = "none"):
         """One continuous series per security from start through today: history up to the last session plus
         today's bar from intraday data (forming until the close). Weekly and longer periods fold today into the
         current period. With qfq the series is re-anchored to today, so on an ex-rights day the history rows move
         and today's raw price stays comparable; hfq extends the factor to today. today says how prices joined
-        (ex_rights, ratio, reason when today could not be added). Indices: daily periods only, no adjustment."""
+        (ex_rights, ratio, reason when today could not be added). Index points are not adjusted."""
         market = self._market()
         symbols = market.resolve(securities)
         require(len(symbols) <= 20, "request at most 20 securities")
-        require(period in ("1d", "1w", "1mo", "1q") or not any(indices.is_index(s) for s in symbols),
-                "indices have daily, weekly, monthly and quarterly bars only")
         from strathive.data.history.bars import day
         day(start)
         from .merged import safe
@@ -253,7 +345,7 @@ class MarketTools:
         require(market.history is not None, "the history component is not installed on this service",
                 "history_backend_unavailable")
         require(market.exports is not None, "exports are not available on this service", "source_unavailable")
-        symbols = market.resolve(securities)
+        symbols = market.history_symbols(securities)
         query = dict(securities=symbols, start=start, end=end, period=period, adjustment=adjustment, format=format)
         return market.exports.start(self.principal.name, query, lambda path: market.history.bars(
             symbols, start, end, period, adjustment, output=str(path)))

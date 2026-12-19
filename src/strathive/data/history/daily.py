@@ -76,7 +76,11 @@ def same_values(first, second):
 
 
 def comparable(first, second):
-    if {first.get('source'), second.get('source')} != {'tdx_protocol', BAO}:
+    sources = {first.get('source'), second.get('source')}
+    if sources == {'galaxy', BAO}:
+        return (all(number(first[k]) == number(second[k]) for k in VALUE_FIELDS[:5])
+                and abs(number(first['amount']) - number(second['amount'])) <= Decimal('0.50'))
+    if sources != {'tdx_protocol', BAO}:
         return False
     if any(number(first[key]) != number(second[key]) for key in VALUE_FIELDS[:4]):
         return False
@@ -297,6 +301,10 @@ class Daily:
             names = {s for s, category in self.backend.daily_universe(session).items() if category == kind}
             progress(key, f'证券范围 {len(names)}', started)
             require(bool(names), '尚无可验证的证券范围。', 'history_reference_failed')
+            from . import migration, primary
+            rule = migration.primary(self.root,'daily',kind,session)
+            if rule:
+                return primary.daily(self,key,names,rule)
             if not verify_existing:
                 result = self.reconcile(key, names, {}, set(), set(), None, scan_only=True)
                 if result is not None:
@@ -319,16 +327,25 @@ class Daily:
                 stage.write_text(json.dumps({'fetched_at': observed_at.isoformat(), 'rows': raw}), encoding='utf-8')
                 stage.replace(path)
             started = monotonic()
-            result = self.reconcile(key, names, bars, suspended, invalid, raw, preserve_existing=not verify_existing)
+            selected, trial = migration.compare_daily(self.backend, key, bars, self.now)
+            result = self.reconcile(key, names, selected, suspended, invalid, raw,
+                                    preserve_existing=not verify_existing, trial=trial, original=bars)
             progress(key, f"核对完成 {result['state']}", started)
             path.unlink(missing_ok=True)
             return result
         except Exception as exc:
             return self._error(key, exc)
 
-    def reconcile(self, key, names, bars, suspended, invalid, raw, *, scan_only=False, preserve_existing=False):
+    def reconcile(self, key, names, bars, suspended, invalid, raw, *, scan_only=False, preserve_existing=False,
+                  trial=None, original=None):
         observed, session, kind = key
         with self.journal() as db:
+            if trial:
+                from .migration import route
+                if route(self.root, 'daily', kind, session) != trial[0]:
+                    require(original is not None, '采集时路由变化，保留原批次。','revision_conflict')
+                    bars = original
+                    trial[1].update(state='held', selected=BAO, issues={'batch':'route_changed'})
             # When recovery races another job, compare to the latest committed rows under the writer lock.
             existing, excused = self.backend.daily_coverage(names, session)
             previous = {s: (reason, candidate, due_at) for s, reason, candidate, due_at in db.execute(
@@ -345,6 +362,8 @@ class Daily:
                     if not old:
                         changes.append(new)
                     continue
+                if not new and security in excused:
+                    continue
                 if (scan_only or preserve_existing) and old:
                     (preserved if security in previous else positive).add(security)
                     continue
@@ -357,13 +376,11 @@ class Daily:
                     else:
                         gaps[security] = ('pending_revision' if old['source'] == BAO else 'source_conflict', digest)
                         details[security] = {'old': observed_values(old), 'new': observed_values(new)}
-                elif security in suspended and not old and security not in excused:
+                elif security in suspended and not old:
                     continue
                 elif security in suspended and old:
                     gaps[security] = ('conflicting_evidence', '')
                     details[security] = {'old': observed_values(old), 'new': None, 'note': '数据源标记停牌，但库内已有行情'}
-                elif security in excused:
-                    continue
                 elif security in previous and previous[security][2] == '':
                     preserved.add(security)
                 else:
@@ -428,6 +445,10 @@ class Daily:
             detail = {'expected': len(names), 'covered': len(covered), 'written': len(changes),
                       'gaps': len(open_gaps), 'invalid_rows': len(invalid & names), 'outside_directory': len((bars.keys() | suspended | invalid) - names),
                       'reference_warning': self.reference_warning, 'snapshot': revision}
+            if trial:
+                detail['migration'] = dict(revision=trial[0]['revision'], **trial[1])
+                detail['migration']['published'] = sorted(symbol(row['symbol']) for row in changes
+                                                          if row['source']=='galaxy')
             db.execute('''UPDATE daily_check SET state=?,due_at=?,snapshot=?,detail=?
                        WHERE (observed_on,session_date,kind)=(?,?,?)''',
                        (state, self.stamp(600) if state == 'failed' else '', revision, json.dumps(detail), *key))
@@ -455,9 +476,12 @@ class Daily:
         time_budget_seconds = time_budget_minutes * 60
         deadline = started + time_budget_seconds
         self.source_pause = self.cooldown() if jobs or retry else None
+        from . import migration
         for observed, date, kind, _ in jobs[:maximum]:
-            if self.source_pause or monotonic() >= deadline:
+            if monotonic() >= deadline:
                 break
+            if self.source_pause and not migration.primary(self.root,'daily',kind,date):
+                continue
             results.append(self.check((observed, date, kind)))
         if (retry or preopen) and not self.source_pause and monotonic() < deadline:
             self.repair(target, maximum=min(50, max(RETRY_BATCHES, maximum)), deferred=deferred, deadline=deadline)
@@ -467,6 +491,7 @@ class Daily:
                 else 'pending_checks' if remaining else 'queue_drained')
         with self.journal() as db:
             detail = capacity_state(db)
+            detail['collector'] = migration.sources(self.root,target)['daily_bars']
             retrying_gaps = db.execute("SELECT 1 FROM daily_gap WHERE session_date<=? AND due_at<>'' LIMIT 1",
                                        (target,)).fetchone()
             target_states = db.execute('''SELECT c.kind,c.state FROM daily_check c WHERE c.session_date=?
@@ -698,14 +723,21 @@ class Daily:
         require(self.clock.date().isoformat() != target or (self.clock.hour, self.clock.minute) >= (15, 30),
                 '收盘快照尚未就绪。', 'history_session_unfinished')
         names = self.backend.daily_universe(target)
-        rows = sina_snapshot(names, target, self.backend.native, self.now)
+        from . import primary, migration
+        errors = {}
+        if any(migration.primary(self.root,'daily',k,target) for k in KINDS):
+            rows, errors = primary.snapshot(self.backend,names,target,self.now)
+        else:
+            rows = sina_snapshot(names, target, self.backend.native, self.now)
+        sources = {r.get('source','sina_snapshot') for r in rows.values()}
         path = self.root / 'latest-close-snapshot.json'
         with writer(self.root, wait=True):
             temp = path.with_suffix('.tmp')
             temp.write_text(json.dumps({'session_date': target, 'observed_at': self.stamp(), 'rows': list(rows.values())},
                                        ensure_ascii=False), encoding='utf-8')
             temp.replace(path)
-        return {'session_date': target, 'source': 'sina_snapshot', 'rows': len(rows),
+        return {'session_date': target, 'source': next(iter(sources)) if len(sources)==1 else 'mixed',
+                'errors': errors, 'rows': len(rows),
                 'expected': len(names), 'missing': sorted(set(names) - rows.keys()), 'output': str(path),
                 'complete': len(rows) == len(names)}
 
@@ -715,6 +747,23 @@ class Daily:
         kind = self.backend.daily_universe(session).get(security)
         require(kind in KINDS, '该证券不在指定交易日的日线目录范围内。')
         return session, kind, security
+
+    def repair_bars(self, names, session, old):
+        from . import migration, primary
+        rules = {k:migration.primary(self.root,'daily',k,session) for k in KINDS}
+        if not any(rules.values()):
+            return self.backend.repair_daily(names,session)
+        universe = self.backend.daily_universe(session)
+        wanted = {s:universe[s] for s in names if s not in old and migration.applies(rules.get(universe.get(s)),s)}
+        result, _ = primary.collect(self.backend,wanted,session,self.now)
+        missing = sorted(set(names)-result.keys())
+        if missing:
+            try:
+                result.update(self.backend.repair_daily(missing,session))
+            except Exception:
+                if not result:
+                    raise
+        return result
 
     def retry_cell(self, *, security, session):
         session, kind, security = self.cell_key(security, session)
@@ -728,7 +777,7 @@ class Daily:
                     self.backend.prefetch_daily_evidence(security, session)
                     _, excused = self.backend.daily_coverage({security}, session)
                 if not excused:
-                    candidate = self.backend.repair_daily([security], session).get(security)
+                    candidate = self.repair_bars([security],session,existing).get(security)
                     if candidate and not number(candidate['volume']):
                         candidate = None
             except Exception as exc:
@@ -837,7 +886,7 @@ class Daily:
                 _, excused = self.backend.daily_coverage(names, session)
                 remaining = sorted(names - excused.keys())
                 try:
-                    bars = self.backend.repair_daily(remaining, session) if remaining and monotonic()<deadline else {}
+                    bars = self.repair_bars(remaining,session,old) if remaining and monotonic()<deadline else {}
                     source_error = bool(remaining and monotonic()>=deadline and not bars)
                 except Exception as exc:
                     bars, source_error = {}, source_message(exc)
@@ -870,7 +919,7 @@ class Daily:
                                          message=f'daily-repair:{session}')
                     self.resolve_cells(db, session, covered)
 
-    def resolve_cells(self, db, session, covered):
+    def resolve_cells(self, db, session, covered, *, revision=None):
         for kind, security, reason in covered:
             if not reason:
                 db.execute(REOPEN_EXEMPTIONS, (security, session))
@@ -879,9 +928,9 @@ class Daily:
                        VALUES ('daily_bars',?,?,1,?) ON CONFLICT(dataset,symbol,session_date)
                        DO UPDATE SET complete=1,reason=excluded.reason,gap_attempts=0""", (security, session, reason))
         for kind in {item[0] for item in covered}:
-            self._settle(db, session, kind)
+            self._settle(db, session, kind, revision=revision)
 
-    def _settle(self, db, session, kind, *, include_complete=False):
+    def _settle(self, db, session, kind, *, include_complete=False, revision=None):
         remaining = db.execute('SELECT COUNT(*) FROM daily_gap WHERE session_date=? AND kind=?',
                                (session, kind)).fetchone()[0]
         for observed, state, payload in db.execute('SELECT observed_on,state,detail FROM daily_check WHERE session_date=? AND kind=?',
@@ -891,7 +940,7 @@ class Daily:
             detail = json.loads(payload)
             if detail.get('reference_warning'):
                 continue
-            revision = self.backend.lake.snapshot()
+            revision = self.backend.lake.snapshot() if revision is None else revision
             detail.update(gaps=remaining, covered=max(0, detail['expected']-remaining), snapshot=revision)
             db.execute('UPDATE daily_check SET state=?,snapshot=?,detail=? WHERE (observed_on,session_date,kind)=(?,?,?)',
                        ('partial' if remaining else 'complete', revision, json.dumps(detail), observed, session, kind))
@@ -924,16 +973,38 @@ class Daily:
         if saved and saved[0] and (not audit or saved[1][:10] >= self.stamp()[:10]):
             return {**json.loads(saved[2]), 'reused': True}, 0
         if session == self.clock.date().isoformat() and (self.clock.hour, self.clock.minute) < (18, 0):
-            return {'session_date': session, 'complete': False, 'event_error': 'BaoStock 当天因子预计 18:00 后入库。'}, 0
+            return {'session_date': session, 'complete': False, 'event_error': '当天因子预计 18:00 后入库。'}, 0
+        from . import migration, primary
+        rules = {k:migration.primary(self.root,'factor',k,session) for k in KINDS}
+        complete_scope = all(r and r.get('scope')=='all' for r in rules.values())
         try:
-            events = event_symbols(self._bao('events', session), session)
+            events = set() if complete_scope else event_symbols(self._bao('events', session), session)
         except Exception as exc:
             return {'session_date': session, 'complete': False, 'event_error': str(exc)}, 0
         previous_dates = self.backend.sessions(str(day(session)-timedelta(days=40)), session)[:-1]
         prior = previous_dates[-1] if previous_dates else session
         bars, factors = self.backend.factor_inputs(session, prior)
         current = {s:r for (s,d),r in factors.items() if d==session}
+        universe = self.backend.daily_universe(session) if any(rules.values()) else {}
+        selected = {s for s in bars if migration.applies(rules.get(universe.get(s)),s)}
+        fresh = selected - current.keys()
+        steps, error = primary.steps(self.backend,fresh,session)
+        fallback = fresh - steps.keys()
+        # Exchange reference prices provide an anchored fallback on an outage.
+        ratios = {}
+        if fallback and prior!=session:
+            today = self.backend.daily_coverage(fallback,session)[0]
+            yesterday = self.backend.daily_coverage(fallback,prior)[0]
+            for s in fallback:
+                try:
+                    ratio = number(yesterday[s]['close']) / number(today[s]['pre_close'])
+                    if ratio>0:
+                        ratios[s] = ratio
+                except (LedgerError,KeyError,ArithmeticError):
+                    continue
         known_events = set(json.loads(saved[2]).get('events', ())) if saved else set()
+        events.difference_update(selected)
+        events.update(s for s in selected & current.keys() if s in known_events)
         audit_symbols = sorted(bars)
         offset = (day(session).toordinal()*12) % max(1, len(audit_symbols))
         audit_names = set((audit_symbols*2)[offset:offset+12]) if audit else set()
@@ -942,7 +1013,21 @@ class Daily:
         for security in sorted(bars):
             old = current.get(security)
             previous = factors.get((security, prior)) if prior!=session else None
-            must_refresh = ((security in events and security not in known_events)
+            if security in selected:
+                if old:
+                    continue
+                step = steps.get(security,ratios.get(security))
+                if step is not None and previous:
+                    value = number(previous['factor']) * step
+                    source = 'galaxy' if security in steps else 'reference_ratio'
+                    if step!=1:
+                        events.add(security)
+                    rule = rules[universe[security]]
+                    updates.append(dict(symbol=vendor_symbol(security),trade_date=day(session),adjust_type='hfq',
+                                        factor=str(value),source=source,
+                                        data_version=f"route-{rule['revision']}",fetched_at=self.now))
+                    continue
+            must_refresh = (security in selected or (security in events and security not in known_events)
                             or security in audit_names or security in series_cache)
             if old and not must_refresh:
                 continue
@@ -962,6 +1047,13 @@ class Daily:
                         pending.append(security)
                         continue
                     value, source = values[index], 'sina'
+                    if previous and (security in selected or previous['source'] in ('galaxy','reference_ratio','sina_ratio')):
+                        anchor = bisect_right(epochs, prior)-1
+                        if anchor < 0:
+                            pending.append(security)
+                            continue
+                        value = number(previous['factor'])*number(value)/number(values[anchor])
+                        source = 'sina_ratio'
                     if old and old['source'] != source:
                         pending.append(security)
                         continue
@@ -976,7 +1068,13 @@ class Daily:
         detail = {'session_date': session, 'complete': bool(bars) and not pending,
                   'bars': len(bars), 'written': len(updates), 'pending': len(pending),
                   'pending_sample': pending[:20], 'events': sorted((events & bars)-set(pending)), 'errors': errors}
+        if any(rules.values()):
+            detail['primary'] = dict(requested=len(fresh),received=len(steps),error=error,
+                                     galaxy=sum(r['source']=='galaxy' for r in updates),
+                                     fallback=sum(r['source']!='galaxy' for r in updates if symbol(r['symbol']) in fresh))
         with self.journal() as db:
+            require(rules=={k:migration.primary(self.root,'factor',k,session) for k in KINDS},
+                    '因子采集期间路由变化，请重试。','revision_conflict')
             if updates:
                 self.backend.put('adj_factors', self.backend.pl.DataFrame(updates),
                                  message=f'factor:{session}')
@@ -1142,7 +1240,14 @@ def run(backend, now, *, job, session=None, maximum=None, scheduled=False, defer
     if job == 'snapshot':
         return daily.snapshot(session)
     if job == 'factors':
-        return daily.factors(session, maximum=budget)
+        result = daily.factors(session, maximum=budget)
+        if scheduled and result.get('target'):
+            from .migration import observe_factors
+            target = result['target']
+            days = backend.sessions(str(day(target)-timedelta(days=40)), target)
+            if len(days)>1:
+                result['migration'] = observe_factors(backend,target,days[-2])
+        return result
     if job == 'minute':
         return sync(backend, backend.config,
                     {'scheduled': scheduled, 'datasets': ['minute_bars'], 'max_batches': maximum,

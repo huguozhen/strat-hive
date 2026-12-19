@@ -40,6 +40,8 @@ if [[ -f dist/history-component.json ]]; then
     install -Dm644 dist/history-component.json "$target/strathive/resources/history/component.json"
 fi
 install -Dm644 README.md "$stage/usr/share/doc/strathive/README.md"
+install -Dm644 skills/strathive-data-agent/SKILL.md "$stage/usr/share/strathive/skills/strathive-data-agent/SKILL.md"
+install -Dm755 skills/strathive-data-agent/scripts/runner.py "$stage/usr/share/strathive/skills/strathive-data-agent/scripts/runner.py"
 if [[ -f "docs/releases/v$version.md" ]]; then
     install -Dm644 "docs/releases/v$version.md" "$stage/usr/share/doc/strathive/RELEASE.md"
 fi
@@ -57,7 +59,7 @@ LAUNCHER
 chmod 755 "$stage/usr/bin/strathive-bridge"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: strathive
-Version: $version
+Version: ${version/rc/~rc}
 Architecture: amd64
 Maintainer: StratHive maintainers
 Section: utils
@@ -80,7 +82,13 @@ CONTROL
 )
 mkdir -p dist
 artifact="strathive_${version}_amd64.deb"
-chmod -R go-w "$stage"
+# Wheels can carry owner-only modes. dpkg installs as root, while services run unprivileged.
+# Only the public artifact tree is normalized here, never a live installation or user state.
+chmod -R a+rX,go-w "$stage"
+if find "$stage" \( -type f ! -perm -004 -o -type d ! -perm -005 \) -print -quit | grep -q .; then
+    echo "安装包包含普通服务用户无法读取的文件。" >&2
+    exit 1
+fi
 dpkg-deb --root-owner-group --build "$stage" "dist/$artifact"
 if [[ -f dist/history-component.json ]]; then
     component_bundle=$("$bundled" -I -c 'import json; print(json.load(open("dist/history-component.json"))["artifact"]["filename"])')

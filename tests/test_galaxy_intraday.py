@@ -177,3 +177,139 @@ def test_failed_login_backs_off(child):
     with pytest.raises(LedgerError) as caught:
         adapter.session.request("pid")
     assert caught.value.code == "source_unavailable"
+
+
+def wait_until(predicate, timeout=3):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(.005)
+    assert predicate()
+
+
+def test_release_empty_watch_without_new_login_and_reuse_query(child):
+    session = galaxy.Session({}, command=child, idle_seconds=.12)
+    empty = {"snapshot": [], "min1": []}
+    try:
+        session.watch(empty)
+        assert not session.process
+        pid = session.request('pid')
+        time.sleep(.05)
+        assert session.request('pid') == pid
+        wait_until(lambda: session.process is None)
+        assert session.last_exit['reason'] == 'idle'
+        session.watch({**empty, "snapshot": ["510300.SH"]})
+        time.sleep(.15)
+        assert session.status()['running'] and not session.timer
+        session.watch(empty)
+        expiry = session.idle_at
+        session.watch(empty)
+        assert expiry == session.idle_at and session.restarts == 2
+        wait_until(lambda: not session.process)
+        assert not session.forced
+    finally:
+        session.close()
+
+
+def test_unexpected_zero_exit_quarantines_even_when_feed_watched(tmp_path):
+    command = [sys.executable, '-c', 'import sys,time;sys.stdin.readline();'
+               'print(\'{"type":"ready"}\',flush=True);time.sleep(.08)']
+    session = galaxy.Session({}, command=command)
+    try:
+        watch = {"snapshot": ["510300.SH"], "min1": []}
+        session.watch(watch)
+        wait_until(lambda: session.blocked)
+        assert session.last_exit['returncode'] == 0
+        with pytest.raises(LedgerError):
+            session.watch(watch)
+        assert session.restarts == 1
+    finally:
+        session.close()
+
+
+def test_close_hang_and_start_failure_do_not_leave_children(child):
+    command = [sys.executable, '-c', 'import sys,time;sys.stdin.readline();'
+               'print(\'{"type":"ready"}\',flush=True);time.sleep(20)']
+    session = galaxy.Session({}, command=command, close_timeout=.1)
+    session.watch({"snapshot": ["510300.SH"], "min1": []})
+    proc = session.process
+    session.close()
+    assert proc.poll() is not None and session.blocked and session.forced
+    session = galaxy.Session({'fail': True}, command=child)
+    with pytest.raises(LedgerError):
+        session.request('pid')
+    assert not session.process and not session.timer and not session.reader
+
+
+def test_no_leaks_after_100_idle_cycles(child):
+    import os
+    baseline = len(os.listdir('/proc/self/fd'))
+    session = galaxy.Session({}, command=child, idle_seconds=.015)
+    try:
+        for _ in range(100):
+            pid = session.request('pid')
+            assert session.request('pid') == pid
+            session.watch({"snapshot": [], "min1": []})
+            wait_until(lambda: session.process is None)
+        assert not session.forced and not session.unexpected
+        assert session.restarts == 100
+        assert len(os.listdir('/proc/self/fd')) <= baseline
+    finally:
+        session.close()
+
+
+def test_registered_service_down_fails_closed(monkeypatch):
+    from strathive import schedule
+    from strathive.sources import sync
+    directory = schedule.unit_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / 'strathive-remote.service').touch()
+    monkeypatch.setattr(sync, '_request', lambda *a, **kw: pytest.fail('second login'))
+    with pytest.raises(LedgerError) as exc:
+        sync.request('galaxy', 'calendar', {'username': 'offline-no-service'}, symbols=['SH'])
+    assert exc.value.code == 'source_busy'
+
+
+def test_dead_owner_retains_lock_until_sdk_eof_cleanup(tmp_path):
+    import subprocess
+    from strathive.sources import gateway
+
+    connection = {'username': f'fixture-{tmp_path}'}
+    child = tmp_path / 'sdk.py'
+    child.write_text(textwrap.dedent("""
+        import sys, time
+        from pathlib import Path
+        root = Path(__file__).parent
+        sys.stdin.readline()
+        print('{"type":"ready"}', flush=True)
+        sys.stdin.read()
+        (root / 'closing').touch()
+        for _ in range(500):
+            if (root / 'release').exists():
+                break
+            time.sleep(.01)
+    """))
+    parent = textwrap.dedent("""
+        import json, os, sys
+        from strathive.data.intraday.galaxy import Session
+        from strathive.sources.gateway import Gateway
+        connection = json.loads(sys.argv[1])
+        session = Session(connection, command=[sys.executable, sys.argv[2]])
+        owner = Gateway(connection, session)
+        owner.start()
+        session.ensure()
+        os._exit(0)
+    """)
+    try:
+        subprocess.run([sys.executable, '-c', parent, json.dumps(connection), str(child)], check=True, timeout=12)
+        wait_until((tmp_path / 'closing').exists)
+        with gateway.ownership(connection) as lock:
+            assert not lock
+    finally:
+        (tmp_path / 'release').touch()
+
+    def available():
+        with gateway.ownership(connection) as lock:
+            return bool(lock)
+
+    wait_until(available)
+    gateway.paths(connection)[1].unlink(missing_ok=True)

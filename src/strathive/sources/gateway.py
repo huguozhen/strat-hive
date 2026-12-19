@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import socketserver
 import stat
@@ -49,14 +50,18 @@ def ownership(connection):
             yield False
         else:
             try:
-                yield True
+                yield lock
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def forward(connection, action, *, timeout, **arguments):
     _, endpoint = paths(connection)
-    payload = dict(action=action, fingerprint=fingerprint(connection), timeout=timeout, arguments=arguments)
+    return rpc(endpoint, fingerprint(connection), action, timeout, arguments)
+
+
+def rpc(endpoint, identity, action, timeout, arguments):
+    payload = dict(action=action, fingerprint=identity, timeout=timeout, arguments=arguments)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(timeout + 1)
@@ -77,6 +82,25 @@ def forward(connection, action, *, timeout, **arguments):
     return SourceRows(reply['data'], reply['errors']) if reply.get('errors') else reply['data']
 
 
+def history_request(arguments, *, market_factors=False):
+    """Only exact exchange codes. Bound both the upstream work and the response."""
+    from datetime import date, datetime
+    from strathive.core.rules import SHANGHAI, require
+    codes, period = arguments['codes'], arguments['period']
+    start, end = map(date.fromisoformat, (arguments['start'], arguments['end']))
+    require(isinstance(codes, list) and 1 <= len(codes) <= (8192 if market_factors else 50) and
+            all(isinstance(c, str) and re.fullmatch(r'[0-9]{6}\.(SH|SZ)', c) for c in codes),
+            '历史请求仅支持沪深证券。')
+    require(period in ('1d', '1m', '5m') and 0 <= (end-start).days <= 1100 and
+            (start == end or len(codes) == 1) and (period == '1d' or start == end and len(codes) <= 8),
+            '超过历史查询范围。')
+    clock = datetime.now(SHANGHAI)
+    require(clock.weekday() >= 5 or not '09:10' <= clock.strftime('%H:%M') < '15:20',
+            '交易时段暂停历史补采。', 'history_busy')
+    return dict(codes=codes, period=period, start_date=int(start.strftime('%Y%m%d')),
+                end_date=int(end.strftime('%Y%m%d')))
+
+
 class Gateway:
     def __init__(self, connection, session):
         self.connection, self.session = connection, session
@@ -86,10 +110,12 @@ class Gateway:
         if self.server is not None:
             return
         lease = ownership(self.connection)
-        if not lease.__enter__():
+        lock = lease.__enter__()
+        if not lock:
             lease.__exit__(None, None, None)
             raise LedgerError('source_busy', '银河账号已被其他进程占用，请结束该操作后启动服务。')
         self.lease = lease
+        self.session.owner_fd = lock.fileno()
         _, endpoint = paths(self.connection)
         gateway = self
 
@@ -104,10 +130,24 @@ class Gateway:
                     if task['fingerprint'] != fingerprint(gateway.connection):
                         raise LedgerError('source_configuration_changed', '银河连接配置已更改，请重启远程服务。')
                     action = task['action']
-                    if action not in OPERATIONS:
+                    arguments = task['arguments']
+                    if action in ('factor_steps','factor_market'):
+                        market = action == 'factor_market'
+                        params = history_request(dict(arguments, period='1d'),market_factors=market)
+                        codes = params['codes']
+                        if (params['start_date'] != params['end_date'] or len(set(codes))!=len(codes)
+                                or (not market and len(codes)>12)):
+                            raise ValueError('invalid factor request')
+                        action = 'factor_steps'
+                        arguments = dict(codes=codes, session=arguments['start'])
+                    elif action == 'history_kline':
+                        arguments = history_request(arguments)
+                    elif action not in OPERATIONS:
                         raise ValueError('unknown operation')
+                    if not isinstance(arguments, dict) or {'id', 'op', 'timeout'} & arguments.keys():
+                        raise ValueError('reserved argument')
                     data = gateway.session.request(action, timeout=min(115, max(1, float(task['timeout']))),
-                                                   **task['arguments'])
+                                                   **arguments)
                     reply = {'data': data}
                     if getattr(data, 'errors', []):
                         reply['errors'] = data.errors

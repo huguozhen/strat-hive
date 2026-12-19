@@ -1,13 +1,14 @@
 """Cache-first intraday reads: route misses by capability, merge concurrent cold reads, fill only gaps."""
 from collections import Counter
 from datetime import datetime, timedelta
-from decimal import Decimal
 import logging
 import secrets
 import threading
 
 from strathive.core.rules import SHANGHAI, LedgerError, require
 from strathive.data.models import utcnow
+from strathive.data.minutes import WIDTHS, regular, unit, BOUNDARIES
+from strathive.data.history.bars import aggregate, minute_ends
 
 from . import models, session as clock
 from .cache import IntradayCache
@@ -17,7 +18,7 @@ MAX_SYMBOLS = 100
 MAX_BAR_SYMBOLS = 20
 
 
-# A minute bar still missing this long after its end is treated as final; incremental reads move past it.
+# A cursor may move past a hole. Keep it independently until a later read fills it.
 LATE_SECONDS = 120
 
 
@@ -63,6 +64,7 @@ class Intraday:
         self.cache = cache or IntradayCache()
         # Identifies this cache's life: frame numbers restart with the service, so a reader resyncs on change.
         self.epoch = secrets.token_hex(8)
+        self.close_book = None
         self.clock = clock_source
         self._sessions = sessions
         self._calendar = (None, None)
@@ -231,24 +233,16 @@ class Intraday:
 
     # -- minute bars --------------------------------------------------------
     def _expected(self, session, now, period, last, start, end):
-        closed = clock.closed_minutes(session, now)
-        if period == "5m":
-            periods = [e for e in clock.five_minute_ends(session) if datetime.fromisoformat(e) <= now]
-        else:
-            periods = closed
+        width = int(period[:-1])
+        periods = [e for e in list(minute_ends(session))[width-1::width] if datetime.fromisoformat(e) <= now]
         def label(e):
-            width = 5 if period == "5m" else 1
             return (datetime.fromisoformat(e) - timedelta(minutes=width)).strftime("%H:%M")
         if start or end:
             periods = [e for e in periods if (not start or label(e) >= start) and (not end or label(e) <= end)]
         elif last:
             periods = periods[-last:]
-        if period == "5m":
-            minutes = [m for e in periods for m in
-                       ((datetime.fromisoformat(e) - timedelta(minutes=n)).isoformat() for n in range(4, -1, -1))]
-        else:
-            minutes = periods
-        return periods, minutes
+        return periods, [(datetime.fromisoformat(e)-timedelta(minutes=n)).isoformat()
+                         for e in periods for n in range(width-1, -1, -1)]
 
     def _fill(self, symbols, session, needed):
         """Ask sources only for the span of minutes still missing, symbol by symbol coalesced.
@@ -258,7 +252,7 @@ class Intraday:
         errors = {}
         mine, theirs = self.flights.claim([("bars", s, session) for s in symbols])
         try:
-            pending = {key[1]: [m for m in needed[key[1]] if m not in self.cache.closed_bars(key[1], session)]
+            pending = {key[1]: set(needed[key[1]]) - self.cache.closed_bars(key[1], session).keys()
                        for key in mine}
             for adapter, batch in self._route("bars_query", [s for s, gap in pending.items() if gap]):
                 limit = adapter.capabilities.get("batch", 50)
@@ -267,6 +261,8 @@ class Intraday:
                     span = sorted(m for s in group for m in pending[s])
                     begin = clock.minute_start(span[0])[11:16]
                     finish = clock.minute_start(span[-1])[11:16]
+                    if finish == "11:29":
+                        finish = "11:30"
                     if finish == "14:59":
                         finish = "15:00"  # some ETFs print a 15:00 bar after the close; keep it, flagged
                     try:
@@ -277,7 +273,7 @@ class Intraday:
                     except LedgerError as exc:
                         for s in group:
                             errors.setdefault(s, []).append({"source": adapter.name, "code": exc.code})
-                pending = {s: [m for m in gap if m not in self.cache.closed_bars(s, session)] for s, gap in pending.items()}
+                pending = {s: gap - self.cache.closed_bars(s, session).keys() for s, gap in pending.items()}
         finally:
             self.flights.release(mine, errors)
         self.flights.wait(theirs, self.timeout, errors)
@@ -285,12 +281,20 @@ class Intraday:
         return errors, {key[1] for key, _ in theirs}
 
     def bars(self, symbols, *, session_date=None, period="1m", last=None, start=None, end=None,
-             include_forming=False, after=None):
+             include_forming=False, after=None, revision=None, epoch=None, known_at=None, raw=False):
         """Closed bars of one session. after (a bar's interval_end, as next_after returned) gives the bars closed
         since; an after from an earlier session gives the whole session."""
         symbols = list(dict.fromkeys(symbols))
         require(0 < len(symbols) <= MAX_BAR_SYMBOLS, f"request 1-{MAX_BAR_SYMBOLS} symbols")
-        require(period in ("1m", "5m"), "intraday periods are 1m and 5m")
+        require(period in WIDTHS, "unsupported intraday period")
+        width = int(period[:-1])
+        require(not raw or width == 1, "raw requires 1m")
+        require(revision is None or (type(revision) is int and revision >= 0 and epoch and not known_at),
+                "revision needs its epoch and cannot be combined with known_at")
+        high_water = self.cache.revision
+        resync = revision is not None and (epoch != self.epoch or revision > high_water)
+        if resync:
+            after, last, start, end = None, None, "09:30", None
         require(last is None or 1 <= last <= 240, "last is 1-240")
         require(not (last and (start or end)), "use either last or start/end")
         require(after is None or not (last or start or end), "use after alone, without last or start/end")
@@ -298,6 +302,14 @@ class Intraday:
             require(value is None or (len(value) == 5 and value[2] == ":"), "times are HH:MM")
         now = self.clock()
         today = clock.local(now).date().isoformat()
+        if known_at is not None:
+            try:
+                cutoff = datetime.fromisoformat(known_at)
+            except (ValueError, TypeError):
+                raise LedgerError("invalid_input", "known_at requires an ISO timestamp") from None
+            require(cutoff.tzinfo is not None and cutoff <= now, "known_at must be timezone aware and not future")
+            now = cutoff
+            today = clock.local(now).date().isoformat()
         session = session_date or today
         require(session <= today, "session_date cannot be in the future")
         if after is not None:
@@ -310,38 +322,70 @@ class Intraday:
             require(marked.date().isoformat() <= session, "after is later than the session")
             # The next bar starts where the given one ended.
             start = marked.strftime("%H:%M") if marked.date().isoformat() == session else "00:00"
-        sessions, verified = self.sessions(now)
+        if known_at:
+            # Historical replay cannot open a provider session, even for calendar lookups.
+            sessions, verified = self._calendar[1] or ((), False)
+            if not sessions or not sessions[0] <= session <= sessions[-1]:
+                sessions, verified = ((today,) if clock.local(now).weekday() < 5 else ()), False
+        else:
+            sessions, verified = self.sessions(now)
         require(session in sessions or not verified, f"{session} is not a trading day", "not_trading_day")
         periods, minutes = self._expected(session, now, period, last if last or start or end else 5, start, end)
         wanted = set(minutes)
-        if include_forming and period == "5m":
-            # The forming 5m bar is built from the bucket's closed minutes plus the minute still forming.
-            bucket = next((e for e in clock.five_minute_ends(session) if datetime.fromisoformat(e) > now), None)
+        if include_forming and width > 1:
+            # A forming bar is built from the bucket's closed minutes plus the minute still forming.
+            bucket = next((e for e in list(minute_ends(session))[width-1::width] if datetime.fromisoformat(e) > now), None)
             if bucket is not None:
-                opened = datetime.fromisoformat(bucket) - timedelta(minutes=5)
+                opened = datetime.fromisoformat(bucket) - timedelta(minutes=width)
                 wanted |= {m for m in clock.closed_minutes(session, now) if datetime.fromisoformat(m) > opened}
-        before = {s: wanted - self.cache.closed_bars(s, session).keys() for s in symbols}
+        before = {}
+        for s in symbols:
+            needed = set(wanted)
+            if after or revision is not None:
+                needed.update(self.cache.holes(s, session))
+            if unit(s) == "units":
+                for boundary in BOUNDARIES:
+                    anchor = f"{session}T{boundary}:00+08:00"
+                    if (anchor in wanted or after or revision is not None) and datetime.fromisoformat(anchor) + timedelta(minutes=1) <= now:
+                        needed.add((datetime.fromisoformat(anchor) + timedelta(minutes=1)).isoformat())
+            before[s] = set() if known_at else needed - self.cache.closed_bars(s, session).keys()
         errors, joined = self._fill([s for s, gap in before.items() if gap], session,
                                     {s: sorted(gap) for s, gap in before.items()}) \
             if any(before.values()) else ({}, set())
+        high_water = self.cache.revision
         results = []
         for s in symbols:
-            everything = self.cache.bars_for(s, session)
-            cached = self.cache.closed_bars(s, session)
+            everything = (self.cache.replay(s, session, now) if known_at else self.cache.bars_for(s, session))
+            closed = {end: r for end, r in everything.items() if
+                      datetime.fromisoformat(r["received_at"]) >= datetime.fromisoformat(end)
+                      and datetime.fromisoformat(end) <= now}
+            cached = regular(closed) if not raw else {k: r for k, r in closed.items() if r["in_session"]}
             rows = [cached[m] for m in minutes if m in cached]
-            missing = [clock.minute_start(m) for m in minutes if m not in cached]
-            if period == "5m":
-                output = self._five(rows, periods)
-            else:
-                output = [{**row, "is_closed": True} for row in rows]
+            holes = [m for m in minutes if m not in cached]
+            missing = [clock.minute_start(m) for m in holes]
+            pending = set(holes) if known_at else self.cache.holes(s, session, holes) - cached.keys()
+            output = self._buckets(rows, period)
             if include_forming:
                 bar = self._forming(everything, cached, session, period, now, start, end)
                 if bar is not None:
                     output.append(bar)
-            extra = [b for e, b in sorted(cached.items()) if not b["in_session"] and datetime.fromisoformat(e) <= now]
+            extra = [b for e, b in sorted(closed.items()) if not b["in_session"]]
+            revisions = []
+            if revision is not None and not resync:
+                revisions = [r for r in self._buckets(list(cached.values()), period)
+                             if r["revision"] > revision and datetime.fromisoformat(r["interval_end"]) <= now
+                             and r["interval_end"] not in periods]
+            verified_close = self.close_book.status(s, session, closed) if self.close_book and not known_at else None
             next_after = self._next_after(output, periods, now, after, settled=not errors.get(s) and s not in joined)
             self.stats["bar_hits" if not before[s] else "bar_partial" if len(before[s]) < len(wanted) else "bar_misses"] += 1
+            if verified_close and verified_close.get("scope") == "minutes" and verified_close["state"] == "verified":
+                for row in output + revisions:
+                    if row["complete"]:
+                        row["status"] = "verified"
+            overlap = sorted([clock.minute_start(e) for e in pending] + [r["interval_start"] for r in revisions])
             results.append({"symbol": s, "bars": output, "outside_session_bars": extra,
+                            "revisions": revisions, "overlap_from": overlap[0] if overlap else None,
+                            "close_review": verified_close, "pending_starts": sorted(clock.minute_start(e) for e in pending),
                             "coverage": {"expected_minutes": len(minutes), "present_minutes": len(rows),
                                          "missing_starts": missing,
                                          "availability": "complete" if not missing else "partial" if rows else "unavailable"},
@@ -350,7 +394,9 @@ class Intraday:
                             "forming_unavailable": include_forming and not any(not b["is_closed"] for b in output),
                             "next_after": next_after,
                             "errors": errors.get(s, [])})
-        return {"served_at": now.isoformat(), "session_date": session, "period": period,
+        return {"served_at": self.clock().isoformat(), "session_date": session, "period": period,
+                "known_at": known_at, "replay_dropped": self.cache.dropped, "epoch": self.epoch, "revision": None if known_at else high_water,
+                "resync": resync, "view": "raw" if raw else "regular",
                 "calendar_verified": verified, "phase": clock.phase(now, today in sessions),
                 "adjustment": "none", "results": results}
 
@@ -376,14 +422,15 @@ class Intraday:
         # once closed it is listed in outside_session_bars.
         if minute is None or not minute.get("in_session", True):
             return None
-        if period == "5m":
+        width = int(period[:-1])
+        if width > 1:
             closes = datetime.fromisoformat(minute["interval_end"])
-            last = next((e for e in clock.five_minute_ends(session) if datetime.fromisoformat(e) >= closes), None)
-            if last is None or not datetime.fromisoformat(last) - timedelta(minutes=5) < closes:
+            last = next((e for e in list(minute_ends(session))[width-1::width] if datetime.fromisoformat(e) >= closes), None)
+            if last is None or not datetime.fromisoformat(last) - timedelta(minutes=width) < closes:
                 return None
             members = [b for e, b in cached.items()
-                       if datetime.fromisoformat(last) - timedelta(minutes=5) < datetime.fromisoformat(e) <= closes]
-            built = self._five([*members, minute], [last])
+                       if datetime.fromisoformat(last) - timedelta(minutes=width) < datetime.fromisoformat(e) <= closes]
+            built = self._buckets([*members, minute], period)
             if not built:
                 return None
             bar = {**built[0], "complete": False}
@@ -392,28 +439,21 @@ class Intraday:
         label = datetime.fromisoformat(bar["interval_start"]).astimezone(SHANGHAI).strftime("%H:%M")
         if (start and label < start) or (end and label > end):
             return None
-        return {**bar, "is_closed": False}
+        return {**bar, "is_closed": False, "status": "forming", "complete": False}
 
     @staticmethod
-    def _five(rows, periods):
-        by_end = {r["interval_end"]: r for r in rows}
-        output = []
-        for end in periods:
-            last = datetime.fromisoformat(end)
-            members = [by_end.get((last - timedelta(minutes=n)).isoformat()) for n in range(4, -1, -1)]
-            present = [m for m in members if m]
-            if not present:
-                continue
-            output.append({"symbol": present[0]["symbol"], "session_date": present[0]["session_date"], "period": "5m",
-                           "interval_start": (last - timedelta(minutes=5)).isoformat(), "interval_end": end,
-                           "open": present[0]["open"], "close": present[-1]["close"],
-                           "high": str(max(Decimal(m["high"]) for m in present)),
-                           "low": str(min(Decimal(m["low"]) for m in present)),
-                           "volume": sum(m["volume"] for m in present),
-                           "amount": str(sum(Decimal(m["amount"]) for m in present)),
-                           "volume_unit": present[0]["volume_unit"], "currency": "CNY", "adjustment": "none",
-                           "source": sorted({m["source"] for m in present}), "base_count": len(present),
-                           "complete": len(present) == 5, "is_closed": True})
+    def _buckets(rows, period):
+        if not rows:
+            return []
+        inputs = [{**r, "retrieved_at": r["received_at"], "complete": True} for r in rows]
+        output = aggregate(inputs, period, [inputs[0]["session_date"]])
+        by_end = {r["interval_end"]: r.get("revision", 0) for r in rows}
+        for item in output:
+            item["received_at"] = item.pop("retrieved_at")
+            last = datetime.fromisoformat(item["interval_end"])
+            item["revision"] = max(by_end.get((last-timedelta(minutes=i)).isoformat(), 0)
+                                   for i in range(int(period[:-1])))
+            item.update(is_closed=True, status="pending" if item["complete"] else "missing")
         return output
 
     def next_close(self, now):

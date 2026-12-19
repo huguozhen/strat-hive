@@ -36,7 +36,8 @@ def save_exit(tx, event, assets, prices, actor, now, revision):
     symbols = {p["symbol"] for p in assets["positions"]}
     return tx.add("strategy_exit_snapshot", state_event_id=event["id"], revision=len(rows) + 1,
                   actor=actor, recorded_at=now, ledger_revision=revision, cash=assets["cash"],
-                  positions=assets["positions"], prices={k: prices[k] for k in sorted(symbols & prices.keys())},
+                  positions=assets["positions"], prices={k: {"valuation_rule": "exit_v1", **prices[k]}
+                                                        for k in sorted(symbols & prices.keys())},
                   missing=sorted(symbols - prices.keys()))
 
 

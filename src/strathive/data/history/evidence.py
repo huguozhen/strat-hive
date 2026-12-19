@@ -11,7 +11,7 @@ import re
 from strathive.core.rules import LedgerError
 from .bars import day, number, symbol, vendor_symbol
 
-SOURCES = {'baostock_status', 'sse_fund_report', 'szse_fund_report'}
+SOURCES = {'baostock_status', 'baostock_eastmoney_fund', 'fund_halt_notice', 'baostock_galaxy_fund', 'sse_fund_report', 'szse_fund_report'}
 EXCUSED = {'suspended', 'no_print'}
 
 
@@ -80,6 +80,7 @@ def classify(sessions, observations, *, traded=(), is_fund=False):
         # Stock statuses are not fund evidence, and fund reports never prove a halt.
         states = {r['state'] for r in rows if r['state'] in states and (
             (not is_fund and r['source'] == 'baostock_status' and r['state'] != 'no_print')
+            or (is_fund and r['source'] in {'baostock_eastmoney_fund', 'fund_halt_notice', 'baostock_galaxy_fund'})
             or (is_fund and r['source'] in {'sse_fund_report', 'szse_fund_report'} and r['state'] != 'suspended'))}
         if session in traded:
             states.add('traded')

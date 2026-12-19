@@ -60,7 +60,7 @@ strathive --help
 
 服务机持有账本、行情会话和可选历史组件，在 `http://<地址>:<端口>/mcp` 提供服务。策略 Agent 只需要这个地址和自己的访问令牌，不必安装 StratHive 或银河 SDK，也不必挂载服务机目录。
 
-供脚本调用的普通 HTTP 接口在同一地址上：`POST /api/v2/tools/<工具名>`，请求体为 JSON 参数，`GET /api/v2/tools` 列出可用工具。工具、参数、结果、授权和错误码与 MCP 完全一致。HTTP 开放行情、观察清单、账本只读查询、事件流和策略的指令决定（提交、修改、撤回）；录入成交、记录用户答复和管理只走 MCP。轮询时，盘口用 `changed_since`/`epoch` 只取有变化的证券，分钟线用 `after`/`next_after` 只取新收的 K 线。每个 Agent 每分钟最多调用 600 次（MCP 与 HTTP 合计），可在 `agents.json` 的 `market.rate_per_minute` 调整。
+供脚本调用的普通 HTTP 接口在同一地址上：`POST /api/v2/tools/<工具名>`，请求体为 JSON 参数，`GET /api/v2/tools` 列出可用工具。两种入口共用业务校验、结果和错误码。历史修复操作仅向获得专用授权的 HTTP 客户端开放。HTTP 开放行情、观察清单、账本只读查询、事件流和策略的指令决定（提交、修改、撤回）；录入成交、记录用户答复和管理只走 MCP。轮询时，盘口用 `changed_since`/`epoch` 只取有变化的证券，分钟线按证券传回 `after`、`revision` 和 `epoch`，合并新收的 K 线和迟到修订。每个 Agent 每分钟最多调用 600 次（MCP 与 HTTP 合计），可在 `agents.json` 的 `market.rate_per_minute` 调整。
 
 **服务机**为每个 Agent 签发令牌，并启动服务。令牌写入 `--token-file` 指定的文件（权限 600），不在终端显示；服务机只保存令牌的哈希。`--rotate` 换发新令牌；`revoke` 撤销令牌，立即生效，无需重启服务。
 
@@ -80,7 +80,11 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 默认助理安装 `strathive-assistant` 和 `strathive-admin`，业务身份使用 assistant。运维可独立移走。指令中台使用 instruction 和 `strathive-instruction`，投资经理使用 strategy 和 `strathive-manager`，每个凭证只管理一个策略。旧 steward 须拆分换发。OpenClaw 协作由安装包中的 `strathive-bridge` 配置和检查，步骤见[安装指南](skills/strathive-admin/references/install.md)，设计见 [F006](docs/F006-agent-collaboration/README.md)。
 
-行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史覆盖 ETF 跟踪的指数。
+脚本可用 `market_read` 在普通 HTTP 下查询 `history_directory`（指定日期的历史在市范围与成交状态）、`history_minutes`（登记覆盖、缺失区间和来源）及 `market_close_review`（指定日期与代码的收盘复核记录）。这些接口仅对 HTTP 开放。历史目录按已有资料还原，缺少当时名称、风险或跟踪证据时保留未知。历史回查退市标的使用带市场的代码，不能用历史目录下单。
+
+`intraday_bars` 的 `bars` 与 `revisions` 按证券、周期、区间结束时刻合并。同一服务周期内更新到较高修订号，`resync` 为真时重新接收当日。ETF 额外记录已并入常规分钟，勿重复累加。用 `raw=true` 查看未合并的一分钟和单列的边界记录。传带时区的 `known_at` 只回放当时已收到的分钟，留存有限，缺口按缺失处理。收线和收盘核定分开，`close_review` 为空或待核时不能认作已核定。
+
+行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m/15m/30m/60m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史按 ETF 跟踪目录和来源实际覆盖提供。
 
 Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。同机 Agent 也要携带令牌，以便按 Agent 授权和审计。`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
 
@@ -232,7 +236,45 @@ strathive data history run indices
 strathive data history run maintain
 ```
 
-`run indices` 收集最新交易所基金目录中 ETF 跟踪的指数及主流指数的日线点位，首次从 2016 年起回补。交易所代码（如 `SH.000300`）取自 BaoStock，中证、国证独有的指数分别写作 `CSI.931151`、`CNI.980017`，取自两家指数公司官网。早年只有收盘点位的行开高低留空，标记 `close_only`。恒生、海外、债券和商品指数没有来源，在 `uncovered` 中列出。
+### 已有库的缺口修复
+
+先用 `strathive data history repair-preview` 冻结近三个自然年的日线问题和指数日期差集。可用 `--scope daily`、`--scope index`、可重复的 `--security` 和 `--start`、`--end` 缩小范围。预览只在历史目录的 `repairs/<计划ID>/` 保存清单，不请求行情。指定日期对日线仅筛选已有问题，指定证券向前补差可用下方的 `extend-preview`。
+
+```sh
+strathive data history repair-preview --scope index --security SH.000688
+strathive data history repair-apply "$PLAN" --maximum 1 --action index
+strathive data history index-sample --security SH.000688
+```
+
+将预览返回的 `plan` 赋给 `PLAN`。每次执行只处理未处置的目标，默认最多 5 项，最多 50 项。可选动作有 `index`、`missing`、`compare`、`local_match`、`exempt`。人工记录、证据矛盾和没有代码映射的目标保留。空响应、意见不一致和并发变更在回执中单列。相同计划续跑跳过已有回执，按新证据重新评估时重新预览。执行前留存库和任务回执的一致备份。每项目标保存候选、原始证据及写前快照，实际发布以写后版本和回读为准。批次中断时先核对原库与回执，不要覆盖后来的独立写入。
+
+`market_read` 可通过 HTTP 或 MCP 使用 `history_quality` 查日线缺口、上次指数任务和最近计划。传入 `plan` 可分页查每项修复结果。另设独立的 `history_repair` 授权，仅供运维，不能与账本或策略权限混用。该授权在 HTTP 提供 `history_repair_preview` 和 `history_repair_apply`。使用 `market_read` 加 `history_repair` 的专用身份完成预览和复查，已有令牌无需调整。先用 GET `/api/v2/tools` 发现参数。调用方式见[脚本示例](docs/F001-data-service/第一轮运维.md)。
+
+`run indices` 默认从近三年起补齐主流指数和在用 ETF 跟踪指数日线。交易所代码复用 BaoStock、受管银河补查和可用国证来源。中证官网采集已移除，原记录保留。仅有 `CSI.xxxxxx` 且没有已验证映射时报告 `index_mapping_required`。只有收盘点位时标记 `close_only`。其他未覆盖标识列入 `uncovered`。
+
+`index-sample` 只抽查第 1、30、60 个交易日，不写分钟历史。银河补查通过运行中的 Remote 网关执行，工作日北京时间 09:10 至 15:20 暂停历史补查。已注册 Remote 的机器在服务不可达时不会自行登录。最后一个查询或订阅结束 30 秒后回收 SDK，保留本机网关。用 `strathive remote status` 检查进程、需求、回收截止、SDK 退出记录及隔离状态。疑似挤下线时先排查其他登录者，确认独占后再受控重启 Remote。
+
+#### 向前扩展与增量主源
+
+```sh
+strathive data history extend-preview 1d 2023-12-14 2023-12-18 --security SH.600519
+strathive data history repair-apply "$PLAN" --maximum 1 --action extend
+strathive data history routes
+```
+
+向前扩展只补有交易日历和上市依据的沪深股票、ETF 空白证券日。最多 10 只，起止相差最多 365 天（日线）或 90 天（1m），仅取未复权数据。已有记录、部分分钟和已有交易状态证据保留，原缺口和冲突按修复流程处理。预览后将返回的 `plan` 赋给 `PLAN`，执行每批最多 5 个证券日。临时查询不会增加分钟登记。HTTP 走 `history_extend_preview` 和 `history_repair_apply`，后者传入当前 `expected_processed`，超时后先查 `history_quality`。
+
+通过 `routes` 获取最新全局版本。以下示例在版本 4 的基础上，按同一未开盘交易日切换沪深股票和 ETF 的六条增量路由。日期和版本必须按实际情况替换。
+
+```sh
+strathive data history routes
+strathive data history route all all galaxy 2026-12-18 4 --approved
+```
+
+- 正式切换无需试用期或跨源价格一致。日线和盘后快照按交易日的证券目录动态选取，分钟限登记清单。已有记录与指数保持原路径。银河 K 线缺少昨收，日线另取 BaoStock 的昨收和停牌证据，缺失价格由其补位。收盘快照缺失时用新浪。分钟按完整证券日采集，备用源为 TDX。
+- 因子需要[可选依赖](docs/F001-data-service/第三轮验证记录.md#因子环境)。银河单次倍率衔接本地后复权锚点，缺少倍率时用前收与当日昨收之比，再按需回退新浪。新证券缺少锚点时尝试新浪初值，无法确认则报告缺口。
+- `all all legacy` 配合生效日和最新版本可整体回退。也可分别指定 daily、minute、factor 和 stock、etf。单组选项 `--security` 限定名单。空名单的 galaxy 覆盖整个组，shadow 为可选的小样试用。回退只改变后续采集，不撤销已写行情。
+- HTTP 读取用 `history_routes`，变更用独立的 `history_route` 权限和 `history_route_change`。这些新增操作不提供 MCP。
 
 `data sync --period 1d` 运行增量和复查，可用 `--without-factors` 拆分。日线和因子按交易日采集，不再支持逐证券的定向同步；需要回刷某段日期时用 `data history backfill --start --end`（先预览，再加 `--apply`）。`--security`、起止日期和 `--completed-only` 只用于 `--period 1m` 的分钟线。使用 `data history status` 查看历史取数源、最新日线、因子与剩余缺口。
 

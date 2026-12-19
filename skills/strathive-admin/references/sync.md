@@ -48,17 +48,26 @@
 
 用 `data history status` 查任务，`inspect` 查库中数据和修订。维护：`maintain --retain-days N` 回收过期快照及超过等待期的文件；不带该参数仅清理遗留 staging，`--compact` 显式合并小文件。快照回收暂时跳过正在查询的版本，空间释放可能延后；合并小文件可能先增加磁盘占用。卸载后可用 `clean-staging` 清理至少 24 小时未修改的暂存目录。启用定时器、变更分钟清单和维护策略均按用户要求执行；清空清单和卸载组件保留行情。
 
-## 指数日线
+## 存量修复与指数日线
 
-`data history run indices` 按最新交易所基金目录收集 ETF 跟踪的指数，并加上主流指数，补齐到最近一个已收盘交易日。首次从 2016 年起回补，约 400 多个指数，受官网限速影响需要两三天补完。来源如下：
-- 交易所代码（`SH.000xxx`、`SZ.399xxx`）走 BaoStock；BaoStock 没有的，改由中证或国证官网补。
-- 只有指数公司发布的指数：中证（`CSI.xxxxxx`）走 csindex.com.cn，国证（`CNI.xxxxxx`）走 cnindex.com.cn。
+先执行 `data history repair-preview`，必要时用 `--scope daily`、`--scope index` 或 `--security SH.000688` 限定。预览不发起取数。取得用户的修复授权并确认备份、范围和请求量后，用 `data history repair-apply 计划ID --maximum 1` 先处理一项，复查后用同一计划分批续跑。计划、候选和结果在历史根目录的 `repairs/计划ID` 下。不要为换源重刷或全量校验存量。策略读者用 `history_quality` 查询结果。冲突、保护记录、日期不明和未映射代码须保留。
 
-恒生、海外、债券和商品等指数没有接入来源，结果在 `uncovered` 中列出。默认 18:40 由定时器运行，`--indices-at` 可调整。
+`data history run indices` 按最新交易所基金目录收集 ETF 跟踪指数及主流指数，默认补近三年。交易所代码使用 BaoStock、受管银河网关和可用国证来源。国证独有代码走国证渠道，每轮最多 300 次请求，每次至少间隔 1 秒。中证官网路径已停用。没有已验证映射的 CSI 代码报告 `index_mapping_required`，保留已有值，禁止改用相似代码。海外等其他来源未覆盖的标识在 `uncovered` 中列出。定时任务默认北京时间 18:40 执行。
 
-- 中证、国证官网按每 6 年一段请求（从 2016 年起两次），单次请求最长 60 秒；超时、断连、429 或 5xx 时，间隔 2 秒和 10 秒各重试一次。
-- **限速与上限**：官网会封禁请求过密的地址。中证每两次请求至少间隔 3 秒，国证 1 秒；每次运行对每个官网最多请求 300 次。已入库的指数先续补，其余按跟踪 ETF 数量从多到少，主流指数优先。超出上限的指数列在 `deferred`，下次运行接着补，不算失败。首次回补中证约 250 个指数需要两天左右。
-- **被封**：官网返回 403、451 或网页而不是数据时，本轮立即停止请求该官网，`stopped_sources` 标出该来源，受影响的指数记为 `history_source_blocked`。其他来源照常。封禁通常持续数小时，等下一次定时运行即可，不要反复手动重跑。
+`data history index-sample` 对沪深指数抽查第 1、30、60 个交易日的分钟线，不入库。补查只通过运行中的 Remote 服务，不允许另开 SDK 登录。使用 `remote status` 确认最后需求消失后 30 秒开始释放会话。强制登出后先排除其他占用，避免争抢。
+
 - **失败**：`failed` 列出本次没有取到的指数和错误码，例如超时为 `history_source_timeout`。`failure_details` 按来源列出每次失败的原因。失败不算最终结果，下次运行会从该指数最后一日续补。只要有指数失败，定时任务就以失败退出。
 - **单行无效**：官网个别行情不合规（例如最低价高于开盘价）时，只跳过这几天，其余照常写入。跳过的日期列在 `invalid_rows` 中，按缺口处理，连续 3 次运行仍无效则转为最终缺口。
 - **查看结果**：`data history status` 的 `index_sync` 给出最近一次完整运行的结果，包括成功、失败、按错误码统计和失败清单。`data history report` 的 `indices` 给出已补到报告截止日、落后和从未写入的指数。
+
+## 历史目录与分钟登记
+
+`data history configure --minute-security SH.600519 --minute-security SZ.159915 --minute-security SH.000300 --minute-days 60` 会替换整个登记清单。只在授权后执行，先合并要保留的代码。Remote 在启动时读取配置，按变更窗口重载。清单为空时定时分钟采集跳过，不会自动登记盘中订阅。已核实的沪深指数可走银河共享网关。股票和 ETF 保留原增量路径，登记范围内由银河补缺。银河分钟未收到 ETF 额外边界时，对应分钟留待补查。
+
+用普通 HTTP 调用 `history_minutes` 查看每个登记代码的完整日数、豁免、缺分钟区间和来源。用 `history_directory` 传 `session_date` 和可选的带市场代码列表 `securities`，分页时保持首个 `snapshot`。用 `market_close_review` 传 `session_date` 和 `securities` 复查判定历史。三项均需 `market_read`。核对任务不会续期用户订阅。无复核记录、待核和已核定是三种不同情况。
+
+### 按需向前扩展与增量主源
+
+- 指定股票或 ETF 时用 `data history extend-preview 1d 起日 止日 --security SH.600519`，分钟用 1m。仅计划空白证券日，保留部分分钟和原登记。沿用修复授权、备份和进度核对，执行用 `data history repair-apply 计划ID --action extend --maximum 1`。HTTP 用 history_extend_preview、history_repair_apply 和 history_quality。
+- 用 `data history routes` 或 HTTP history_routes 取全局版本和适用范围。用户确认后可以直接执行 `data history route all all galaxy 生效日 最新版本 --approved`，一次切换股票、ETF 的日线、登记分钟和因子，盘后快照跟随日线。生效日选尚未开盘的交易日，无需先试用或逐行比对。检查共享网关与因子依赖。指数独立管理。
+- 回退用 `data history route all all legacy 生效日 最新版本`，也可单独指定数据集和品种。已写数据按回执单独核查。HTTP 变更用独立 history_route 权限的 history_route_change，不得给策略令牌追加权限。

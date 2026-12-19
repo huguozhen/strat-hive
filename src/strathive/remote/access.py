@@ -14,7 +14,9 @@ from strathive.core.rules import LedgerError, require
 
 # Grant names are what deployers hand out; each expands to the business tools it allows.
 GRANTS = {
-    "market_read": frozenset({"security_lookup", "data_capabilities", "market_snapshot", "intraday_bars",
+    "history_route": frozenset({"history_route_change"}),
+    "history_repair": frozenset({"history_extend_preview", "history_repair_preview", "history_repair_apply"}),
+    "market_read": frozenset({"history_routes", "market_close_review", "history_directory", "history_minutes", "history_quality", "security_lookup", "data_capabilities", "market_snapshot", "intraday_bars",
                               "history_bars", "reference_quote", "market_calendar", "market_close",
                               "history_export", "history_export_status", "market_bars"}),
     "market_watch": frozenset({"market_watch_set", "market_watch_status"}),
@@ -50,7 +52,8 @@ ROLES = {
 # Tools also served as plain HTTP (POST /api/v2/tools/<name>) for scripts: market data, watch lists, ledger reads
 # and the instruction decisions of a strategy. Same use case, validation, grants and errors as MCP. Recording
 # fills and administration stay MCP-only.
-HTTP_GRANTS = frozenset({"market_read", "market_watch", "strategy_read", "account_read", "strategy_decide"})
+HTTP_ONLY = GRANTS["history_route"] | GRANTS["history_repair"] | {"history_routes", "market_close_review", "history_directory", "history_minutes"}
+HTTP_GRANTS = frozenset({"history_route", "history_repair", "market_read", "market_watch", "strategy_read", "account_read", "strategy_decide"})
 HTTP_TOOLS = frozenset().union(*(GRANTS[g] for g in HTTP_GRANTS))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
@@ -140,6 +143,12 @@ def preview_key(config):
 
 
 def _validate_scope(grants, strategies, accounts, all_objects, code):
+    if "history_route" in grants:
+        require(grants <= {"history_route", "market_read"} and not (strategies or accounts or all_objects),
+                "use separate history routing credentials", code)
+    if "history_repair" in grants:
+        require(grants <= {"history_repair", "market_read"} and not (strategies or accounts or all_objects),
+                "use separate history operator credentials", code)
     if grants & {"strategy_edit", "strategy_decide"}:
         require(len(strategies) == 1 and not accounts and not all_objects and grants <= set(ROLES["strategy"]),
                 "an investment manager needs one --strategy and only strategy grants", code)

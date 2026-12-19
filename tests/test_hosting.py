@@ -241,3 +241,66 @@ def test_desk_install_preserves_and_recovers_fields(host):
     restored = json.loads(p.config_path.read_text())["agents"]["entries"]["instruction"]
     assert restored == dict(entry, model={"primary": "custom"})
     assert not p.install()["changes"]
+
+
+def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
+    from strathive.coordination import data_agent, check
+
+    p = host.platform
+    p.cfg["instance"] = "test"
+    config = json.loads(p.config_path.read_text())
+    config["agents"]["entries"]["main"]["model"] = "provider/main"
+    p.config_path.write_text(json.dumps(config))
+    repo = tmp_path / "source"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.setattr(data_agent, "validate", lambda *a: None)
+    skill = tmp_path / "data-skill"
+    skill.write_text("role")
+
+    def run(**args):
+        data_agent.provision(p, repo, skill, **args)
+        return json.loads(p.config_path.read_text())
+
+    run(dry_run=True)
+    assert not p.feishu.groups
+    p.offline = False
+    existing = tmp_path / "main/AGENTS.md"
+    existing.write_text("operator context")
+    cfg = run()
+    assert cfg == run() and len(p.feishu.groups) == 1
+    assert "operator context" in existing.read_text()
+    assert existing.read_text().count(data_agent.BEGIN) == 1
+    assert check._desk_tools(cfg)[0]
+    assert cfg["tools"]["sessions"]["visibility"] == "self"
+    assert cfg["agents"]["entries"]["data"]["tools"]["profile"] == "full"
+    assert cfg["agents"]["entries"]["data"]["model"] == "provider/main"
+    cfg["agents"]["entries"]["data"]["model"] = "provider/custom"
+    cfg["agents"]["entries"]["data"]["tools"]["alsoAllow"].append("example")
+    p.config_path.write_text(json.dumps(cfg))
+    assert run() == cfg
+    assert "instruction" not in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
+    assert cfg["agents"]["entries"]["instruction"]["tools"]["agentToAgent"]["send"] == ["data"]
+    assert not p.token_file("data").exists()
+    assert (p.root / "workspaces/data/data-service").resolve() == repo.resolve()
+    agent = "sh-012345abcdef-6"
+    chat = p.group(agent, 6, "example")
+    p.workspace(agent, 6)
+    p.bind(agent, chat, sid=6, title="example")
+    cfg = json.loads(p.config_path.read_text())
+    assert agent in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
+    assert "data" in cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
+    brief = p.root / "workspaces" / agent / "AGENTS.md"
+    assert data_agent.BEGIN in brief.read_text()
+    p.detach(agent, chat)
+    assert data_agent.BEGIN not in brief.read_text()
+    cfg = json.loads(p.config_path.read_text())
+    assert agent not in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
+    assert "data" not in cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
+
+
+def test_data_agent_rejects_conflicting_group(host):
+    from strathive.coordination import data_agent
+
+    p = host.platform
+    with pytest.raises(LedgerError):
+        data_agent.configure(p, json.loads(p.config_path.read_text()), "oc_desk")

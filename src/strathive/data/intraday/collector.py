@@ -40,6 +40,12 @@ class Collector:
             return
         now = self.intraday.clock()
         self.demand = self.registry.demand(now)
+        book = self.intraday.close_book
+        if book:
+            try:
+                self.demand = book.custody(self.intraday, self.demand, self.registry.capacity, now)
+            except Exception:
+                log.exception("custody unavailable, following user leases only")
         self.intraday.cache.pin(set(self.demand["snapshot"]) | set(self.demand["1m"]))
         pushed = {}
         polled = {}
@@ -56,7 +62,12 @@ class Collector:
                 except LedgerError as exc:
                     log.warning("source=%s watch failed: %s", adapter.name, exc.code)
         self.upstream = {"push": pushed, "poll": polled}
-        if self._stop.is_set():
+        if book and not self._stop.is_set():
+            try:
+                book.tick(self.intraday, now)
+            except Exception:
+                log.exception("close review failed, continuing with live reads")
+        if self._stop.is_set() or not any(self.demand.values()):
             return
         sessions, _ = self.intraday.sessions(now)
         trading = clock.phase(now, clock.local(now).date().isoformat() in sessions)
@@ -112,3 +123,7 @@ class Collector:
         for adapter in self.intraday.adapters:
             if hasattr(adapter, "close"):
                 adapter.close()
+        try:
+            self.intraday.cache.flush()
+        except Exception:
+            log.exception("minute replay flush failed at shutdown")

@@ -70,6 +70,18 @@ def install(data, output):
     def status():
         output(History().status())
 
+    @history.command('routes')
+    def routes(revision: int | None = None):
+        """查看增量路由、比对结果和当前版本。"""
+        output(History().call('migration_status', request=dict(revision=revision)))
+
+    @history.command('route')
+    def route(dataset: str, kind: str, mode: str, start: str, expected_revision: int,
+              security: list[str] = typer.Option(None), approved: bool = typer.Option(False, '--approved')):
+        """按交易日调整路由。all all galaxy 配合 --approved 一次切换股票、ETF，legacy 恢复。"""
+        output(History().call('migration_change', request=dict(dataset=dataset, kind=kind, mode=mode,
+               start=start, expected_revision=expected_revision, securities=security, approved=approved)))
+
     @history.command('doctor')
     def doctor(probe: bool = typer.Option(False, help='使用当前组件配置探测历史数据源。')):
         service = History()
@@ -187,6 +199,28 @@ def install(data, output):
         if result.get('failed_batches') or (job in ('preopen', 'review') and not result.get('complete')) \
                 or (not scheduled and job != 'snapshot' and result.get('complete') is False and not result.get('continuation_needed')):
             raise typer.Exit(1)
+
+    @history.command('extend-preview')
+    def extend_preview(period: str, start: str, end: str, security: list[str] = typer.Option(...)):
+        """预览指定标的原价日线或整日分钟补差，不改变分钟登记。用 repair-apply 续做。"""
+        output(History().call('extend_preview', request=dict(period=period,start=start,end=end,securities=security)))
+
+    @history.command('repair-preview')
+    def repair_preview(scope: str = 'all', start: str | None = None, end: str | None = None,
+                       security: list[str] = typer.Option(None)):
+        """仅用本地数据冻结缺口计划，不联网、不修改行情或原回执。"""
+        output(History().call('repair_preview', request=dict(scope=scope, start=start, end=end, securities=security or None)))
+
+    @history.command('repair-apply')
+    def repair_apply(plan: str, maximum: int = typer.Option(5, min=1, max=50),
+                     action: list[str] = typer.Option(None)):
+        """按计划分批补差。可选 index、compare、missing、local_match、exempt、extend。"""
+        output(History().call('repair_apply', request=dict(plan=plan, maximum=maximum, actions=action or None)))
+
+    @history.command('index-sample')
+    def index_sample(security: list[str] = typer.Option(None)):
+        """通过服务网关抽样核对近端、第 30 和第 60 个交易日的指数分钟，不入库。"""
+        output(History().call('index_sample', request=dict(securities=security)))
 
     @history.command('backfill')
     def backfill(start: str | None = None, end: str | None = None,
