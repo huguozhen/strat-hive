@@ -1,5 +1,6 @@
 """Capability routing, bounded price cache and explicit degradation."""
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
+from strathive.market_spi import boundary_date, eligible_tick
 import json
 from pathlib import Path
 
@@ -82,17 +83,27 @@ class Data:
             return best
         raise LedgerError("source_unavailable", "交易日历未覆盖查询日期或不可用，不能判定休市。")
 
-    def boundary_date(self, effective_at):
-        at = datetime.fromisoformat(effective_at).astimezone(SHANGHAI)
-        dates = self.calendar("SH")
-        day = at.date().isoformat()
-        if day in dates:
-            require(not ("09:15" <= at.strftime("%H:%M") < "15:00"),
-                    "期初和持仓交接须在盘前或盘后生效。")
-        before = day if at.hour >= 15 or day not in dates else (at.date() - timedelta(days=1)).isoformat()
-        available = [value for value in dates if value <= before]
-        require(bool(available) and day <= dates[-1], "交易日历未覆盖生效日期。", "source_unavailable")
-        return available[-1]
+    boundary_date = boundary_date
+
+    def capabilities(self):
+        return dict(version=1, level='L0', markets=['SH','SZ'], kinds=['stock','etf'],
+                    timezone='Asia/Shanghai', currency='CNY', adjustment='none', recent_seconds=300,
+                    coverage='per_request', periods=['tick','1d'], health='ready',
+                    capabilities=['references','instruments','recent_prices'] + [
+                        op for op, key in [('calendar','calendar'), ('quotes','quote'), ('close_prices','close')]
+                        if self._sources(key)])
+
+    def references(self):
+        return self.catalog.find()
+
+    def recent_prices(self, symbols, at):
+        instant = datetime.fromisoformat(at)
+        prices = {}
+        for symbol in set(symbols):
+            candidates = [p for p in self.cache.find(symbol, "last") if eligible_tick(p, instant)]
+            if candidates:
+                prices[symbol] = max(candidates, key=lambda p: datetime.fromisoformat(p.as_of)).to_dict()
+        return dict(prices=prices, missing=sorted(set(symbols)-prices.keys()), errors={}, errors_by_symbol={})
 
     def _fetch(self, capability, symbols, session_date=None):
         found, errors, issues = {}, {}, {}
@@ -160,7 +171,8 @@ class Data:
                 at = datetime.fromisoformat(row['as_of']).astimezone(SHANGHAI)
                 if at.date() != local.date() or at.time() < time(15) or at > local:
                     continue
-                price = Price(row['symbol'], row['close'], 'close', 'sina_snapshot',
+                provider = 'galaxy' if row.get('source')=='galaxy' else 'sina_snapshot'
+                price = Price(row['symbol'], row['close'], 'close', provider,
                               row['as_of'], session, row['retrieved_at'])
                 prices[price.symbol] = price
             except (KeyError, TypeError, ValueError):
@@ -227,7 +239,7 @@ class Data:
                               "age_seconds": max(0, int(age)) if age is not None else None,
                               "stale_days": max(0, (now.astimezone(SHANGHAI).date() -
                                                     datetime.fromisoformat(p.session_date).date()).days)}
-            if p.provider == 'sina_snapshot':
+            if p.provider == 'sina_snapshot' or p == snapshots.get(symbol):
                 result[symbol]['quote_stage'] = 'closed'
         return {"prices": result, "missing": sorted(set(symbols) - result.keys()), "errors": errors,
                 'errors_by_symbol': issues}

@@ -111,10 +111,35 @@ class Session:
         if op in ("fetch", "check"):
             return galaxy.catalog(self.ad, check_only=op == "check",
                                   previous_stocks=request.get("previous_stocks", []))
+        if op == 'factor_steps':
+            # Project the vendor's wide table in the SDK child. No account
+            # credentials, cache path or multi-year response leave this process.
+            import tempfile
+            support = os.path.join(sys.prefix, 'strathive-factor-support-v1')
+            if not os.path.isdir(support):
+                raise galaxy.SourceError('factor_support_missing', '银河因子依赖未安装。')
+            sys.path.append(support)
+            try:
+                with tempfile.TemporaryDirectory(prefix='strathive-events-') as cache:
+                    table = self.ad.BaseData().get_adj_factor(request['codes'], is_local=False,
+                                                              local_path=cache + os.sep)
+                    for i, key in enumerate(table.index):
+                        if str(key).replace('-', '')[:8] == request['session'].replace('-', ''):
+                            return [dict(code=code, session=request['session'], step=plain(table[code].iloc[i]))
+                                    for code in request['codes'] if code in table]
+                    return []
+            except ImportError as exc:
+                raise galaxy.SourceError('factor_support_missing', '银河因子依赖不可用。') from exc
+            finally:
+                sys.path.remove(support)
         if self.market is None:
             self.market = self.ad.MarketData(self.ad.BaseData().get_calendar())
         if op in ("quotes", "close"):
             return self.prices(request)
+        if op == 'history_kline':
+            period = getattr(self.ad.constant.Period, {'1d':'day','1m':'min1','5m':'min5'}[request['period']])
+            return records(self.market.query_kline(request['codes'], begin_date=request['start_date'],
+                                                    end_date=request['end_date'], period=period.value))
         day = int(request["date"])
         if request["op"] == "query_snapshot":
             result = self.market.query_snapshot(request["codes"], begin_date=day, end_date=day,
@@ -210,7 +235,8 @@ def main():
         session.serve(stdin)
     finally:
         try:
-            galaxy.disconnect(session.ad, setup["connection"])
+            ok = galaxy.disconnect(session.ad, setup["connection"])
+            session.emit({"type": "logout", "ok": ok})
         finally:
             os._exit(0)  # vendor threads would otherwise keep the process alive
 

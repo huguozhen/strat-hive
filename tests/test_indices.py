@@ -116,19 +116,13 @@ class Client:
 
 def test_publisher_sources_parse_units_and_reject_other_codes():
     now = datetime(2026, 12, 12, tzinfo=timezone.utc)
-    csi = Client({"code": "200", "data": [{"tradeDate": "20261211", "indexCode": "931151", "open": 1885.73,
-                  "high": 1897.35, "low": 1867.81, "close": 1894.22, "tradingVol": 2270116241.0, "tradingValue": 237.98}]})
-    row, = index_bars.from_csindex(csi, "CSI.931151", "2026-12-01", "2026-12-11", now)
-    assert csi.seen[0][1] == {"indexCode": "931151", "startDate": "20261201", "endDate": "20261211"}
-    assert row["amount"] == "23798000000.00" and row["source"] == "csindex"
     cni = Client({"code": 200, "data": {"indexCode": "980017", "item": ["timestamp", "current", "high", "open", "low",
                   "close", "amount", "volume"], "data": [["2026-12-11", 12899.7452, 13036.5102, 12987.3366, 12707.315,
                                                            12899.7452, 1158.11, 953.43]]}})
     row, = index_bars.from_cnindex(cni, "CNI.980017", "2026-12-01", "2026-12-11", now)
     assert row["close"] == "12899.7452" and row["volume"] is None and row["volume_unit"] == "unavailable"
-    wrong = Client({"code": "200", "data": [{"tradeDate": "20261211", "indexCode": "931152", "close": 1}]})
     with pytest.raises(LedgerError):
-        index_bars.from_csindex(wrong, "CSI.931151", "2026-12-01", "2026-12-11", now)
+        index_bars.from_cnindex(cni, "CNI.980018", "2026-12-01", "2026-12-11", now)
 
 
 class Flaky:
@@ -147,9 +141,10 @@ class Flaky:
         return httpx.Response(200, json=step, request=httpx.Request("GET", url))
 
 
-def csi(*days):
-    return {"code": "200", "data": [{"tradeDate": d.replace("-", ""), "indexCode": "000688", "open": 1, "high": 2,
-                                     "low": 1, "close": 2, "tradingVol": 1, "tradingValue": 1} for d in days]}
+def cni_window(client, now, pauses):
+    return index_bars.fetch_windows(client, index_bars.CNI_URL, 'CNI.980017', '2016-01-01', '2026-12-11',
+        lambda a, b: {'startDate': a, 'endDate': b}, lambda rows: [{'trade_date': date.fromisoformat(d)}
+        for d in rows], sleep=pauses.append)
 
 
 def test_publisher_history_is_fetched_in_windows_and_retried_after_a_timeout():
@@ -157,18 +152,16 @@ def test_publisher_history_is_fetched_in_windows_and_retried_after_a_timeout():
     assert index_bars.windows("2016-01-01", "2026-12-11") == [("2016-01-01", "2021-12-31"), ("2022-01-01", "2026-12-11")]
     assert index_bars.windows("2026-12-01", "2026-12-11") == [("2026-12-01", "2026-12-11")]
     now, pauses = datetime(2026, 12, 12, tzinfo=timezone.utc), []
-    client = Flaky(csi("2016-01-04"), httpx.ReadTimeout("slow"), 503, csi("2022-01-04", "2026-12-11"))
-    rows = index_bars.from_csindex(client, "SH.000688", "2016-01-01", "2026-12-11", now, sleep=pauses.append)
+    client = Flaky(["2016-01-04"], httpx.ReadTimeout("slow"), 503, ["2022-01-04", "2026-12-11"])
+    rows = cni_window(client, now, pauses)
     assert [r["trade_date"].isoformat() for r in rows] == ["2016-01-04", "2022-01-04", "2026-12-11"]
     assert pauses == list(index_bars.PAUSES) and [p["startDate"] for p in client.seen] == [
-        "20160101", "20220101", "20220101", "20220101"]
-    # A 404 is the publisher's answer, not a hiccup: no retry.
+        "2016-01-01", "2022-01-01", "2022-01-01", "2022-01-01"]
     with pytest.raises(httpx.HTTPStatusError):
-        index_bars.from_csindex(Flaky(404), "SH.000688", "2026-12-01", "2026-12-11", now, sleep=pauses.append)
+        cni_window(Flaky(404), now, pauses)
     assert len(pauses) == 2
     with pytest.raises(httpx.ReadTimeout):
-        index_bars.from_csindex(Flaky(*[httpx.ReadTimeout("slow")] * 3), "SH.000688", "2026-12-01", "2026-12-11",
-                                now, sleep=pauses.append)
+        cni_window(Flaky(*[httpx.ReadTimeout("slow")] * 3), now, pauses)
 
 
 def test_each_source_failure_is_kept_and_the_last_run_is_summarised():
@@ -185,13 +178,13 @@ def test_each_source_failure_is_kept_and_the_last_run_is_summarised():
     store.directory = lambda: ({"SH.000688": {"name": "科创50", "tracking_etfs": []},
                                 "CSI.930955": {"name": "红利低波", "tracking_etfs": []}}, {"704843.MI": {}})
     now = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
-    result = index_bars.run(store, {}, now, {"baostock_index": lambda *a: [], "csindex": timeout, "cnindex": broken})
-    assert result["failed"] == {"CSI.930955": "history_source_timeout", "SH.000688": "invalid_history_data"}
+    result = index_bars.run(store, {}, now, {"baostock_index": lambda *a: [], "galaxy": timeout, "cnindex": broken})
+    assert result["failed"] == {"CSI.930955": "index_mapping_required", "SH.000688": "invalid_history_data"}
     assert [(e["source"], e["code"]) for e in result["failure_details"]["SH.000688"]] == [
-        ("baostock_index", "history_source_empty"), ("csindex", "history_source_timeout"),
+        ("baostock_index", "history_source_empty"), ("galaxy", "history_source_timeout"),
         ("cnindex", "invalid_history_data")]
     summary = index_bars.summary(result, now)
-    assert summary["failed"] == 2 and summary["failed_by_code"] == {"history_source_timeout": 1,
+    assert summary["failed"] == 2 and summary["failed_by_code"] == {"index_mapping_required": 1,
                                                                      "invalid_history_data": 1}
     assert summary["failed_symbols"] == ["CSI.930955", "SH.000688"] and not summary["complete"]
     # One bad published row (low above open) leaves that session as a gap; the rest of the index is stored.
@@ -205,7 +198,7 @@ def test_each_source_failure_is_kept_and_the_last_run_is_summarised():
     assert not kept["failed"] and store.rows["CNI.980018"] == {"2026-12-11"}
     store = Store(["2026-12-10", "2026-12-11"])
     store.directory = lambda: ({"SH.000688": {"name": "科创50", "tracking_etfs": []}}, {})
-    stopped = index_bars.run(store, {}, now, {"baostock_index": limited, "csindex": timeout, "cnindex": broken})
+    stopped = index_bars.run(store, {}, now, {"baostock_index": limited, "galaxy": timeout, "cnindex": broken})
     # A limited source stops the fallback for that index (and the run).
     assert [e["source"] for e in stopped["failure_details"]["SH.000688"]] == ["baostock_index"]
     assert stopped["failed"]["SH.000688"] == "history_source_limited"
@@ -216,11 +209,11 @@ def test_a_publisher_that_blocks_the_address_is_not_asked_again_this_run():
     still tried. Now the block stops that source for the run, and requests are paced and capped."""
     now = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
     page = httpx.Response(403, text="<html>405</html>", headers={"content-type": "text/html"},
-                          request=httpx.Request("GET", index_bars.CSI_URL))
+                          request=httpx.Request("GET", index_bars.CNI_URL))
     for answer in (page, httpx.Response(200, text="<html></html>", headers={"content-type": "text/html"},
-                                        request=httpx.Request("GET", index_bars.CSI_URL))):
+                                        request=httpx.Request("GET", index_bars.CNI_URL))):
         with pytest.raises(LedgerError) as refused:
-            index_bars.get(SimpleNamespace(get=lambda url, params: answer), index_bars.CSI_URL, {}, sleep=pytest.fail)
+            index_bars.get(SimpleNamespace(get=lambda url, params: answer), index_bars.CNI_URL, {}, sleep=pytest.fail)
         assert refused.value.code == "history_source_blocked"
 
     asked = []
@@ -235,9 +228,9 @@ def test_a_publisher_that_blocks_the_address_is_not_asked_again_this_run():
     rows = [{"trade_date": date(2026, 12, 11), "source": "cnindex"}]
     result = index_bars.run(store, {}, now, {"baostock_index": lambda *a: [], "csindex": csindex,
                                              "cnindex": lambda *a: rows})
-    assert len(asked) == 1 and result["stopped_sources"] == {"csindex": "history_source_blocked"}
+    assert not asked and not result["stopped_sources"]
     assert set(result["failed"]) == {"CSI.930955", "CSI.932000"}
-    assert set(result["failed"].values()) == {"history_source_blocked"}
+    assert set(result["failed"].values()) == {"index_mapping_required"}
     assert [w["symbol"] for w in result["written"]] == ["SH.000852"]  # another source still serves it
 
 
@@ -249,7 +242,7 @@ def test_publishers_are_paced_capped_and_the_most_used_indices_go_first():
         clock[0] += seconds
 
     client = SimpleNamespace(get=lambda url, params: clock.__setitem__(0, clock[0] + 0.5))
-    paced = index_bars.Paced(client, "中证", 3.0, 2, sleep=sleep, clock=lambda: clock[0])
+    paced = index_bars.Paced(client, "国证", 3.0, 2, sleep=sleep, clock=lambda: clock[0])
     paced.get("u", {}), paced.get("u", {})
     assert pauses == [3.0]
     with pytest.raises(LedgerError) as spent:
@@ -258,22 +251,22 @@ def test_publishers_are_paced_capped_and_the_most_used_indices_go_first():
 
     asked = []
 
-    def csindex(security, *a):
+    def cnindex(security, *a):
         asked.append(security)
         if len(asked) > 2:
             raise LedgerError("history_source_deferred", "上限")
-        return [{"trade_date": date(2026, 12, 11), "source": "csindex"}]
+        return [{"trade_date": date(2026, 12, 11), "source": "cnindex"}]
 
     store = Store(["2026-12-10", "2026-12-11"])
-    store.rows["CSI.000002"] = {"2026-12-10"}
-    store.directory = lambda: ({"CSI.000001": {"name": "冷门", "tracking_etfs": []},
-                                "CSI.000002": {"name": "已有", "tracking_etfs": []},
-                                "CSI.000003": {"name": "热门", "tracking_etfs": ["SH.510001", "SH.510002"]},
-                                "CSI.000004": {"name": "一只", "tracking_etfs": ["SH.510003"]}}, {})
+    store.rows["CNI.980002"] = {"2026-12-10"}
+    store.directory = lambda: ({"CNI.980001": {"name": "冷门", "tracking_etfs": []},
+                                "CNI.980002": {"name": "已有", "tracking_etfs": []},
+                                "CNI.980003": {"name": "热门", "tracking_etfs": ["SH.510001", "SH.510002"]},
+                                "CNI.980004": {"name": "一只", "tracking_etfs": ["SH.510003"]}}, {})
     now = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
-    result = index_bars.run(store, {}, now, {"csindex": csindex})
-    assert asked == ["CSI.000002", "CSI.000003", "CSI.000004"]
-    assert result["deferred"] == ["CSI.000004", "CSI.000001"] and not result["failed"] and not result["complete"]
+    result = index_bars.run(store, {}, now, {"cnindex": cnindex})
+    assert asked == ["CNI.980002", "CNI.980003", "CNI.980004"]
+    assert result["deferred"] == ["CNI.980004", "CNI.980001"] and not result["failed"] and not result["complete"]
     assert index_bars.summary(result, now)["deferred"] == 2
 
 
@@ -393,6 +386,28 @@ def test_market_bars_tool_is_granted_with_market_read(ledger):
     data = Data(config={"providers": {}}, providers={}, catalog=ledger.store.catalog)
     market = Market(data, Intraday([]), history=IndexHistory())
     reader = Business(ledger, agent("market_read", name="A"), KEY, market)
-    assert code(lambda: reader.call("market_bars", {"securities": ["SH.000300"], "start": "2026-12-01",
-                                                     "period": "1m"})) == "invalid_input"
+    market.intraday = build().intraday
+    market.history = build().history
+    result = reader.call("market_bars", {"securities": ["SH.000300"], "start": "2026-12-11", "period": "1m"})
+    assert result["securities"][0]["kind"] == "index" and result["period"] == "1m"
     assert code(lambda: reader.call("market_bars", {"securities": ["159915"], "start": "12/01"})) == "invalid_input"
+
+
+def test_only_history_reads_allow_known_archived_instruments():
+    history = IndexHistory()
+    def known(symbols):
+        history.calls.append(symbols)
+        return [s for s in symbols if s in ('SH.581000', 'SH.600647')]
+    history.known_instruments = known
+    market = Market(Data(config={'providers': {}}, providers={}, catalog=Catalog()), Intraday([]), history=history)
+    assert market.history_symbols(['000001', 'SH.581000', 'sh.600647', 'SH.000001']) == [
+        'SZ.000001', 'SH.581000', 'SH.600647', 'SH.000001']
+    assert history.calls == [['SH.581000', 'SH.600647']]
+    for query in ('SH.599999', '581000', 'BJ.920001'):
+        with pytest.raises(LedgerError) as exc:
+            market.history_symbols([query])
+        assert exc.value.code == 'not_found'
+    with pytest.raises(LedgerError):
+        market.tradable(['SH.581000'])
+    with pytest.raises(LedgerError):
+        market.realtime(['SH.600647'])

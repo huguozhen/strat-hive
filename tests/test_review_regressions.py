@@ -129,20 +129,20 @@ def level(day_, source="baostock_index"):
 
 
 def test_6_incremental_index_sync_falls_back_and_reports_gaps():
-    # SZ.399986 came from CSI before: CSI goes first again rather than an empty BaoStock answer.
-    assert index_bars.source_order("SZ.399986", "csindex") == ["csindex", "baostock_index", "cnindex"]
-    assert index_bars.source_order("CSI.931151", None) == ["csindex"]
+    # An old publisher result must never reactivate the retired source.
+    assert index_bars.source_order("SZ.399986", "csindex") == ["baostock_index", "galaxy", "cnindex"]
+    assert index_bars.source_order("CSI.931151", None) == []
     expected = ["2026-12-14", "2026-12-15"]
     fetchers = {"baostock_index": lambda *a: [],
-                "csindex": lambda *a: [level("2026-12-14", "csindex")],
+                "galaxy": lambda *a: [level("2026-12-14", "galaxy")],
                 "cnindex": lambda *a: pytest.fail("not reached")}
     rows, errors = index_bars.fetch_levels("SZ.399986", "2026-12-14", "2026-12-15", expected,
-                                           ["baostock_index", "csindex", "cnindex"], fetchers, None)
-    assert [r["source"] for r in rows] == ["csindex"]
+                                           ["baostock_index", "csindex", "galaxy", "cnindex"], fetchers, None)
+    assert [r["source"] for r in rows] == ["galaxy"]
     assert [(e["source"], e["code"]) for e in errors] == [("baostock_index", "history_source_empty")]
-    empty = {"baostock_index": lambda *a: [], "csindex": lambda *a: [], "cnindex": lambda *a: []}
+    empty = {"baostock_index": lambda *a: [], "galaxy": lambda *a: [], "cnindex": lambda *a: []}
     rows, errors = index_bars.fetch_levels("SZ.399986", "2026-12-14", "2026-12-15", expected,
-                                           ["baostock_index", "csindex", "cnindex"], empty, None)
+                                           ["baostock_index", "csindex", "galaxy", "cnindex"], empty, None)
     assert rows == [] and {e["code"] for e in errors} == {"history_source_empty"} and len(errors) == 3
 
 

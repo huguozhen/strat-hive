@@ -51,6 +51,7 @@ def every_http_tool(clock, account, strategy):
     calls = [
         ("security_lookup", {"query": "159915"}),
         ("data_capabilities", {}),
+        ("history_quality", {}),
         ("market_snapshot", {"securities": ["159915"], "depth": 1}),
         ("intraday_bars", {"securities": ["159915"], "last": 2}),
         ("history_bars", {"securities": ["159915"], "start": "2026-12-01", "end": "2026-12-02"}),
@@ -86,7 +87,7 @@ def every_http_tool(clock, account, strategy):
         ("instruction_transition", {"instruction_id": 1, "action": "reject", "expected_revision": 3,
                                     "request_id": "i-4", "reason": "策略无权拒绝"}),
     ]
-    assert {tool for tool, _ in calls} == access.HTTP_TOOLS
+    assert {tool for tool, _ in calls} == access.HTTP_TOOLS - access.HTTP_ONLY
     return calls
 
 
@@ -186,3 +187,37 @@ def test_rate_limit_applies_to_http_with_a_retryable_error(service):
     assert codes == [200, 200, 429]
     body = httpx.post(f"{base}/api/v2/tools/data_capabilities", json={}, headers=auth).json()
     assert body["error"]["code"] == "rate_limited" and body["error"]["retryable"] is True
+
+
+def test_only_history_operator_can_preview_over_http(service):
+    _, url = service
+    base = url.removesuffix('/mcp')
+    token = access.grant(access.load(), 'repairs', ['market_read', 'history_repair'])
+    other = access.grant(access.load(), 'viewer', ['market_read'])
+    with pytest.raises(LedgerError):
+        access.grant(access.load(), 'wrong', ['history_repair', 'account_write'])
+    names = {t['name'] for t in httpx.get(base + '/api/v2/tools',
+        headers={'Authorization': 'Bearer ' + token}).json()['tools']}
+    assert access.HTTP_ONLY - {'history_route_change'} <= names and 'history_quality' in names
+    assert 'history_route_change' not in names
+    admin = access.grant(access.load(), 'routing', ['market_read','history_route'])
+    with pytest.raises(LedgerError):
+        access.grant(access.load(), 'mixed', ['history_route','account_write'])
+    change = [('history_route_change',dict(dataset='daily',kind='stock',mode='legacy',
+                                           start='2026-12-17',expected_revision=0))]
+    assert http_calls(base, token, change)[0]['error']['code']=='forbidden'
+    assert http_calls(base, admin, change)[0]['error']['code']=='history_backend_unavailable'
+    assert mcp_calls(url, admin, change)[0]['error']['code']=='forbidden'
+    extend = [('history_extend_preview',dict(period='1d',securities=['SH.600519'],start='2023-12-14',end='2023-12-18'))]
+    assert http_calls(base, other, extend)[0]['error']['code']=='forbidden'
+    assert mcp_calls(url, token, extend)[0]['error']['code']=='forbidden'
+    assert http_calls(base, token, extend)[0]['error']['code']=='history_backend_unavailable'
+    research = [('history_directory', {'session_date': '2026-12-01'}), ('history_minutes', {})]
+    assert all(r['error']['code'] == 'forbidden' for r in mcp_calls(url, other, research))
+    assert all(r['error']['code'] == 'history_backend_unavailable' for r in http_calls(base, other, research))
+    review = [('market_close_review', {'session_date': '2026-12-01', 'securities': ['SH.600519']})]
+    assert mcp_calls(url, other, review)[0]['error']['code'] == 'forbidden'
+    assert http_calls(base, other, review)[0]['error']['code'] == 'source_unavailable'
+    attempt = [('history_repair_preview', {'scope': 'daily'})]
+    assert mcp_calls(url, token, attempt)[0]['error']['code'] == 'forbidden'
+    assert http_calls(base, other, attempt)[0]['error']['code'] == 'forbidden'

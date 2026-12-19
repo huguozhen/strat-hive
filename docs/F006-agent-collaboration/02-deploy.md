@@ -102,3 +102,30 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 | 构建 | Python 回归、Node 钩子测试、四套 Skill 校验、Debian 包内资源检查 |
 
 完整流程在隔离环境验证。正式部署前仍须按目标账户、机器人、监控频率演练。未在真实账本上执行任何指令。中台由 Agent 理解反馈、程序核验本人确认。卡片仅测试内部事件接口，未启用飞书按钮或自动下单。计划由 OpenClaw Cron 运行，同一任务由调度器管理，不承诺跨机器同时运行时只执行一次。外部经理必须自行停止旧计划。
+
+<a id="data-agent"></a>
+
+## 可选的数据中台 Agent
+
+在已接通主助理、指令中台和飞书的个人 Hub 执行。先准备单独的 Data Git 克隆和 GitHub 推送权限，核对主助理模型认证、机器人建群权限、本人白名单。备份 OpenClaw 配置与各工作区 AGENTS.md。下列命令从包含[接入模块](../../src/strathive/coordination/data_agent.py)的项目根目录执行，默认克隆路径为 `~/.local/share/strathive-data-agent/workspace`。
+
+```bash
+skill="$PWD/skills/strathive-data-agent/SKILL.md"
+uv run --locked python -m strathive.coordination.data_agent plan --skill "$skill"
+uv run --locked python -m strathive.coordination.data_agent install --skill "$skill"
+uv run --locked python -m strathive.coordination.data_agent session
+```
+
+plan 不建群。install 首次建私有群并绑定，后续按 `~/.config/strathive-bridge/data.group` 复用。标记为 pending 时先核实建群结果，避免重复邀请。session 在网关加载后登记群会话。核查绑定、模型认证、有效工具、允许的消息方向与网关健康。新版本 Bridge 在绑定和解除策略时更新协作路由。
+
+试用机仍运行 rc11 的 Bridge，现有策略已接入。新增或解除托管策略、重装该旧版 Bridge 后，使用以下独立入口重同步。先检查配置差异和回退点，确认已有群标记有效。无需重启账本服务。
+
+```bash
+admin="$HOME/.local/share/strathive-data-agent/admin"
+python_bin=/opt/strathive/python/bin/python3.14
+"$python_bin" -IB "$admin/data_agent.py" plan --skill "$admin/SKILL.md"
+"$python_bin" -IB "$admin/data_agent.py" install --skill "$admin/SKILL.md"
+strathive-data-agent --check
+```
+
+权限和版本回退见[第四轮运维记录](../F001-data-service/第四轮实施与运维.md#4c-维护与发布)。

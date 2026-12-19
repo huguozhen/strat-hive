@@ -1,6 +1,6 @@
 # 脚本监控
 
-需要持续监控时，可写一个脚本，通过 HTTP 接口轮询。它与 MCP 是同一套工具：参数、结果、授权和错误码完全一致，只是不需要 MCP 会话。
+需要持续监控时，可写一个脚本，通过 HTTP 接口轮询。共用工具沿用 MCP 的参数、结果和错误码。按日期查询历史在市清单用 `history_directory`，查看分钟登记缺口用 `history_minutes`，查收盘判定历史用 `market_close_review`。这三项仅开放给 HTTP。
 
 ## 规则
 
@@ -11,7 +11,7 @@
 - 盘口约 3 秒一帧，轮询间隔取 3 秒左右即可，更快没有收益。每个 Agent 每分钟最多调用 600 次（运维可调整），MCP 与 HTTP 合计，超出返回 `rate_limited`。
 - 增量读取：
   - 盘口：把上次结果的 `seq` 和 `epoch` 作为 `changed_since`、`epoch` 传回，只返回有新帧或不可用的证券，其余列在 `unchanged`。`resync` 为 true 说明服务重启过，本次已返回全部证券。同一帧可能重复出现，按证券比较 `seq` 去重。
-  - 分钟：把上次结果的 `next_after` 作为 `after` 传回，只返回此后收完的 K 线。每只证券各自保存 `next_after`、各自调用；不要把多只证券合成一个位置，否则尚无 K 线的证券会漏掉首根。用已处理的 `interval_end` 集合去重，不要只记最大值：遇到缺口时游标停在缺口前，之后的 K 线会再次返回，晚到的那根补回时可能排在已处理的 K 线之后。回源失败时游标不越过任何缺口。新交易日照传昨天的值即可，会从开盘返回。晚到超过两分钟的缺口会在 `coverage.missing_starts` 报告一次后越过。
+  - 每只证券各自保存 `next_after`、`revision`、`epoch`。下次把 `next_after` 作为 `after`，其余两项原样传回。用区间结束时刻合并 `bars` 与 `revisions`，保留较新修订。发生 `resync` 时重建该证券当日结果。检查 `pending_starts` 和 `overlap_from`，游标越过的旧缺口仍可能被补回。修订仅用于重算，禁止自动重发交易指令。
 - 错误体是 `{"error": {"code", "message", "retryable"}}`。`retryable` 为 true（`busy`、`rate_limited`）时退避重试；其余错误不要重试，应报告。`stale`、`unavailable` 的盘口不当作实时价，只能引用 `last_observation` 及其时间。
 
 ## Python 范例
@@ -44,7 +44,8 @@ book = call("market_snapshot", securities=securities)
 seq, epoch = book["seq"], book["epoch"]
 opening = time.strftime("%Y-%m-%dT09:00:00+08:00")
 after = {s: opening for s in securities}  # 每只证券各自的续读位置，首轮从当日开盘读起
-seen = {s: set() for s in securities}     # 每只证券已处理的 interval_end
+seen = {s: {} for s in securities}
+position = {s: {} for s in securities}
 while True:
     book = call("market_snapshot", securities=securities, changed_since=seq, epoch=epoch)
     seq, epoch = book["seq"], book["epoch"]
@@ -54,11 +55,17 @@ while True:
         frame = row["snapshot"]
         ...  # 用 frame["last"]、frame["bids"]、frame["as_of"] 做判断
     for security in securities:
-        row = call("intraday_bars", securities=[security], after=after[security])["results"][0]
-        for bar in row["bars"]:
-            if bar["interval_end"] not in seen[security]:  # 晚到的 K 线可能排在已处理的之后，不能只比最大值
-                seen[security].add(bar["interval_end"])
-                ...  # 新收的一根 K 线
+        result = call("intraday_bars", securities=[security], after=after[security], **position[security])
+        row = result["results"][0]
+        if result["resync"]:
+            seen[security].clear()
+            after[security] = opening
+        for bar in row["bars"] + row["revisions"]:
+            key = bar["interval_end"]
+            if bar["revision"] > seen[security].get(key, -1):
+                seen[security][key] = bar["revision"]
+                ...  # 更新该区间，新行情与历史修订分开处理
+        position[security] = {k: result[k] for k in ("revision", "epoch")}
         after[security] = row["next_after"] or after[security]  # 还没有 K 线时保留原位置
     time.sleep(3)
 ```

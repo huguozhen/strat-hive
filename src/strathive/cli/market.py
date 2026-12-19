@@ -1,5 +1,6 @@
 """Data source administration and read-only market diagnostics; no ledger required."""
 import typer
+from strathive.market_spi import configured
 from strathive.data.service import Data, configuration
 from strathive import settings
 from strathive.core.rules import require
@@ -13,11 +14,11 @@ def install(app, output):
 
     @data.command('status')
     def status():
-        output(Data().status())
+        output(configured().status())
 
     @data.command('doctor')
     def doctor(online: bool = False):
-        service = Data()
+        service = configured()
         result = service.status()
         if online:
             result['calendar'] = service.calendar('SH')[-5:]
@@ -35,6 +36,6 @@ def install(app, output):
 
     @data.command('quote')
     def quote(security: list[str] = typer.Option(...), refresh: bool = False, offline: bool = False):
-        service = Data()
+        service = configured()
         symbols = [service.instruments(s)['symbol'] for s in security]
         output(service.quotes(symbols, refresh, offline))

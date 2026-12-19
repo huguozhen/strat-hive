@@ -103,6 +103,9 @@ def _desk_tools(oc):
     tools = oc.get("agents", {}).get("entries", {}).get("instruction", {}).get("tools", {})
     allowed = set(tools.get("alsoAllow", []))
     expected = set(desk_tools())
+    entries = oc.get("agents", {}).get("entries", {})
+    if "data" in entries and tools.get("agentToAgent", {}).get("send") == ["data"]:
+        expected.add("sessions_send")
     if allowed != expected or tools.get("profile") != "minimal":
         return False, dict(missing=sorted(expected - allowed), unexpected=sorted(allowed - expected),
                            fix="重新运行 strathive-bridge install，重启 OpenClaw Gateway")

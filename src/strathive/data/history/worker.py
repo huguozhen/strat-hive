@@ -16,6 +16,14 @@ from .bars import (NUMBERS, adjusted, aggregate, coverage, day, normalize, numbe
 from . import COMMIT
 from .bundle import RECEIPT
 from .sync import space, sync, writable, writer
+from .directory import last_session_bound
+from strathive.data.indices import is_index
+
+
+def placeholder(row):
+    return (row.get('source') == 'tdx_protocol'
+            and number(row['volume']) == number(row['amount']) == 0
+            and len({number(row[k]) for k in ('open', 'high', 'low', 'close')}) == 1)
 
 
 def verify_version():
@@ -124,6 +132,10 @@ class Backend:
             'symbol': 'VARCHAR', 'trade_date': 'DATE', 'state': 'VARCHAR', 'source': 'VARCHAR',
             'evidence_ref': 'VARCHAR', 'detail': 'VARCHAR', 'fetched_at': 'TIMESTAMPTZ', 'data_version': 'VARCHAR'},
             key=('symbol', 'trade_date', 'source'), time='trade_date', partition='year'))
+        specs.append(DatasetSpec('instrument_versions', columns={
+            'symbol': 'VARCHAR', 'observed_on': 'DATE', 'name': 'VARCHAR', 'prev_symbol': 'VARCHAR',
+            'source': 'VARCHAR', 'data_version': 'VARCHAR', 'fetched_at': 'TIMESTAMPTZ'},
+            key=('symbol', 'observed_on'), time='observed_on', partition='year'))
         registry = Registry(specs)
         budgets = {'memory_limit': config['memory_limit'], 'threads': config['threads']}
         class LocalLake(Lake):
@@ -150,6 +162,10 @@ class Backend:
         with writer(self.root, wait=True) if lock else nullcontext():
             self.put('trading_calendar', normalize_with_source(calendar, 'exchange_calendar', dataset='trading_calendar'))
         if explicit:
+            from strathive.data.indices import is_index
+            explicit = [s for s in explicit if not is_index(symbol(s))]
+            if not explicit:
+                return
             # Explicit scope can be sampled without downloading the entire current directory.
             from cnequity.domain.symbols import is_etf_symbol
             existing = set(self.lake.load('instruments')['symbol'].to_list())
@@ -177,8 +193,21 @@ class Backend:
         scope = self.root / 'current-symbols.json'
         active = instruments
         if lock:
-            active = instruments.filter(self.pl.col('delist_date').is_null() | (self.pl.col('delist_date') >= now.date()))
+            active = instruments.filter(
+                self.pl.col('delist_date').is_null() | (self.pl.col('delist_date') > now.date())
+                | ((self.pl.col('delist_date') == now.date()) & (self.pl.col('source') != 'baostock')))
         with writer(self.root, wait=True) if lock else nullcontext():
+            from .directory import observations
+            previous = self.lake.load('instruments')
+            # A live feed must not erase previously verified removals or reactivate them.
+            retired = {r['symbol'] for r in previous.iter_rows(named=True)
+                       if r['delist_date'] and r['source'] in ('exchange_notice', 'baostock')
+                       and r['delist_date'] <= now.date()}
+            if retired:
+                instruments = instruments.filter(~self.pl.col('symbol').is_in(sorted(retired)))
+                active = active.filter(~self.pl.col('symbol').is_in(sorted(retired)))
+            observations(self, previous)
+            observations(self, instruments)
             self.put('etf_profiles', profiles)
             self.put('instruments', instruments)
             temporary = scope.with_suffix('.tmp')
@@ -207,47 +236,83 @@ class Backend:
         require(scope.is_file(), '当前证券清单尚未初始化。', 'history_reference_failed')
         return json.loads(scope.read_text())
 
-    def daily_universe(self, session):
+    def daily_spans(self):
         active = set(self.universe())
-        scope = {}
-        for row in self.lake.load('instruments', columns=('symbol', 'asset_type', 'list_date', 'delist_date')).iter_rows(named=True):
+        columns = ('symbol', 'asset_type', 'list_date', 'delist_date', 'source')
+        for row in self.lake.load('instruments', columns=columns).iter_rows(named=True):
             if row['asset_type'] not in ('stock', 'etf') or not row['symbol'].endswith(('.SH', '.SZ')):
                 continue
             security = symbol(row['symbol'])
-            first, last = row['list_date'], row['delist_date']
-            date = day(session)
-            if (security in active or first and last) and (not first or first <= date) and (not last or date <= last):
-                scope[security] = row['asset_type']
-        return scope
+            first, last = row['list_date'], last_session_bound(row)
+            if security in active or first and last:
+                yield security, row['asset_type'], first, last
+
+    def daily_universe(self, session):
+        date = day(session)
+        return {s: kind for s, kind, first, last in self.daily_spans()
+                if (not first or first <= date) and (not last or date <= last)}
+
+    def repair_eligible(self, item):
+        if not hasattr(self, '_repair_spans'):
+            self._repair_spans = {s: (kind, a, b) for s, kind, a, b in self.daily_spans()}
+        kind, first, last = self._repair_spans.get(item['symbol'], (None, None, None))
+        date = day(item['start'])
+        return kind == item['kind'] and (not first or first <= date) and (not last or date <= last)
+
+    def repair_cells(self, gaps):
+        """Read only the requested keys from a single snapshot. Keep existing exemption rules."""
+        if not gaps:
+            return
+        dates = [g['session_date'] for g in gaps]
+        codes = sorted({g['symbol'] for g in gaps})
+        with self.reader() as reader:
+            rows = reader.read('daily_bars', codes, min(dates), max(dates))
+            keys = {(g['symbol'], g['session_date']) for g in gaps}
+            existing = {}
+            for row in rows.iter_rows(named=True):
+                key = symbol(row['symbol']), str(row['trade_date'])
+                if key in keys:
+                    existing[key] = row
+            excuses = self._exemptions(reader, {k for k in keys if k not in existing or placeholder(existing[k])})
+        for gap in gaps:
+            key = gap['symbol'], gap['session_date']
+            yield gap, existing.get(key), excuses.get(key)
 
     def daily_coverage(self, securities, session):
-        from .evidence import EXCUSED, classify, valid_reference
-
         if not securities:
             return {}, {}
         with self.reader() as reader:
             bars = {symbol(row['symbol']): row for row in
                     reader.read('daily_bars', sorted(securities), session, session).iter_rows(named=True)}
-            targets = securities - bars.keys()
-            if not targets:
-                return bars, {}
-            observations = defaultdict(list)
-            for row in reader.read('session_evidence', sorted(targets), session, session).iter_rows(named=True):
-                if row['state'] in (EXCUSED | {'traded'}) and valid_reference(self.root, row):
-                    observations[symbol(row['symbol'])].append(row)
-            traded = set()
-            minute = observations.keys()
-            if minute:
-                traded = {symbol(row[0]) for row in reader.read(
-                    'minute_bars', sorted(minute), session, session, ('symbol', 'volume', 'amount')
-                ).iter_rows() if number(row[1])>0 or number(row[2])>0}
-            excused = {}
-            for security, evidence in observations.items():
-                verdict = classify([session], evidence, traded=[session] if security in traded else [],
-                                   is_fund=self.is_fund(security))[session]
-                if verdict['not_expected']:
-                    excused[security] = verdict['state']
-            return bars, excused
+            targets = {(s, session) for s in securities if s not in bars or placeholder(bars[s])}
+            return bars, {s: reason for (s, _), reason in self._exemptions(reader, targets).items()}
+
+    def _exemptions(self, reader, targets):
+        """Read evidence once per window. Minute trades can veto an exemption, never establish one."""
+        from .evidence import EXCUSED, classify, valid_reference
+
+        if not targets:
+            return {}
+        securities = sorted({s for s, _ in targets})
+        dates = [d for _, d in targets]
+        observations = defaultdict(list)
+        frame = reader.read('session_evidence', securities, min(dates), max(dates))
+        for row in frame.iter_rows(named=True):
+            key = symbol(row['symbol']), str(row['trade_date'])
+            if key in targets and row['state'] in (EXCUSED | {'traded'}) and valid_reference(self.root, row):
+                observations[key].append(row)
+        candidates = defaultdict(dict)
+        for (security, session), evidence in observations.items():
+            verdict = classify([session], evidence, is_fund=self.is_fund(security))[session]
+            if verdict['not_expected']:
+                candidates[session][security] = verdict['state']
+        excused = {}
+        for session, codes in candidates.items():
+            minute = reader.read('minute_bars', sorted(codes), session, session, ('symbol', 'volume', 'amount'))
+            traded = {symbol(s) for s, v, a in minute.iter_rows() if number(v) > 0 or number(a) > 0}
+            for security in codes.keys() - traded:
+                excused[security, session] = codes[security]
+        return excused
 
     def record_bulk_halts(self, securities, session, raw, now):
         from .evidence import archive
@@ -289,7 +354,7 @@ class Backend:
             return set(), {}
         with self.reader() as reader:
             bars = {symbol(row[0]) for row in reader.read('daily_bars', names, session, session, ('symbol',)).iter_rows()}
-            minutes = sorted(set(self.config.get('minute_symbols', [])))
+            minutes = sorted(s for s in set(self.config.get('minute_symbols', [])) if not is_index(s))
             if minutes:
                 bars.update(symbol(row[0]) for row in reader.read('minute_bars', minutes, session, session, ('symbol',)).iter_rows())
             factors = {(symbol(row['symbol']), str(row['trade_date'])): row for row in reader.read(
@@ -335,8 +400,9 @@ class Backend:
         return str(rows[0]['list_date']) if rows and rows[0].get('list_date') else None
 
     def expected_sessions(self, security, start, end, snapshot=None):
-        listed = self.listing(security, snapshot)
-        return [d for d in self.sessions(start, end) if listed is None or d >= listed]
+        with self.reader(snapshot) as reader:
+            first, last = self.lifetime_on(reader, [security]).get(symbol(security), ('', '9999'))
+            return [d for d in self.sessions(start, end) if first <= d <= last]
 
     def is_fund(self, security):
         from cnequity.domain.symbols import is_etf_symbol
@@ -344,8 +410,8 @@ class Backend:
 
     def session_info(self, security, start, end, snapshot=None, *, traded=(), checked_datasets=()):
         with self.reader(snapshot) as reader:
-            listed = self.listed_on(reader, [security]).get(symbol(security))
-            sessions = [d for d in self.sessions(start, end) if listed is None or d >= listed]
+            first, last = self.lifetime_on(reader, [security]).get(symbol(security), ('', '9999'))
+            sessions = [d for d in self.sessions(start, end) if first <= d <= last]
             return self._session_info(reader, security, start, end, sessions, traded, checked_datasets)
 
     def _session_info(self, reader, security, start, end, sessions, traded, checked_datasets):
@@ -369,7 +435,7 @@ class Backend:
 
     def collect_evidence(self, security, sessions, *, refresh=False, lock=False):
         from .evidence import Collector
-        if not sessions or not self.config.get('evidence_enabled', True):
+        if is_index(security) or not sessions or not self.config.get('evidence_enabled', True):
             return []
         if not hasattr(self, '_evidence_collector'):
             self._evidence_collector = Collector(self)
@@ -396,9 +462,11 @@ class Backend:
 
     def lifetime_on(self, reader, securities):
         spans = {}
-        for row in reader.read('instruments', securities, columns=('symbol', 'list_date', 'delist_date')).iter_rows(named=True):
+        columns = ('symbol', 'list_date', 'delist_date', 'source', 'asset_type')
+        for row in reader.read('instruments', securities, columns=columns).iter_rows(named=True):
+            last = last_session_bound(row)
             spans.setdefault(symbol(row['symbol']), (str(row['list_date']) if row['list_date'] else '',
-                                                     str(row['delist_date']) if row['delist_date'] else '9999'))
+                                                     str(last) if last else '9999'))
         return spans
 
     def put(self, dataset, frame, *, message=None):
@@ -462,13 +530,27 @@ class Backend:
         from cnequity.adapters.tdx_protocol.client import fetch_daily_bars, fetch_minute_bars, normalize_with_source
         security, start, end = vendor_symbol(task['symbol']), day(task['start']), day(task['end'])
         dataset = task['dataset']
+        if dataset == 'minute_bars' and is_index(task['symbol']):
+            from .minutes import supplement
+            return supplement(self, task, self.pl.DataFrame())
         if dataset == 'daily_bars':
             frame = fetch_daily_bars([security], start, end, backfill=True, config=self.native)
         elif dataset == 'minute_bars':
             # Do not clamp an older request and then claim the requested window is covered.
-            frame, failed = fetch_minute_bars([security], start, end, frequency='1m', backfill=True,
-                                            config=self.native, require_complete=False, workers=1)
-            require(not failed or frame.height > 0, '分钟源返回失败。', 'history_source_failed')
+            fallback = getattr(self, 'gateway', None) and task['symbol'] in self.config.get('minute_symbols', [])
+            def load_tdx():
+                frame, failed = fetch_minute_bars([security], start, end, frequency='1m', backfill=True,
+                                                config=self.native, require_complete=False, workers=1)
+                require(not failed or frame.height > 0, '分钟源返回失败。', 'history_source_failed')
+                if not frame.height:
+                    return frame
+                from strathive.data.minutes import unit
+                return normalize_with_source(frame, 'tdx_protocol', dataset=dataset).with_columns(
+                    self.pl.lit(unit(task['symbol'])).alias('volume_unit'))
+            if fallback:
+                from .minutes import supplement
+                return supplement(self, task, self.pl.DataFrame(), load_tdx=load_tdx)
+            return load_tdx()
         else:
             from cnequity.adapters.sina.adj_factors import fetch_adj_factor_series
             import httpx
@@ -536,8 +618,8 @@ class Backend:
         dataset, security = task['dataset'], task['symbol']
         start, end = task['start'], task['end']
         with self.reader() as reader:
-            listed = self.listed_on(reader, [security]).get(symbol(security))
-            sessions = [d for d in self.sessions(start, end) if listed is None or d >= listed]
+            first, last = self.lifetime_on(reader, [security]).get(symbol(security), ('', '9999'))
+            sessions = [d for d in self.sessions(start, end) if first <= d <= last]
             local = reader.one(dataset, security, start, end)
             candidate, traded = self._review_inputs(dataset, local, sessions)
             if not candidate or not self.config.get('evidence_enabled', True):
@@ -568,7 +650,8 @@ class Backend:
             gap['reason'] = {'traded': 'missing_bar', 'conflict': 'conflicting_evidence'}.get(state, 'source_absence_unconfirmed')
             gap['evidence'] = info[gap['session_date']]['evidence']
         return {'revision': reader.snapshot, 'gaps': gaps, 'not_expected': [r for r in info.values() if r['not_expected']],
-                'evidence_failures': failures, 'source_window_trading_days': 95 if dataset == 'minute_bars' else None}
+                'evidence_failures': failures, 'source_error': task.get('source_error'),
+                'source_window_trading_days': 95 if dataset == 'minute_bars' and not is_index(task['symbol']) else None}
 
     def publish_many(self, pairs):
         """One snapshot per dataset/batch, with failed symbols tracked independently."""
@@ -577,7 +660,7 @@ class Backend:
         results, valid, calendars = {}, [], {}
         try:
             with self.reader() as reader:
-                listed = self.listed_on(reader, [task['symbol'] for task, _ in pairs])
+                listed = self.lifetime_on(reader, [task['symbol'] for task, _ in pairs])
         except Exception as exc:
             return {task['id']: exc for task, _ in pairs}
         for task, frame in pairs:
@@ -585,8 +668,8 @@ class Backend:
                 bounds = task['start'], task['end']
                 if bounds not in calendars:
                     calendars[bounds] = self.sessions(*bounds)
-                first = listed.get(symbol(task['symbol']))
-                sessions = [d for d in calendars[bounds] if first is None or d >= first]
+                first, last = listed.get(symbol(task['symbol']), ('', '9999'))
+                sessions = [d for d in calendars[bounds] if first <= d <= last]
                 self.validate(task, frame, sessions=sessions)
                 valid.append((task, frame, sessions))
             except Exception as exc:
@@ -689,7 +772,8 @@ class Backend:
         from strathive.data.indices import is_index
         from . import index_bars
         indices = [s for s in request['symbols'] if is_index(symbol(s))]
-        require(not indices or base == '1d', '指数历史仅有日线及其周、月、季聚合。')
+        if base == '1m':
+            indices = []  # exchange index minutes share the regular grid
         index_first = {}
         if indices:
             for row in reader.read(index_bars.DATASET, indices, columns=('symbol', 'trade_date')).group_by('symbol').agg(
@@ -722,13 +806,18 @@ class Backend:
                             require(count <= 10000, '结果超过 10000 根，请指定 --output 导出完整文件。', 'history_export_required')
                             all_rows.append(row)
                     continue
-                rows = [normalize(r, base, snapshot) for r in reader.one(dataset, security, start, end).to_dicts()]
-                traded = {r['session_date'] for r in rows if number(r['volume']) > 0 or number(r['amount']) > 0}
                 first, last = lifetimes.get(symbol(security), ('', '9999'))
+                # Keep legacy out-of-lifetime observations in storage for audit only.
+                rows = [normalize(r, base, snapshot) for r in reader.one(dataset, security, start, end).to_dicts()
+                        if first <= str(r['trade_date']) <= last]
+                traded = {r['session_date'] for r in rows if number(r['volume']) > 0 or number(r['amount']) > 0}
                 applicable = [d for d in aggregate_sessions if first <= d <= last]
                 info = self._session_info(reader, security, *bounds, applicable, traded,
                                           (dataset,) if bounds == (start, end) else ())
                 excused = {d for d, r in info.items() if r['not_expected']}
+                if base == '1d':
+                    # Unconfirmed placeholders remain gaps. Only evidence can excuse the date.
+                    rows = [r for r in rows if not placeholder(r)]
                 expected_sessions = [d for d in sessions if first <= d <= last and d not in excused]
                 gaps = coverage(rows, expected_sessions, base)
                 for gap in gaps:
@@ -736,7 +825,7 @@ class Backend:
                     gap['reason'] = {'traded': 'missing_bar', 'conflict': 'conflicting_evidence'}.get(state, 'source_absence_unconfirmed')
                     gap['evidence'] = info[gap['session_date']]['evidence']
                 factor_missing, factor_metadata = [], None
-                if adjustment != 'none':
+                if adjustment != 'none' and not is_index(security):
                     factors = reader.one('adj_factors', security).sort('trade_date').to_dicts()
                     anchor = factors[-1]['factor'] if factors else None
                     factor_metadata = {'snapshot': snapshot, 'anchor_date': str(factors[-1]['trade_date']) if factors else None,
@@ -746,11 +835,22 @@ class Backend:
                 applicable = [d for d in applicable if d not in excused]
                 bars = aggregate(rows, period, applicable, optional_sessions=excused)
                 period_covered = (period not in ('1w', '1mo', '1q') or set(applicable) <= {r['session_date'] for r in rows})
-                summaries[security] = {'gaps': gaps, 'missing_factors': factor_missing,
+                segments = []
+                for row in rows:
+                    identity = (row['source'],row.get('volume_unit'))
+                    if not segments or (segments[-1]['source'],segments[-1]['volume_unit']) != identity:
+                        segments.append(dict(source=identity[0],volume_unit=identity[1],start=row['interval_start']))
+                    segments[-1]['end'] = row['interval_end']
+                summaries[security] = {'source_segments': segments, 'gaps': gaps, 'missing_factors': factor_missing,
                                        'factors': factor_metadata, 'listed_on': first or None,
+                                       'listing_end_inclusive': last if last != '9999' else None,
+                                       'outside_listing': [d for d in sessions if not first <= d <= last],
                                        'not_expected_sessions': len(sessions) - len(expected_sessions),
                                        'not_expected': [r for d, r in info.items() if start <= d <= end and r['not_expected']],
                                        'complete': not gaps and not factor_missing and period_covered and all(r['complete'] for r in bars)}
+                if is_index(security):
+                    summaries[security].update(kind='index', adjustment_note='index_levels_not_adjusted'
+                                               if adjustment != 'none' else None)
                 # Exhausting retries is operational metadata, never proof of a suspension.
                 summaries[security]['gap_retry_state'] = self.gap_retry_state(dataset, security, start, end)
                 for row in bars:
@@ -904,6 +1004,31 @@ def execute(request):
             backend = Backend(config, create=True)
         return {**version, 'root': config['root'], 'snapshot': backend.lake.snapshot()}
     backend = Backend(config)
+    backend.gateway = request.get('gateway')
+    if action == 'extend_preview':
+        from .extension import preview
+        return preview(backend,datetime.now(timezone.utc),**request['request'])
+    if action in ('migration_status', 'migration_change'):
+        from . import migration
+        if action == 'migration_status':
+            return migration.status(backend.root, **request['request'])
+        return migration.change(backend, datetime.now(timezone.utc), **request['request'])
+    if action == 'minute_report':
+        from .minutes import report
+        return report(backend, **request['request'])
+    if action in ('repair_preview', 'repair_apply', 'index_sample'):
+        from . import repair, galaxy
+        now = datetime.now(timezone.utc)
+        args = request['request']
+        if action == 'repair_preview':
+            return repair.preview(backend, now, **args)
+        if action == 'repair_apply':
+            return repair.apply(backend, request.get('gateway'), **args)
+        from .daily import Daily
+        end = Daily(backend, now).last_session()
+        sessions = backend.sessions(str(day(end) - timedelta(days=120)), end)
+        require(len(sessions) >= 60, '本地日历不足 60 个交易日。', 'history_calendar_gap')
+        return galaxy.sample(request.get('gateway'), args.get('securities'), sessions)
     if action == 'validate':
         return {'initialized': True, 'snapshot': backend.lake.snapshot()}
     if action in ('report', 'gaps', 'retry_cell', 'fill_cell'):
@@ -927,7 +1052,15 @@ def execute(request):
         return backend.query(request)
     if action == 'index_sync':
         from .index_bars import sync as index_sync
-        return index_sync(backend, request.get('request', {}), datetime.now(timezone.utc))
+        return index_sync(backend, {**request.get('request', {}), 'gateway': request.get('gateway')},
+                          datetime.now(timezone.utc))
+    if action == 'directory':
+        from .directory import asof
+        return asof(backend, **request['request'])
+    if action == 'known_instruments':
+        with backend.reader() as reader:
+            rows = reader.read('instruments', request['symbols'], columns=('symbol', 'asset_type'))
+            return sorted({symbol(s) for s, kind in rows.iter_rows() if kind in ('stock', 'etf')})
     if action == 'index_list':
         from .index_bars import listing
         return listing(backend)

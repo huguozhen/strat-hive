@@ -17,7 +17,13 @@ WORKER = Path(__file__).with_name("worker.py")
 
 def request(source, action, connection=None, *, python=None, timeout=115, previous_stocks=(), symbols=(), session_date=None):
     from .gateway import OPERATIONS, forward, ownership
-    if source == 'galaxy' and action in OPERATIONS:
+    if source == 'galaxy' and action != 'load':
+        from strathive.schedule import SERVICE, unit_directory
+        require(action in OPERATIONS, '不支持的银河操作。')
+        # Registered nodes never fall back to an independent login during a restart.
+        if (unit_directory() / f'{SERVICE}.service').is_file():
+            return forward(connection, action, timeout=timeout, previous_stocks=list(previous_stocks),
+                           symbols=list(symbols), session_date=session_date)
         with ownership(connection) as owned:
             if not owned:
                 return forward(connection, action, timeout=timeout, previous_stocks=list(previous_stocks),

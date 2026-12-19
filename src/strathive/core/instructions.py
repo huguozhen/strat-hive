@@ -6,13 +6,28 @@ from decimal import Decimal
 from . import events
 from .requests import recoverable_write
 from .rules import decimal, quantity, require, timestamp
-from .strategies import check_revision, state_at, version_at
+from .strategies import check_revision, method_digest, state_at, version_at
 
 OPEN = {"pending", "executing"}
 # Actions which end an instruction; a fill after one of them is outside its authority.
 TERMINAL = {"reject", "cancel", "complete", "auto_complete"}
 STATUS = {"reject": "rejected", "cancel": "cancelled", "complete": "completed", "auto_complete": "completed"}
 TERM_KEYS = {"quantity_min", "quantity_max", "price_min", "price_max", "valid_from", "valid_until"}
+
+
+def decision_evidence(evidence, now):
+    """Optional, versioned point-in-time inputs, stored atomically with the immutable revision."""
+    require(evidence is None or isinstance(evidence, dict), "evidence must be an object")
+    if not evidence or "data_v1" not in evidence:
+        return evidence or {}
+    inputs = evidence["data_v1"]
+    require(isinstance(inputs, list) and 0 < len(inputs) <= 100, "data_v1 needs 1-100 inputs")
+    for item in inputs:
+        require(isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k].strip()
+                for k in ("source", "key", "version", "available_at")) and "value" in item,
+                "expected source, key, version, available_at and value")
+        require(timestamp(item["available_at"]) <= timestamp(now), "decision input not available yet")
+    return {**evidence, "data_v1_sha256": method_digest(inputs)}
 
 
 def instruction_terms(terms):
@@ -185,7 +200,7 @@ class InstructionUseCases:
     @staticmethod
     def _new_instruction_revision(tx, strategy, instruction, revision, terms, now, reason, source, evidence):
         require(isinstance(source, str) and source.strip() and isinstance(reason, str), "invalid instruction source or reason")
-        require(evidence is None or isinstance(evidence, dict), "evidence must be an object")
+        evidence = decision_evidence(evidence, now)
         version = version_at(tx, strategy, now)
         return tx.add("instruction_revision", instruction_id=instruction["id"], number=revision, terms=terms,
                       decision_version_id=version["id"] if version else None, created_at=now, reason=reason,

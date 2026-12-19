@@ -153,12 +153,27 @@ def main():
             assert catalog.cleanup_old_files(grace_hours=0) > 0
         assert backend.query(request)['rows'][0]['close'] == '3.14'
         assert backend.query(request)['row_count'] == 2, 'snapshot expiry must keep the full latest history'
+        backend.config['pause_gb'] = 10  # Restore the fixture threshold after simulating disk pressure.
+        # Neither an observation before listing nor an unconfirmed flat TDX
+        # row may become a research price, including in derived periods.
+        backend.put('instruments', stock.with_columns(pl.lit(date(2026,11,24)).alias('list_date')))
+        empty = stock_frame.with_columns(pl.lit('tdx_protocol').alias('source'),
+                      pl.lit(0).alias('volume'), pl.lit('0').alias('amount'),
+                      *(pl.lit('1').alias(k) for k in ('open','high','low','close')))
+        backend.put('daily_bars', empty)
+        for period in ('1d','1w'):
+            result = backend.query({**request, 'symbols':['SZ.000001'], 'period':period})
+            assert not result['rows'] and not result['complete']
+            detail = result['coverage']['SZ.000001']
+            assert detail['outside_listing'] == ['2026-11-23']
+            assert [r['session_date'] for r in detail['gaps']] == ['2026-11-24']
+        assert backend.load('daily_bars','SZ.000001').height == 2
         print(json.dumps({**version, 'checks': ['current_directory_union', 'batched_publication', 'decimal_storage', 'idempotent_upsert', 'raw_query', 'strict_adjustment',
               'adjust_before_aggregation', 'minute_gaps', 'complete_export', 'retained_revision', 'vendor_daily_units',
               'unchanged_fetch_no_snapshot', 'factor_refresh_bounds', 'factor_waits_for_base', 'leased_snapshot_retention',
               'low_space_cleanup', 'old_file_cleanup', 'latest_history_after_cleanup',
               'typed_null_reference_refresh', 'nullable_date_corrections', 'invalid_populated_date_rejected',
-              'bounded_sync_after_reference_refresh'],
+              'bounded_sync_after_reference_refresh', 'pre_listing_and_unconfirmed_placeholders'],
               'fixture': 'synthetic_offline_only', 'snapshots': backend.lake.snapshot()}, ensure_ascii=False))
 
 

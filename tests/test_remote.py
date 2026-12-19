@@ -321,7 +321,8 @@ def test_market_identity_over_mcp(service):
                 return names, book
 
     names, book = asyncio.run(session())
-    assert names == access.GRANTS["market_read"]
+    assert names == access.GRANTS["market_read"] - access.HTTP_ONLY
+    assert not names & {"history_minutes", "history_directory"}
     result = book.structuredContent["result"]["results"][0]
     assert not book.isError and result["snapshot"]["bids"][0] == {"price": "4.037", "volume": 82500}
 

@@ -4,6 +4,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import sqlite3
 from typing import Any
 
 import anyio
@@ -17,6 +18,8 @@ from starlette.responses import FileResponse, JSONResponse
 from strathive.core.rules import LedgerError, require
 
 from . import access
+from .data_proxy import Proxy
+from strathive.market_spi import Loopback
 from .business import Business
 from .exports import Exports
 from .market import MARKET_TOOLS, Market
@@ -107,12 +110,14 @@ class BusinessMCP(FastMCP):
     async def list_tools(self):
         principal = principal_of(self._mcp_server.request_context.request)
         offered = principal.tools if self.ledger else principal.tools & MARKET_TOOLS
+        offered -= access.HTTP_ONLY
         return [tool for tool in await super().list_tools() if tool.name in offered]
 
     async def call_tool(self, name, arguments):
         """Grant and argument checks answer in the service's error shape, ahead of the SDK's own validation."""
         principal = principal_of(self._mcp_server.request_context.request)
         try:
+            require(name not in access.HTTP_ONLY, 'use the HTTP API for this data operation', 'forbidden')
             Business(self.app, principal, self.registry.key, self.market, ledger=self.ledger).check(name, arguments)
         except LedgerError as exc:
             log.info("tool=%s agent=%s outcome=%s", name, principal.name, exc.code)
@@ -253,10 +258,12 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
         try:
             require(principal is not None and "history_export" in principal.tools,
                     "history_export is not granted to this agent", "forbidden")
+            if isinstance(market, Proxy):
+                return await market.download(principal.name, request.path_params["export_id"])
             require(market is not None and market.exports is not None, "exports are not available", "not_found")
             path, meta = market.exports.file(principal.name, request.path_params["export_id"])
         except LedgerError as exc:
-            status = {"forbidden": 403, "not_found": 404, "not_ready": 409}.get(exc.code, 400)
+            status = {"source_unavailable": 503, "forbidden": 403, "not_found": 404, "not_ready": 409}.get(exc.code, 400)
             return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=status)
         media = "text/csv" if meta["format"] == "csv" else "application/x-ndjson"
         return FileResponse(path, media_type=media, filename=f"strathive-history-{meta['export_id']}.{meta['format']}",
@@ -284,6 +291,37 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
             return http_error(exc)
         return JSONResponse({"tools": server.http_tools(principal)})
 
+    async def read_arguments(request):
+        declared = request.headers.get("content-length")
+        require(declared is None or (declared.isdigit() and int(declared) <= MAX_BODY),
+                "request body is limited to 1 MiB", "request_too_large")
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            require(size <= MAX_BODY, "request body is limited to 1 MiB", "request_too_large")
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        try:
+            arguments = json.loads(body or b"{}")
+        except ValueError:
+            raise LedgerError("invalid_input", "body must be a JSON object of arguments") from None
+        require(isinstance(arguments, dict), "body must be a JSON object of arguments")
+        return arguments
+
+    @server.custom_route("/data/v1/{name}", methods=["POST"])
+    async def product(request: Request):
+        try:
+            principal = program_request(request)
+            require("market_read" in principal.grants, "market_read required", "forbidden")
+            require(isinstance(market, Proxy), "Data unavailable", "source_unavailable")
+            server.take_rate(principal)
+            arguments = await read_arguments(request)
+            result = await anyio.to_thread.run_sync(market.product, principal.name,
+                request.path_params["name"], arguments, limiter=server.market_slots)
+            return JSONResponse({"result": result})
+        except LedgerError as exc:
+            return http_error(exc)
+
     @server.custom_route("/api/v2/tools/{name}", methods=["POST"])
     async def http_call(request: Request):
         name = request.path_params["name"]
@@ -296,20 +334,7 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
             # Rate first, then the body, counted as it streams: an oversized or chunked body never sits whole
             # in memory beside the ledger and market work of the same process.
             server.take_rate(principal)
-            declared = request.headers.get("content-length")
-            require(declared is None or (declared.isdigit() and int(declared) <= MAX_BODY),
-                    "request body is limited to 1 MiB", "request_too_large")
-            chunks, size = [], 0
-            async for chunk in request.stream():
-                size += len(chunk)
-                require(size <= MAX_BODY, "request body is limited to 1 MiB", "request_too_large")
-                chunks.append(chunk)
-            body = b"".join(chunks)
-            try:
-                arguments = json.loads(body or b"{}")
-            except ValueError:
-                raise LedgerError("invalid_input", "body must be a JSON object of arguments") from None
-            require(isinstance(arguments, dict), "body must be a JSON object of arguments")
+            arguments = await read_arguments(request)
             result = await server.run(principal, name, arguments, protocol="http", rated=True)
         except LedgerError as exc:
             return http_error(exc)
@@ -331,6 +356,8 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
 
 def market_status(market):
     """Collector demand, cache size, source calls and session health; never credentials."""
+    if isinstance(market, Proxy):
+        return market.status()
     view = {"collector": market.collector.status(), "source_stats": dict(market.intraday.stats),
             "sources": {}}
     for adapter in market.intraday.adapters:
@@ -366,6 +393,16 @@ def market_service(data, limits=None):
         watches = WatchRegistry(settings.data_dir() / "intraday" / "watch.sqlite3",
                                 per_agent=limits.get("per_agent", 100), capacity=limits.get("capacity"))
         history = data.providers.get("cnequity")  # present only when configured and enabled
+        if adapters:
+            from strathive.data.intraday.settlement import CloseBook
+            registered = getattr(history, 'config', {}).get('minute_symbols', [])
+            try:
+                book = CloseBook(settings.data_dir() / "intraday" / "review.sqlite3", registered,
+                                 limits.get("close_symbols", ()))
+            except (OSError, sqlite3.Error):
+                log.exception("Close review and persistent replay unavailable")
+            else:
+                intraday.close_book = intraday.cache.tape = book
         exports = Exports(settings.data_dir() / "remote" / "exports")
         return Market(data, intraday, watches, Collector(intraday, watches), history, exports)
     except BaseException:
@@ -407,7 +444,7 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
             sock.close()
         raise LedgerError("address_unavailable", f"cannot listen on {host}:{port}: {exc.strerror}") from None
     with running(app.store if ledger else None, [f"{h}:{p}" for h, p in addresses]) as record:
-        market = market_service(app.data, access.load().get("market"))
+        market = Proxy(app.data) if isinstance(app.data, Loopback) else market_service(app.data, access.load().get("market"))
         notifier = None
         valuations = None
         try:
@@ -418,7 +455,8 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
                 valuations = ValuationWorker(app)
             asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
                                 networks=allowed, record=record, ledger=ledger, notifier=notifier)
-            market.collector.start()
+            if not isinstance(market, Proxy):
+                market.collector.start()
             if notifier is not None:
                 notifier.start()
                 valuations.start()
@@ -428,6 +466,9 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
         finally:
             if valuations is not None:
                 valuations.stop()
-            market.collector.stop()
+            if isinstance(market, Proxy):
+                market.data.http.close()
+            else:
+                market.collector.stop()
             if notifier is not None:
                 notifier.stop()

@@ -22,9 +22,9 @@ def sdk():
 def disconnect(ad, config):
     """A failed logout must not hide a usable result or the original failure."""
     try:
-        ad.logout(config["username"])
+        return ad.logout(config["username"]) is not False
     except Exception:
-        pass
+        return False
 
 
 def connect(config):

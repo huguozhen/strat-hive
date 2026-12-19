@@ -63,7 +63,8 @@ class Exports:
                     "format": query["format"], "created_at": now.isoformat(), "expires_at": (now + KEEP).isoformat()}
             self.running[export_id] = meta
             self._write_meta(meta)
-        threading.Thread(target=self._run, args=(meta, produce), name=f"export-{export_id}", daemon=True).start()
+        # Keep the admission receipt stable even when the worker finishes before start() returns.
+        threading.Thread(target=self._run, args=(meta.copy(), produce), name=f"export-{export_id}", daemon=True).start()
         return self.view(meta)
 
     def _run(self, meta, produce):

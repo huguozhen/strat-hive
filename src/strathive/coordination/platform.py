@@ -294,7 +294,19 @@ class Platform:
         add(policy.setdefault("allow", []), "main")
         self._route(cfg, "instruction", desk)
         ownership(cfg)
+        self._connect_data(cfg)
         return cfg
+
+    def _connect_data(self, cfg, *, write=False):
+        marker = self.root / "data.group"
+        if not marker.is_file() or "data" not in cfg["agents"]["entries"]:
+            return
+        from .data_agent import connect, directions, routes
+        if routes(cfg).get("data") != marker.read_text().strip():
+            return
+        connect(cfg)
+        if write:
+            directions(cfg, self.feishu.owner)
 
     def _desk_backup(self, entry):
         for path in sorted((self.root / "backups").glob("openclaw-*.json"), reverse=True):
@@ -334,6 +346,7 @@ class Platform:
         # The minimal profile has no filesystem tool to open SKILL.md.
         skill = desk_path / "skills" / "strathive-instruction" / "SKILL.md"
         atomic(desk_path / "AGENTS.md", skill.read_text().split("---", 2)[-1].strip() + "\n")
+        self._connect_data(cfg, write=True)
         if result["changes"]:
             result["backup"] = str(self.backup(original))
         self._write(original, cfg)
@@ -413,6 +426,7 @@ class Platform:
         add(cfg["tools"]["agentToAgent"]["allow"], agent)
         add(entries["main"]["tools"]["agentToAgent"]["send"], agent)
         ownership(cfg)
+        self._connect_data(cfg, write=True)
         self._write(original, cfg)
 
     def detach(self, agent, chat):
@@ -437,6 +451,12 @@ class Platform:
         # The agent keeps its workspace and history; it just stops reaching the ledger.
         tools = entries[agent].setdefault("tools", {})
         tools["alsoAllow"] = [t for t in tools.get("alsoAllow", []) if t != "strathive_call"]
+        send = tools.get("agentToAgent", {}).get("send", [])
+        if (self.root / "data.group").is_file() and "data" in send:
+            from .data_agent import note
+            send.remove("data")
+            note(self.root / "workspaces" / agent / "AGENTS.md", None)
+        self._connect_data(cfg, write=True)
         self._write(original, cfg)
 
     def account(self):
