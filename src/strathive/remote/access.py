@@ -32,7 +32,7 @@ GRANTS = {
     "trade_change": frozenset({"trade_correct_preview", "trade_correct", "trade_void_preview", "trade_void"}),
     "account_read": frozenset({"account_query", "pending_fill_query", "reconciliation_query",
                                "reconciliation_compare"}),
-    "account_write": frozenset({"account_update", "account_cash_flow", "strategy_start", "strategy_close",
+    "account_write": frozenset({"account_update", "account_cash_flow", "strategy_cash_flow", "strategy_start", "strategy_close",
                                 "strategy_liquidate", "strategy_monitoring_configure", "reconciliation_record", "valuation_complete"}),
     "strategy_edit": frozenset({"strategy_update"}),
     # Opening accounts and filing new strategies are deployment decisions: the assistant files a strategy, its strategy

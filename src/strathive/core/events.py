@@ -10,7 +10,7 @@ from .rules import SHANGHAI, require
 # Events the instruction desk is told about by default: the ones which need the person to act or to stop acting.
 PUSHED = frozenset({"instruction.submitted", "instruction.revised", "instruction.cancelled", "instruction.expiring",
                     "instruction.expired", "instruction.suspended", "instruction.resumed"})
-NAMES = PUSHED | {"instruction.rejected", "instruction.filled", "instruction.fill_changed", "instruction.completed",
+NAMES = PUSHED | {"strategy.cash_flow", "instruction.rejected", "instruction.filled", "instruction.fill_changed", "instruction.completed",
                   "instruction.noted"}
 TITLES = {"instruction.submitted": "新指令", "instruction.revised": "指令已修改", "instruction.cancelled": "指令已撤回",
           "instruction.expiring": "指令即将到期", "instruction.expired": "指令已到期",

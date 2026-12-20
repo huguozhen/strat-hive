@@ -5,7 +5,7 @@ import sqlite3
 
 from strathive.core.rules import require
 
-CURRENT = "1000"
+CURRENT = "1001"
 CONVERTIBLE = "0007"
 OLDER = {"0001", "0002", "0003", "0004", "0005", "0006"}
 COUNTED = ("account", "strategy", "run", "trade", "instruction", "event_log", "notification_cursor")
@@ -14,6 +14,8 @@ COUNTED = ("account", "strategy", "run", "trade", "instruction", "event_log", "n
 def _format(revision, tables):
     if not tables:
         return "empty", "选择或新建账本：strathive setup。"
+    if revision == "1000":
+        return "strategy", "停写后运行 db init，自动备份并升级到 1001。"
     if revision == CURRENT:
         return "strategy", "已是单策略账本，无需转换。"
     if revision == CONVERTIBLE:

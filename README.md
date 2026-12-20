@@ -116,6 +116,13 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive-manager/references/mcp.md) 和 [结构化参数](skills/strathive-manager/references/inputs.md)。
 
+## 运行中的策略
+
+- 助理按本人决定调用 `strategy_cash_flow`，在同一账户的未分配现金与策略间调拨。仅运行中和暂停中的策略可调。调资流水在 `strategy_query` 的 `assets.cash_flows` 查看。账户总现金不变，真实账户入金、出金仍用 `account_cash_flow`。
+- 投资经理通过 `strategy_fee_query` 查看绑定账户的股票和 ETF 费率，也可传证券、方向、数量和价格试算。最低佣金和通用税费沿用 Core 估算规则，券商实际费用以回单为准。
+- `strategy_performance` 以期末资产减期初资产再扣除中途净流入计算盈亏。发生调资时，每次调资前估值、调资后重设下一段基数，按各段增长倍数连乘计算时间加权收益率。10 万涨到 11 万，追加 5 万后再涨至 17.6 万，累计盈利 2.6 万，收益率 21%。缺少中间估值时仍可计算金额盈亏，收益率留空。抽空后重新投入按段展示。计量方法参考 [CFA Institute GIPS 手册](https://www.gipsstandards.org/standards/gips-standards-for-firms/gips-standards-handbook-for-firms/)。
+- 托管投资经理可以指定模型、预期运行时和显示名，见[安装指南](skills/strathive-admin/references/install.md#新聘托管经理或更换模型)。已有经理继续使用原 ID 和会话。
+
 ## 运维 CLI
 
 运维 CLI 在服务机上运行，返回 JSON，不经过 MCP，服务停止时也能使用。默认使用向导选定的账本，全局 `--db PATH` 可以指定单次操作的账本。
@@ -152,7 +159,9 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 ## 升级与回滚
 
-单策略账本格式为 1000，新版不直接打开旧账本。升级时，用旧版停服、停写并备份，然后安装新版。用 `strathive db inspect --file 备份` 识别格式：0.4.x 账本（0007）先用 `db convert-strategies --dry-run` 预演，再转换到新文件。更早的账本先用 v0.4.3 安装包在隔离目录里升级副本。格式无法识别时停止切换。
+单策略账本格式为 1001。格式 1000 停服备份后，用新版执行 `strathive db init`，自动生成升级前备份并更新格式标记，核对 `db inspect --summary` 后再启用服务。旧版无法识别调资流水，升级后有新增写入时切勿直接换回旧库。
+
+升级时，用旧版停服、停写并备份，然后安装新版。用 `strathive db inspect --file 备份` 识别格式：0.4.x 账本（0007）先用 `db convert-strategies --dry-run` 预演，再转换到新文件。更早的账本先用 v0.4.3 安装包在隔离目录里升级副本。格式无法识别时停止切换。
 
 ```sh
 strathive db inspect --file old.sqlite3 --summary

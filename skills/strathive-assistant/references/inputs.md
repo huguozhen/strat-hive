@@ -54,3 +54,17 @@ position,,SH.600000,100,10.25
 建账和交接时，只需提供真实的数量、成本和生效时间，系统会自动取价并在结果中回显。盘前用上一已完成交易日的收盘价，盘后用当日收盘价；对应日历或价格不可用时显示待估值，不拿其他日期的价格代替。
 
 参考市值用 `valuation_query` 查询，可指定账户或策略，`offline=true` 时只读缓存。向用户说明价格日期、来源和降级情况。缺价时总资产为空不代表资产为零；开户或交接返回 `valuation_warning` 表示记账成功，向用户说明缺价标的、估值日期、已知错误和收益暂不可用，不要重复记账。服务启动时及之后每轮结束 15 分钟后会尝试回补，用 `strategy_query` 查看最新状态。`valuation_complete` 按原生效日期补齐空缺市值；已采用的价格不会因补齐或行情刷新而改变。
+
+## 策略调资
+
+对 active 或 paused 策略，助理用 strategy_cash_flow 提交以下参数，allocate 从同账户未分配余额追加，release 抽回现金。金额为正数，最多两位小数。按服务当前时间生效，核对券商挂单和待认领成交后操作，不能自动卖出或绕过未结买单。示例中的修订号取自 strategy_query 的 identity.revision。
+
+```json
+{"strategy_id":5,"kind":"allocate","amount":"2000.00","expected_revision":3,"reason":"本人追加预算","request_id":"fund-5-01"}
+```
+
+缺价时先查回执的 flow.missing。记账已成功就不要重提，可用 valuation_complete 尝试补价。
+
+## 调资与收益
+
+strategy_query 的 assets.cash_flows 提供本策略调资流水。用 event_feed 按游标订阅 strategy.cash_flow 后重新查询余额。交易成本由 strategy_fee_query 提供。strategy_performance 的 net_cash_flow 只统计中途净流入，profit 已剔除该部分。return_basis 为 time_weighted 时按每笔调资切段计算收益率。missing_cash_flow_valuation 表示中间缺价，capital_restarted 表示全部抽回后重新投入，此时按 return_periods 的 series 分段解读，不要把缺失收益率报成零。

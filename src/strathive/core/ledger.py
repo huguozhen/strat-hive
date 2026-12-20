@@ -5,7 +5,8 @@ from datetime import date, datetime
 from decimal import Decimal, localcontext
 
 from .requests import recoverable_write
-from .instructions import InstructionUseCases, trade_identity
+from . import events
+from .instructions import OPEN, InstructionUseCases, trade_identity
 from .trade_facts import TradeFactUseCases
 from .monitoring import MonitoringUseCases
 from .replay import rebuild
@@ -302,6 +303,39 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
             self._touch_account(tx, account_id)
             rebuild(tx, account_id)
             return {**event, "amount": money_text(amount)}
+
+    def _strategy_cash_flow(self, tx, strategy_id, kind, amount, reason, expected_revision,
+                            *, at, prices, ledger_revision):
+        strategy = tx.get("strategy", strategy_id)
+        check_revision(strategy, expected_revision)
+        require(strategy["status"] in {"active", "paused"} and strategy["started_at"] <= at,
+                "only active or paused strategies can adjust cash", "ledger_conflict")
+        require(kind in {"allocate", "release"}, "unknown strategy cash operation")
+        amount = money(amount, "cash amount", positive=True)
+        reason = name(reason, "funding reason")
+        account = tx.get("account", strategy["account_id"])
+        require(account["ledger_revision"] == ledger_revision, "ledger changed during pricing", "busy")
+        require(all(e["effective_at"] <= at for e in tx.find("ledger_event", account_id=account["id"])),
+                "cannot adjust cash with future ledger events", "ledger_conflict")
+        if kind == "release":
+            for order in tx.find("instruction", strategy_id=strategy_id, side="buy", status=sorted(OPEN | {"suspended"})):
+                view = self._instruction_view(tx, order, at)
+                require(view["status"] == "expired" or not view["remaining_quantity"],
+                        f"check outstanding buy instruction {order['id']} before releasing cash", "ledger_conflict")
+            pending = tx.find("trade_fact", account_id=account["id"], resolved_trade_id=None)
+            require(not any(f["candidate_strategy_id"] in (None, strategy_id) for f in pending),
+                    "resolve outstanding fills before releasing cash", "ledger_conflict")
+        details = dict(prices=prices, recorded_at=self.now(), actor=self.actor, reason=reason)
+        event = self._event(tx, account["id"], kind, at, amount, strategy_id, details)
+        updated = tx.update("strategy", strategy_id, revision=strategy["revision"] + 1)
+        self._touch_account(tx, account["id"])
+        current = rebuild(tx, account["id"])["current"]
+        assets = current["strategies"][str(strategy_id)]
+        flow = next(f for f in assets["cash_flows"] if f["event_id"] == event["id"])
+        events.emit(tx, "strategy.cash_flow", strategy_id=strategy_id, at=at, source=self.actor,
+                    data={k: flow[k] for k in ("event_id", "kind", "amount", "cash_after", "reason")})
+        return dict(strategy_id=strategy_id, revision=updated["revision"], flow=flow,
+                    cash=assets["cash"], unallocated_cash=current["unallocated_cash"])
 
     def strategy_fees(self, strategy_id, *, security=None, side=None, count=None, price=None, effective_at=None):
         order = (security, side, count, price)

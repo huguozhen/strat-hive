@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 
-from .rules import Balance, money_text, require, to_cents, timestamp
+from .rules import Balance, money_text, position_values, require, to_cents, timestamp
 
 
 @dataclass
@@ -16,6 +16,26 @@ class StrategyAssets:
     opening_unpriced: list = field(default_factory=list)
     closing: dict | None = None
     legacy_funding: bool = False
+    flows: list = field(default_factory=list)
+
+    def fund(self, event, delta, strategies):
+        # Revalue at the event's exact place in replay, including earlier same-timestamp fills.
+        details = event["details"]
+        positions = self.balance.positions
+        marks = {k: v for k, v in details["prices"].items() if k in positions}
+        missing = sorted(positions.keys() - marks.keys())
+        value = self.balance.cash
+        for symbol, mark in marks.items():
+            counts = {sid: assets.balance.positions[symbol].quantity for sid, assets in strategies.items()
+                      if symbol in assets.balance.positions}
+            value += position_values(mark["price"], counts)[event["strategy_id"]]
+        self.balance.change_cash(delta)
+        self.flows.append(dict(event_id=event["id"], kind=event["kind"], effective_at=event["effective_at"],
+                               recorded_at=details["recorded_at"], actor=details["actor"], reason=details["reason"],
+                               amount=money_text(event["amount"]), cash_delta=money_text(delta),
+                               cash_after=money_text(self.balance.cash), prices=marks, missing=missing,
+                               value_before=None if missing else money_text(value),
+                               value_after=None if missing else money_text(value + delta)))
 
     def add_opening(self, symbol, quantity, basis, mark):
         self.balance.buy(symbol, quantity, basis)
@@ -30,7 +50,7 @@ class StrategyAssets:
                 "initial_capital": None if self.opening_unpriced or self.legacy_funding else
                 money_text(to_cents(self.opening_value) + self.initial_cash),
                 "opening_unpriced": sorted(self.opening_unpriced), "legacy_funding": self.legacy_funding,
-                "closing": self.closing}
+                "closing": self.closing, **({"cash_flows": self.flows} if self.flows else {})}
 
 
 def close(event, strategies, unallocated):
@@ -115,6 +135,12 @@ def _snapshot(tx, account_id, as_of):
                 strategy.initial_cash = delta
             else:
                 strategy.legacy_funding = True
+        elif kind in {"allocate", "release"}:
+            strategy = strategies[event["strategy_id"]]
+            require(strategy.closing is None, "funding cannot follow the close event", "ledger_conflict")
+            delta = amount if kind == "allocate" else -amount
+            unallocated.change_cash(-delta)
+            strategy.fund(event, delta, strategies)
         elif kind == "close":
             close(event, strategies, unallocated)
         elif kind == "trade":
@@ -131,5 +157,7 @@ def _snapshot(tx, account_id, as_of):
                 else:
                     balance.sell(symbol, count)
                     balance.change_cash(gross - fees)
+        else:
+            require(False, f"unsupported ledger event: {kind}", "ledger_conflict")
     return {**account_balance.snapshot(), "unallocated_cash": money_text(unallocated.cash),
                "strategies": {str(key): strategy.snapshot() for key, strategy in strategies.items()}}

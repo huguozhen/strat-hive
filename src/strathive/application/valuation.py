@@ -1,8 +1,8 @@
 """Consistent cent allocation for account and strategy valuations."""
 
-from decimal import Decimal, ROUND_FLOOR, localcontext
+from decimal import Decimal, localcontext
 
-from strathive.core.rules import to_cents
+from strathive.core.rules import position_values, to_cents
 
 
 def market_values(current, prices):
@@ -22,13 +22,6 @@ def market_values(current, prices):
             price = Decimal(prices[symbol]["price"])
             cents = to_cents(price * position["quantity"])
             total += cents
-            allocations = []
-            for key, quantity in quantities.get(symbol, ()):
-                raw = price * quantity * 100
-                floor = int(raw.to_integral_value(rounding=ROUND_FLOOR))
-                allocations.append((key, floor, raw - floor))
-            remainder = cents - sum(value for _, value, _ in allocations)
-            ranked = sorted(allocations, key=lambda row: (-row[2], int(row[0])))
-            for index, (key, floor, _) in enumerate(ranked):
-                strategies[key] += floor + (1 if index < remainder else 0)
+            for key, value in position_values(price, dict(quantities.get(symbol, ()))).items():
+                strategies[key] += value
         return total, strategies

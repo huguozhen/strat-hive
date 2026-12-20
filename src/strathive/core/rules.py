@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP, localcontext
 
 SHANGHAI = timezone(timedelta(hours=8))
 FEE_NAMES = ("commission", "stamp_duty", "transfer_fee")
@@ -45,6 +45,20 @@ def to_cents(number):
         cents = int((number * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
     require(abs(cents) <= MAX_INTEGER, "amount is out of range")
     return cents
+
+
+def position_values(price, quantities):
+    """Round a symbol once and allocate its cents to strategies by largest remainder."""
+    with localcontext() as ctx:
+        ctx.prec = 50
+        unit = Decimal(price)
+        total = to_cents(unit * sum(quantities.values()))
+        raw = {key: unit * count * 100 for key, count in quantities.items()}
+        cents = {key: int(v.to_integral_value(rounding=ROUND_FLOOR)) for key, v in raw.items()}
+        ranked = sorted(raw, key=lambda key: (cents[key] - raw[key], int(key)))
+        for key in ranked[:total - sum(cents.values())]:
+            cents[key] += 1
+        return cents
 
 
 def money(value, label, *, positive=False):

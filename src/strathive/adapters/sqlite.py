@@ -108,7 +108,7 @@ class SQLiteStore:
                 self.configure(connection)
                 connection.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
                 require(MigrationContext.configure(connection).get_current_revision() == self.head,
-                        "legacy ledger requires offline db convert-strategies", "migration_required")
+                        "check db inspect first; use db init for version 1000, convert-strategies for 0007", "migration_required")
                 yield Transaction(connection)
                 connection.commit()
         except OperationalError as exc:
@@ -147,10 +147,14 @@ class SQLiteStore:
         with self.engine.connect() as connection:
             self.configure(connection)
             previous = MigrationContext.configure(connection).get_current_revision()
+            backup = None
             if exists:
-                require(previous == self.head and set(metadata.tables) <= set(inspect(connection).get_table_names()),
+                require(previous in {self.head, "1000"} and set(metadata.tables) <= set(inspect(connection).get_table_names()),
                         "incompatible ledger; convert v0.4.3 with db convert-strategies", "invalid_ledger")
             connection.commit()
+            if previous == "1000" and previous != self.head:
+                backup = self.path.with_name(f"{self.path.name}.pre-1001-{time_ns()}.bak")
+                self._copy_database(self.path, backup, {"1000"})
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
             connection.commit()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -164,7 +168,7 @@ class SQLiteStore:
                 connection.rollback()
                 self.configure(connection)
                 self.migrations.attributes.pop("connection", None)
-            return None
+            return backup
 
     def backup(self, destination):
         require(self.path.is_file(), "initialize the ledger with db init", "not_initialized")

@@ -202,6 +202,9 @@ class Application(ReportUseCases, Ledger):
             'incoming_valuations': [e['details']['valuations'] for e in incoming]}
 
     def liquidation_plan(self, strategy_id):
+        return self.capital_plan(strategy_id)
+
+    def capital_plan(self, strategy_id):
         with self.store.transaction() as tx:
             strategy = tx.get("strategy", strategy_id)
             require(strategy["account_id"] is not None, "not started", "ledger_conflict")
@@ -215,6 +218,15 @@ class Application(ReportUseCases, Ledger):
         at = self.now()
         prices = self._current_prices(quotes, at)
         return dict(at=at, prices=prices, ledger_revision=account["ledger_revision"])
+
+    def strategy_cash_flow(self, strategy_id, kind, amount, reason, expected_revision, request_id=None):
+        inputs = dict(strategy_id=strategy_id, kind=kind, amount=amount, reason=reason,
+                      expected_revision=expected_revision)
+        previous = self._recover("strategy.cash_flow", inputs, request_id)
+        if previous is not None:
+            return previous
+        return recoverable_write(self.store, "strategy.cash_flow", self._strategy_cash_flow, request_id,
+                                 context=self.capital_plan(strategy_id), **inputs)
 
     def liquidate_strategy(self, strategy_id, expected_revision, reason, request_id=None):
         inputs = dict(strategy_id=strategy_id, expected_revision=expected_revision, reason=reason)
@@ -232,13 +244,19 @@ class Application(ReportUseCases, Ledger):
 
     def pending_valuations(self):
         # A handoff appears on both sides. Its successor owns the retry, even after closing.
-        pending = {int(key) for account in self.accounts()
-                   for key, strategy in account['current']['strategies'].items() if strategy['opening_unpriced']}
+        pending = set()
+        missing_marks = []
+        for account in self.accounts():
+            for key, strategy in account["current"]["strategies"].items():
+                if strategy["opening_unpriced"]:
+                    pending.add(int(key))
+                missing_marks.extend(dict(strategy_id=int(key), effective_at=f["effective_at"])
+                                     for f in strategy.get("cash_flows", []) if f["missing"])
         with self.store.transaction() as tx:
             exits = [event for event in tx.find("strategy_state_event", status="liquidating")
                      if exit_mark(tx, event["strategy_id"])["missing"]]
         now = datetime.fromisoformat(self.now())
-        for event in exits:
+        for event in exits + missing_marks:
             instant = datetime.fromisoformat(event["effective_at"])
             local = instant.astimezone(SHANGHAI)
             # Give the 15-minute worker two scans for late cached ticks. Only a
@@ -273,21 +291,25 @@ class Application(ReportUseCases, Ledger):
             if at and symbols:
                 grouped.setdefault(at, set()).update(symbols)
         prices = {at: self.boundary_quote(at, symbols)['prices'] for at, symbols in grouped.items()}
-        exit_prices = {}
-        if mark and mark["missing"]:
-            at = mark["effective_at"]
-            # A previous close is not evidence of the intraday exit value.
-            try:
-                instant = datetime.fromisoformat(at)
-                session = instant.astimezone(SHANGHAI).date().isoformat()
-                exit_prices = self.data.recent_prices(mark["missing"], at)["prices"]
-                missing = set(mark["missing"]) - exit_prices.keys()
-                if missing and instant.astimezone(SHANGHAI).hour >= 15 and self.data.boundary_date(at) == session:
-                    exit_prices.update(self._prices_for(sorted(missing), at, live=False, offline=False))
-            except LedgerError:
-                pass
+        flows = account["current"]["strategies"][str(strategy_id)].get("cash_flows", [])
+        flow_prices = {f["event_id"]: self._recover_mark(f) for f in flows if f["missing"]}
+        exit_prices = self._recover_mark(mark) if mark and mark["missing"] else {}
         return dict(strategy=strategy, account=account, opening=opening, boundaries=boundaries, prices=prices,
-                    exit_mark=mark, exit_prices=exit_prices)
+                    exit_mark=mark, exit_prices=exit_prices, flow_prices=flow_prices)
+
+    def _recover_mark(self, mark):
+        # Never substitute yesterday's close for an intraday valuation.
+        at = mark["effective_at"]
+        instant = datetime.fromisoformat(at).astimezone(SHANGHAI)
+        prices = {}
+        try:
+            prices = self.data.recent_prices(mark["missing"], at)["prices"]
+            missing = set(mark["missing"]) - prices.keys()
+            if missing and instant.hour >= 15 and self.data.boundary_date(at) == instant.date().isoformat():
+                prices.update(self._prices_for(sorted(missing), at, live=False, offline=False))
+        except LedgerError:
+            pass
+        return prices
 
     def _complete_boundaries(self, tx, plan):
         strategy, account, opening, boundaries, prices = (plan[k] for k in ('strategy', 'account', 'opening', 'boundaries', 'prices'))
@@ -299,6 +321,12 @@ class Application(ReportUseCases, Ledger):
                 save_exit(tx, {"id": mark["state_event_id"]}, mark, {**plan["exit_prices"], **mark["prices"]},
                           self.actor, self.now(), account["ledger_revision"])
         changed = False
+        for event_id, updates in plan["flow_prices"].items():
+            if updates:
+                details = tx.get("ledger_event", event_id)["details"]
+                details["prices"].update(updates)
+                tx.update("ledger_event", event_id, details=details)
+                changed = True
         for row in opening:
             price = prices.get(strategy['started_at'], {}).get(row['symbol'])
             if row['valuation_price'] is None and price:
