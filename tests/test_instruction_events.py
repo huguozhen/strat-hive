@@ -128,3 +128,45 @@ def test_notification_keeps_full_reason_in_ledger(ledger):
     assert data["reason"] == reason
     assert "\n\n买入 159915" in data["text"] and "…\n\n" in data["text"]
     assert reason not in data["text"]
+
+
+@pytest.mark.parametrize("sweep,count", [(False, 400), (True, 1600)])
+def test_expired_backfill_completes_once(ledger, sweep, count):
+    clock, account, strategy = setup_strategy(ledger)
+    ledger.record_trade(strategy, "159915", "buy", count, "3", clock.advance())
+    terms = dict(TERMS, valid_from=clock.at, quantity_min=count, quantity_max=count)
+    ident = ledger.submit_instruction(strategy, "159915", "sell", terms)["id"]
+    when = clock.advance()
+    clock.time = clock.time.replace(hour=15)
+    if sweep:
+        ledger.instruction_deadlines()
+    for _ in range(2):
+        trade = ledger.record_trade(strategy, "159915", "sell", count, "3", when,
+                                    instruction_id=ident, request_id="late-fill")
+    view = ledger.instructions(ident)
+    assert view["status"] == "completed" and not view["authorized"]
+    assert view["events"][-1]["action"] == "auto_complete"
+    assert names(ledger).count("instruction.completed") == 1
+    assert ledger.instruction_deadlines() == []
+    ledger.delete_trade(trade["id"], reason="回单误录")
+    assert ledger.instructions(ident)["completion_needs_review"]
+
+
+def test_manual_expiry_repair_and_runaway_fill(ledger):
+    clock, account, strategy = setup_strategy(ledger)
+    ident = ledger.submit_instruction(strategy, "159915", "buy", dict(TERMS, valid_from=clock.at))["id"]
+    when = clock.advance()
+    clock.time = clock.time.replace(hour=15)
+    ledger.record_trade(strategy, "159915", "buy", 1000, "3", TERMS["valid_until"], instruction_id=ident)
+    assert not ledger.instructions(ident)["can_complete_expired"]
+    with pytest.raises(LedgerError):
+        ledger.change_instruction(ident, "complete", reason="越界")
+    ledger.record_trade(strategy, "159915", "buy", 1000, "3", when, instruction_id=ident)
+    view = ledger.instructions(ident)
+    assert view["status"] == "expired" and view["can_complete_expired"]
+    before = ledger.accounts(account)["current"]
+    for _ in range(2):
+        result = ledger.change_instruction(ident, "complete", reason="核对回单", request_id="repair")
+        assert result["status"] == "completed"
+    assert before == ledger.accounts(account)["current"]
+    assert names(ledger).count("instruction.completed") == 1

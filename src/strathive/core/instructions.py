@@ -126,7 +126,11 @@ class InstructionUseCases:
         progress = ("overfilled" if total > terms["quantity_max"] else "within_target" if total >= terms["quantity_min"]
                     else "partial" if total else "none")
         completion_target = terms["quantity_max"] if action == "auto_complete" else terms["quantity_min"]
-        return {**instruction, "status": status, "revision_record": revision, "fills": evidence,
+        authorized_quantity = sum(f["quantity"] for f in evidence
+                                  if "execution_outside_authorization" not in f["deviations"])
+        return {**instruction, "authorized_quantity": authorized_quantity,
+                "can_complete_expired": status == "expired" and authorized_quantity >= terms["quantity_min"],
+                "status": status, "revision_record": revision, "fills": evidence,
                 "filled_quantity": total, "remaining_quantity": max(0, terms["quantity_max"] - total),
                 "progress": progress, "completion_needs_review": status == "completed" and total < completion_target,
                 "authorized": status in OPEN and self._authorized_at(tx, instruction, revision, strategy, now),
@@ -226,7 +230,10 @@ class InstructionUseCases:
             updated = tx.update("instruction", instruction_id, revision=instruction["revision"] + 1)
             self._emit_instruction(tx, updated, "instruction.noted", now, source, reason)
             return self._instruction_view(tx, updated, now)
-        require(status in OPEN or status == "suspended", "instruction is terminal", "ledger_conflict")
+        repair = action == "complete" and state["can_complete_expired"]
+        require(status in OPEN or status == "suspended" or repair, "instruction is terminal", "ledger_conflict")
+        if repair:
+            require(isinstance(reason, str) and reason.strip(), "expired completion requires a reason")
         if action == "revise":
             require(strategy["status"] in {"active", "paused", "liquidating"}, "instruction requires a started strategy", "ledger_conflict")
             terms = instruction_terms(terms)
@@ -247,7 +254,7 @@ class InstructionUseCases:
         else:
             # Not doing it is a reply to an untouched instruction; once part is filled, stop with complete or cancel.
             allowed = {"reject": {"pending"}, "cancel": OPEN | {"suspended"}, "complete": OPEN | {"suspended"}}
-            require(status in allowed.get(action, ()), "invalid instruction action", "ledger_conflict")
+            require(repair or status in allowed.get(action, ()), "invalid instruction action", "ledger_conflict")
             target = STATUS[action]
             if action == "complete":
                 require(state["filled_quantity"] >= revision["terms"]["quantity_min"], "quantity target has not been met")
@@ -282,9 +289,10 @@ class InstructionUseCases:
         view = self._instruction_view(tx, instruction, at)
         changes = {"revision": instruction["revision"] + 1}
         completed = False
-        if view["status"] in OPEN:
+        if view["status"] in OPEN or view["can_complete_expired"]:
             changes["status"] = view["status"]
-            if view["filled_quantity"] >= view["revision_record"]["terms"]["quantity_max"]:
+            count = view["authorized_quantity"] if view["status"] == "expired" else view["filled_quantity"]
+            if count >= view["revision_record"]["terms"]["quantity_max"]:
                 changes["status"] = "completed"
                 completed = True
                 self._instruction_event(tx, instruction, view["revision_record"], "auto_complete", at)
