@@ -91,6 +91,17 @@ class Business(MarketTools):
         with self.app.store.transaction() as tx:
             return self.principal.strategy(tx, strategy_id)
 
+    def strategy_fee_query(self, strategy_id: int, security: str | None = None,
+                           side: Literal['buy', 'sell'] | None = None, quantity: int | None = None,
+                           price: Amount | None = None, effective_at: str | None = None):
+        """Read Core's fee schedule for this strategy. Supply all four order fields for a single-fill estimate.
+        Uses current account commission even for historical dates. Actual receipts take precedence."""
+        self._strategy(strategy_id)
+        if security is not None:
+            self.app.prepare_references()
+        return self.app.strategy_fees(strategy_id, security=security, side=side, count=quantity,
+                                      price=price, effective_at=effective_at)
+
     def strategy_query(self, strategy_id: int | None = None,
                        view: Literal['detail', 'definition', 'activities', 'versions', 'monitoring', 'history'] = 'detail',
                        version: int | None = None, as_of: str | None = None, offline: bool = False):
@@ -366,6 +377,17 @@ class Business(MarketTools):
         return self._command('start_strategy', request_id, strategy_id=strategy_id, account_id=account_id,
                              cash=cash, effective_at=effective_at, expected_revision=expected_revision)
 
+    def strategy_cash_flow(self, strategy_id: int, kind: Literal["allocate", "release"], amount: Amount,
+                           reason: str, expected_revision: int, request_id: str):
+        """Move cash between an active or paused strategy and unallocated cash in its account now.
+        Confirm external orders before releasing. Never sells holdings or changes account total cash."""
+        self.principal.account(self._strategy(strategy_id)["account_id"])
+        args = dict(strategy_id=strategy_id, kind=kind, amount=amount, reason=reason,
+                    expected_revision=expected_revision)
+        return self._write("strategy.cash_flow", request_id, args,
+                           lambda app, tx, plan: app._strategy_cash_flow(tx, **args, **plan),
+                           prepare=lambda: dict(plan=self.app.capital_plan(strategy_id)))
+
     def strategy_set_state(self, strategy_id: int, status: Literal['active','paused'], expected_revision: int,
                       request_id: str, reason: str = ''):
         self._strategy(strategy_id)
@@ -425,7 +447,7 @@ class Business(MarketTools):
 
     def event_feed(self, after: int | None = None, strategy_id: int | None = None, names: list[str] | None = None,
                    limit: int = 100):
-        """Instruction events after a cursor, oldest first: submitted, revised, filled, completed, rejected,
+        """Strategy cash flows and instruction events after a cursor, oldest first: submitted, revised, filled, completed, rejected,
         cancelled, expiring, expired, suspended, resumed. Pass next_after back as after on the next call; without
         after the reply only gives the current cursor. Only events of strategies in the grant are returned."""
         if strategy_id is not None:

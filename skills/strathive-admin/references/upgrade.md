@@ -1,6 +1,6 @@
 # 升级旧版并接管现有策略
 
-适用于已装 StratHive 0.4.x 或更早版本的机器。目标版本使用单策略账本（格式 1000），新版不会直接打开旧账本，也不会改动它。升级时先在副本上转换出一个新账本文件，核对无误后再切换过去。原账本保持原样，留作审计和回退。
+适用于已装 StratHive 0.4.x 或更早版本的机器。目标版本使用单策略账本（格式 1001），新版不会直接打开旧账本，也不会改动它。升级时先在副本上转换出一个新账本文件，核对无误后再切换过去。原账本保持原样，留作审计和回退。
 
 先读[安装、升级与 OpenClaw 协作](install.md)开头的规则，用其中第 1 步确认这是一次升级。第 1 至 3 步用旧版命令完成。之后按[安装指南](install.md)第 2 步校验并安装新版，再从本文第 4 步继续。
 
@@ -260,22 +260,24 @@ strathive remote service enable
 
 不得用旧库覆盖新库，也不得重复发送推送。旧令牌已经失效，旧 Agent 即使回到旧版也需要重新授权。
 
-## 同格式升级（从 0.5.x 或 0.6.x 升级至 0.7.x）
+## 单策略账本升级（从格式 1000 升至 1001）
 
-账本已是新格式时，不需要转换，也不换发令牌。按以下顺序处理：
+单策略账本沿用原有令牌。按以下顺序处理：
 
 1. 盘点：记录已装版本、`strathive db inspect --summary` 的结果，以及 `strathive-bridge check` 的结果。
 2. 经用户同意，停止协调进程和业务服务：`systemctl --user stop strathive-bridge`，`strathive remote service disable`。
 3. 备份账本：`strathive db backup --file "$W/backup/ledger-before.sqlite3"`。备份 `~/.config/strathive-bridge` 时保持目录权限 700。
-4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。
+4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。停写期间使用新版执行 `strathive db init`，核对 revision 为 1001。格式 1000 会在原文件旁另存 migration_backup 后升级，保留这个备份。
 5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload`。保持 Bridge 停止，避免安装时锁冲突。
 6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。从 0.5.0 或 0.5.1 升级时，这一步还会补上 `agents.ownership` 和群绑定的飞书账号，经理群在协调进程下一轮同步时修正。已托管的经理在下一轮同步时恢复完整能力，StratHive 原先替它们建的检查和汇报任务会被删除。请提醒用户：需要定时检查或汇报的，直接告诉对应经理自己安排。
 7. 核对 agents.entries.instruction 的 model、runtime、identity。若旧版清掉了设置，检查预演的 desk_backup 路径和字段，确认属于同一工作区且确需恢复，再给第 6 步命令加 `--restore-desk --dry-run` 预览。确认后仅去掉 `--dry-run` 执行。恢复只补缺失字段。没有合适备份时请本人核定模型并手动配置。执行 `systemctl --user enable --now strathive-bridge`，待经理工作区同步后执行 `openclaw gateway restart`，实测中台对话和经理自建会话，核对当天 market_calendar 的来源和覆盖；数据不足请报告未知。
 8. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。
 
-同格式升级可以回退：停止服务，安装原版本的 deb，恢复原服务单元后启动。回退前若有新写入，不要用备份覆盖账本。
+旧版不能读取 1001。若尚无新写入，停服保留现场，用旧版和升级前备份恢复到新路径，核对资产和服务单元后切换。有新写入时先停写备份，核对调资、成交、指令、补价和投递记录，在新版上修复。禁止直接回填格式号或覆盖账本。
 
 
 ### 升级指令中台
 
 确认业务服务与 Bridge 都已升级并重启。检查 `strathive-bridge check` 的 `mcp.instruction` 和 `openclaw.desk_tools`，旧业务服务无法识别成交核对参数。保留整个 Bridge 目录，包含 desk.db 及投递映射。原生表单已移除，不恢复未提交的表单。升级前已生成的预览不会自动写入。补录前先查成交，使用[飞书指令卡和文字记账](install.md#飞书指令卡和文字记账)核对新工具与指令引用。
+
+托管经理升级后检查模型、认证及 Gateway 加载状态，见[新聘与更换模型](install.md#新聘托管经理或更换模型)。现有经理保留内部 ID、会话和自定义名称。

@@ -58,7 +58,10 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
             ).json()
 
         dm = dict(agent="main", session="agent:main:feishu:direct:owner")
-        assert call(**dm, op="register", strategy=sid, mode="managed")["result"]["step"] == "ready"
+        registered = call(**dm, op="register", strategy=sid, mode="managed",
+                          model="demo/model", display_name="网格经理")["result"]
+        assert registered["step"] == "ready" and registered["display_name"] == "网格经理"
+        assert call(**dm, op="list")["result"][0]["display_name"] == "网格经理"
         route = call(**dm, op="route", strategy=sid)["result"]
         manager = dict(agent=bridge.host.registry.name(sid), session=route, op="call")
         assert (
@@ -66,7 +69,10 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
             == sid
         )
         assert call(**manager, tool="trade_record", args={})["error"] == "forbidden"
-        assert "strategy_update" in call(**manager, tool="tools/list", args={})["result"]
+        tools = call(**manager, tool="tools/list", args={})["result"]
+        assert "strategy_update" in tools and "strategy_fee_query" in tools and "strategy_cash_flow" not in tools
+        assert call(**manager, tool="strategy_fee_query", args={"strategy_id": sid})["result"]["status"] == "bound"
+        assert call(**manager, tool="strategy_cash_flow", args={})["error"] == "forbidden"
         assert "trade_record" not in call(**dm, op="call", tool="tools/list", args={})["result"]
         # Checks the manager scheduled for itself run with its ordinary rights; other agents' sessions do not.
         own = dict(manager, session=f"agent:{manager['agent']}:cron:mine:run:x")
@@ -101,6 +107,11 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         assert result["result"]["status"] == "recorded"
         assert ledger.instructions(plan["id"])["status"] == "rejected"
         assert "未执行" in str(sent[1])
+        flow = dict(strategy_id=sid, kind="release", amount="1.00", reason="核减预算",
+                    expected_revision=ledger.strategies(sid)["revision"], request_id="release-1")
+        assert call(**dm, op="call", tool="strategy_cash_flow", args=flow)["result"]["cash"] == "9999.00"
+        assets = call(**manager, tool="strategy_query", args={"strategy_id": sid})["result"]["assets"]
+        assert assets["cash_flows"][-1]["cash_delta"] == "-1.00"
         assert call(**desk, tool="strategy_query")["result"][0]["id"] == sid
         assert "positions" in call(**desk, tool="position_query", fields={"strategy_id": sid})["result"]
         assert call(**desk, tool="account_update")["result"]["error"] == "forbidden"

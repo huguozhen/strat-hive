@@ -44,6 +44,9 @@ def main():
     parser.add_argument("--strategy", type=int)
     parser.add_argument("--mode", choices=["managed", "external"])
     parser.add_argument("--chat")
+    parser.add_argument("--model", help="managed: provider/model")
+    parser.add_argument("--runtime", help="managed: expected runtime, e.g. codex or claude-cli")
+    parser.add_argument("--display-name", help="managed: manager identity shown in chat")
     parser.add_argument("--level", choices=["daily", "admin"])
     parser.add_argument("--require-mention", choices=["on", "off"],
                         help="mention: off lets the owner talk in the manager group without @")
@@ -85,8 +88,8 @@ def main():
                 uvicorn.run(create_app(bridge), host="127.0.0.1", port=cfg["port"], access_log=False)
             elif args.action == "status":
                 for item in bridge.host.registry.all():
-                    print(item.strategy, bridge.host.registry.name(item.strategy), item.mode, item.status, item.step,
-                          item.error)
+                    print(item.strategy, item.display_name, bridge.host.registry.name(item.strategy), item.mode, item.status, item.step,
+                          item.error, item.hint)
             elif args.action == "mention":
                 require(args.strategy and args.require_mention, "--strategy and --require-mention on|off required")
                 result = bridge.host.set_mention(args.strategy, args.require_mention == "on")
@@ -95,7 +98,8 @@ def main():
             else:
                 require(args.strategy and args.mode, "--strategy and --mode required")
                 result = bridge.host.register(args.strategy, args.mode, chat=args.chat,
-                                              transfer=args.action == "transfer")
+                                              transfer=args.action == "transfer", model=args.model,
+                                              runtime=args.runtime, display_name=args.display_name)
                 print(json.dumps(result, ensure_ascii=False))
                 return 1 if result["error"] else 0
     except LedgerError as exc:

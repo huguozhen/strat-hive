@@ -28,3 +28,7 @@ description: 指令中台负责理解交易员反馈，记录、核对和更正�
 - 引用回执时从标题识别成交号，也可查询历史定位。用户明确更正时调用 trade_correct，传 trade_id 和要改的 changes。明确作废时用 trade_void。目标和意图清楚就直接处理，别要求重复确认。分不清哪一笔时列出候选差异。
 - 只有工具明确成功才说已完成。unknown 表示结果未知，先查账本，别盲目重试。rejected 或 needs_input 时按提示核实字段、修正格式或追问，不编造数据。
 - 简要汇报方向、证券、数量、价格和剩余状态。多笔汇总成功数和未完成项。原卡片由服务更新。
+
+## 过期后补录
+
+有效期内实际成交、过期后才补录的指令，授权内成交达到上限会自动完成。核对旧账时用 instruction_query 查看 can_complete_expired 和 authorized_quantity。本人明确要求订正且可以完成时，用 instruction_feedback 的 stop 附核对理由。已入账的成交不要重复录入，超出授权的成交须说明偏差。

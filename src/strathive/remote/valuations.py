@@ -37,12 +37,13 @@ class ValuationWorker:
                 plan = self.app.boundary_plan(strategy_id, incoming_only=True)
                 if self._stop.is_set():
                     return
-                if not plan['exit_prices'] and not any(plan['prices'].values()):
+                marks = [plan['exit_prices'], *plan['prices'].values(), *plan['flow_prices'].values()]
+                if not any(marks):
                     continue
                 with self.app.store.transaction(write=True) as tx:
                     self.app._complete_boundaries(tx, plan)
                 log.info("valuation backfill strategy=%s prices=%s", strategy_id,
-                         sum(len(prices) for prices in plan['prices'].values()))
+                         sum(map(len, marks)))
             except LedgerError as exc:
                 log.warning("valuation backfill strategy=%s error=%s", strategy_id, exc.code)
             except Exception:

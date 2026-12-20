@@ -13,6 +13,35 @@ from strathive.core.rules import SHANGHAI, LedgerError, money, money_text, requi
 from .valuation import market_values
 
 
+def time_weighted_return(opening, ending, flows):
+    """Link only invested subperiods. Report separate series after a full withdrawal."""
+    if any(f["value_before"] is None for f in flows):
+        return None, [], "missing_cash_flow_valuation"
+    base = Decimal(opening)
+    factor = Decimal(1)
+    periods = []
+    series = 1
+    for flow in [*flows, None]:
+        value = Decimal(flow["value_before"] if flow else ending)
+        if base:
+            growth = value / base
+            factor *= growth
+            periods.append(dict(series=series, end_event_id=flow["event_id"] if flow else None,
+                                opening=format(base, ".2f"), ending=format(value, ".2f"),
+                                return_rate=format(growth - 1, ".8f")))
+        elif value:
+            return None, periods, "zero_initial_capital"
+        elif periods and flow:
+            series += 1
+        if flow:
+            base = Decimal(flow["value_after"])
+    if not periods:
+        return None, [], "zero_initial_capital"
+    if series > 1:
+        return None, periods, "capital_restarted"
+    return format(factor - 1, ".8f"), periods, None
+
+
 class ReportUseCases:
     @staticmethod
     def _report_signature(tx, strategy, at):
@@ -82,11 +111,11 @@ class ReportUseCases:
         market = market_values(current, prices)[1][str(strategy_id)] if current else 0
         result = self._performance_values(strategy, assets, versions, assessment, at, prices, market)
         if mark:
-            def difference(end, start):
-                return format(Decimal(end) - Decimal(start), ".2f") if end is not None and start is not None else None
+            def difference(end, start, net="0"):
+                return format(Decimal(end) - Decimal(start) - Decimal(net), ".2f") if end is not None and start is not None else None
             result["exit"] = mark
             result["phase_profit"] = {
-                "exploration": difference(mark["value"], result["opening_value"]),
+                "exploration": difference(mark["value"], result["opening_value"], result["net_cash_flow"]),
                 "liquidation": difference(result.get("ending_value", result.get("current_value")), mark["value"]),
                 "lifetime": result["profit"],
             }
@@ -116,21 +145,27 @@ class ReportUseCases:
                 end_value = money_text(money(assets["cash"], "strategy cash") + market)
         profit = None
         rate = None
+        flows = (assets or {}).get("cash_flows", [])
+        net = sum((Decimal(f["cash_delta"]) for f in flows), Decimal(0))
+        periods = []
         if not reasons:
-            base = Decimal(opening)
-            delta = Decimal(end_value) - base
-            profit = format(delta, ".2f")
-            if base > 0:
-                rate = format(delta / base, ".8f")
-            else:
-                reasons.append("zero_initial_capital")
+            profit = format(Decimal(end_value) - Decimal(opening) - net, ".2f")
+            rate, periods, issue = time_weighted_return(opening, end_value, flows)
+            if issue:
+                reasons.append(issue)
         trust = assessment["ledger_trust"] if assessment else None
         completeness = ("unavailable" if profit is None else "provisional" if trust and
                         (trust["pending_facts"] or trust["different"]) else "calculated")
         points = ([{"kind": "opening", "at": strategy["started_at"], "assets": opening}] if assets else [])
+        points.extend({"kind": "cash_flow", "at": f["effective_at"], "event_id": f["event_id"],
+                       "cash_delta": f["cash_delta"], "assets": f["value_after"]} for f in flows)
         points.extend({"kind": "version", "at": e["effective_at"], "event": e} for e in versions)
         points.append({"kind": "ending" if closing else "valuation", "at": strategy["closed_at"] if closing else at, "assets": end_value, "profit": profit})
-        return {"strategy_id": strategy["id"], "as_of": at, "rule_version": 1, "return_basis": "since_strategy_opening", "opening_value": opening,
+        return {"strategy_id": strategy["id"], "as_of": at, "rule_version": 2 if flows else 1,
+                "return_basis": "time_weighted" if flows else "since_strategy_opening", "opening_value": opening,
+                "net_cash_flow": format(net, ".2f"), "return_periods": periods,
+                "return_status": completeness if rate is not None else "unavailable",
+                "missing_flow_valuations": [f["event_id"] for f in flows if f["missing"]],
                 "ending_value" if closing else "current_value": end_value, "profit": profit, "return_rate": rate,
                 "status": completeness, "reason_codes": reasons, "missing_prices": missing, "prices": prices,
                 "assets": assets, "ledger_trust": trust, "version_timeline": versions,
@@ -230,6 +265,7 @@ class ReportUseCases:
         for strategy in report["strategies"]:
             perf = self.strategy_performance(strategy["strategy_id"], as_of=report["as_of"], offline=offline)
             strategy["valuation"] = {key: perf[key] for key in ("status", "reason_codes", "prices", "missing_prices")}
-            strategy["valuation"].update({key: perf[key] for key in ("current_value", "ending_value", "profit") if key in perf})
+            strategy["valuation"].update({key: perf[key] for key in ("current_value", "ending_value", "profit",
+                "net_cash_flow", "return_rate", "return_basis", "return_status", "missing_flow_valuations") if key in perf})
             self._add_concentration(strategy, perf, strategy["monitoring_policy"])
         return report

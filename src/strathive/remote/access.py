@@ -20,7 +20,7 @@ GRANTS = {
                               "history_bars", "reference_quote", "market_calendar", "market_close",
                               "history_export", "history_export_status", "market_bars"}),
     "market_watch": frozenset({"market_watch_set", "market_watch_status"}),
-    "strategy_read": frozenset({"strategy_query", "trade_query", "instruction_query", "valuation_query",
+    "strategy_read": frozenset({"strategy_query", "strategy_fee_query", "trade_query", "instruction_query", "valuation_query",
                            "strategy_performance", "review_query", "event_feed"}),
     # Strategy agents decide: propose, revise and withdraw instructions. They never record fills.
     "strategy_decide": frozenset({"strategy_activity_add", "instruction_submit", "instruction_revise", "instruction_note",
@@ -32,7 +32,7 @@ GRANTS = {
     "trade_change": frozenset({"trade_correct_preview", "trade_correct", "trade_void_preview", "trade_void"}),
     "account_read": frozenset({"account_query", "pending_fill_query", "reconciliation_query",
                                "reconciliation_compare"}),
-    "account_write": frozenset({"account_update", "account_cash_flow", "strategy_start", "strategy_close",
+    "account_write": frozenset({"account_update", "account_cash_flow", "strategy_cash_flow", "strategy_start", "strategy_close",
                                 "strategy_liquidate", "strategy_monitoring_configure", "reconciliation_record", "valuation_complete"}),
     "strategy_edit": frozenset({"strategy_update"}),
     # Opening accounts and filing new strategies are deployment decisions: the assistant files a strategy, its strategy

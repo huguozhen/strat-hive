@@ -37,3 +37,7 @@
 ```
 
 交易前复核可用 `strategy_activity_add(kind="pre_trade_review", summary=...)` 留痕。`review_save` 保存复盘：`content` 可写 `observation`、`conclusion`、`next_action` 和 `evidence`；加 `start` 时，复盘会列出窗口内的成交及其原计划和偏离。固化绩效报告用 `review_save(kind="performance")`，修订已有报告时用 `previous_id` 引用原报告。
+
+## 调资与收益
+
+strategy_query 的 assets.cash_flows 提供本策略调资流水。用 event_feed 按游标订阅 strategy.cash_flow 后重新查询余额。交易成本由 strategy_fee_query 提供。strategy_performance 的 net_cash_flow 只统计中途净流入，profit 已剔除该部分。return_basis 为 time_weighted 时按每笔调资切段计算收益率。missing_cash_flow_valuation 表示中间缺价，capital_restarted 表示全部抽回后重新投入，此时按 return_periods 的 series 分段解读，不要把缺失收益率报成零。
