@@ -319,13 +319,17 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     route = dict(provider=provider, runtime=runtime, status="missing")
     def probe(command, path, cfg, ident):
         assert ident == agent and cfg["agents"]["entries"][agent]["model"] == model
-        return {"resolvedDefault": model, "auth": {"runtimeAuthRoutes": [route]}}
+        issues = ([dict(provider=provider, model="demo", kind="indeterminate")]
+                  if route["status"] == "indeterminate" else [])
+        return {"resolvedDefault": model, "auth": {"runtimeAuthRoutes": [route], "modelRouteIssues": issues}}
     monkeypatch.setattr("strathive.coordination.onboarding.model_status", probe)
     monkeypatch.setattr("shutil.which", lambda exe: "/bin/" + exe)
     def register(expected=runtime):
         return host.register(sid, "managed", model=model, runtime=expected, display_name="王经理")
     assert register("other")["error"] == "runtime_mismatch"
     assert register()["error"] == "auth_required"
+    route["status"] = "indeterminate"
+    assert register()["error"] == "auth_unconfirmed"
     if runtime == "codex":
         route["status"] = "unavailable"
         assert register()["error"] == "runtime_unavailable"

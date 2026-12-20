@@ -27,6 +27,10 @@ test("only the owner's assistant session can delegate, and desk tools require th
     calls.push(JSON.parse(opts.body));
     return {json: async () => ({result:"已记录"})};
   });
+  const registration = {op:"register", strategy:5, mode:"managed", model:"openai/demo",
+    runtime:"codex", display_name:"自由探索经理"};
+  await tools.strathive_host(owner).execute("register", registration);
+  assert.deepEqual(calls.pop(), {...registration, session:owner.sessionKey, agent:owner.agentId});
   const desk = {agentId:"instruction",sessionKey:"agent:instruction:feishu:group:oc_d"};
   assert.equal(tools.desk_context,undefined);
   assert.equal(tools.trade_record(owner),null);

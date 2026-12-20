@@ -258,5 +258,5 @@ strathive-bridge permissions --config "$D/config.json" --level daily
 升级时更新 Bridge、OpenClaw 插件和助理 Skill，备份 OpenClaw 配置。用服务账号和相同 profile 操作。日常显示名与内部 ID 独立，保留原工作区和群会话。
 
 1. 在 OpenClaw 的 agents.defaults.models 中为指定 provider/model 配置 agentRuntime.id。使用 codex 时通过 openclaw plugins list 检查插件，缺失时安装官方 @openclaw/codex 并启用 codex。按所选认证方式执行 openclaw models auth login --provider openai，或按插件配置核对 Codex 登录及 homeScope。使用 claude-cli 时检查服务 PATH 和上文 Anthropic 认证。不要把凭证发给助理。共享模型有其他使用者时先核对影响。
-2. 以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --display-name 自由探索经理 登记。预检按拟用经理运行 models status --agent，读取认证与运行时状态。失败时根据 hint 修复再登记。需要指定经理 ID 登录时取预检回执的 agent。
+2. Bridge 在运行时优先用助理的 strathive_host register。用 CLI 时需先停协调进程，以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --display-name 自由探索经理 登记。预检按拟用经理运行 models status --agent，读取认证与运行时状态。失败时根据 hint 修复再登记。需要指定经理 ID 登录时取预检回执的 agent。操作完成后恢复协调进程。
 3. 若有配置操作占锁或 Gateway 仍未加载新经理，等待活跃任务结束后再重载。用 openclaw gateway call agents.list --json 和 strathive-bridge status --config 配置路径 核对。Bridge 会复用现有群并续办。通过原群确认能回复和查询本策略。换模型后检查原会话的模型覆盖及运行时绑定，必要时另开会话验证，保留原历史。

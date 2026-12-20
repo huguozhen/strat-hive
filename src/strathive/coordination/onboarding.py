@@ -66,8 +66,11 @@ def preflight(platform, command, agent, title, model, runtime):
     if actual == "codex":
         require(route and route.get("status") != "unavailable",
                 "请安装并启用 @openclaw/codex，检查插件状态后重载 Gateway。", "runtime_unavailable")
-    require(not any(i.get("provider") == provider and i.get("model") in (name, resolved)
-                    for i in auth.get("modelRouteIssues", [])), "请检查模型与运行时的兼容性。", "model_route")
+    issues = {i.get("kind") for i in auth.get("modelRouteIssues", [])
+              if i.get("provider") == provider and i.get("model") in (name, resolved)}
+    require(not issues - {"indeterminate"}, "请检查模型与运行时的兼容性。", "model_route")
+    require("indeterminate" not in issues and (not route or route.get("status") != "indeterminate"),
+            "无法确认经理认证状态，请在服务账号下核对 models status --agent 和运行时登录。", "auth_unconfirmed")
     if route:
         usable = route.get("status") == "usable"
     else:
