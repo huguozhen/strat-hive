@@ -267,7 +267,19 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     existing = tmp_path / "main/AGENTS.md"
     existing.write_text("operator context")
     cfg = run()
+    data_workspace = p.root / "workspaces/data"
+    queue = data_workspace / "QUEUE.md"
+    assert queue.read_text() == data_agent.QUEUE_TEMPLATE
+    queue.write_text("D-1 待本人确认\n")
+    data_notes = data_workspace / "AGENTS.md"
+    data_notes.write_text("自定义约定\n" + data_notes.read_text())
     assert cfg == run() and len(p.feishu.groups) == 1
+    assert queue.read_text() == "D-1 待本人确认\n"
+    assert data_notes.read_text().startswith("自定义约定\n")
+    assert data_notes.read_text().count(data_agent.BEGIN) == 1
+    assert "data-service/AGENTS.md" in data_notes.read_text()
+    assert "本人明确确认" in data_notes.read_text()
+    assert "QUEUE.md" in data_notes.read_text()
     assert "operator context" in existing.read_text()
     assert existing.read_text().count(data_agent.BEGIN) == 1
     assert check._desk_tools(cfg)[0]
@@ -291,7 +303,11 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     assert "data" in cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
     brief = p.root / "workspaces" / agent / "AGENTS.md"
     assert data_agent.BEGIN in brief.read_text()
+    assert data_agent.group_key(agent, chat) in data_notes.read_text()
     p.detach(agent, chat)
+    assert data_agent.group_key(agent, chat) not in data_notes.read_text()
+    assert "本人明确确认" in data_notes.read_text()
+    assert queue.read_text() == "D-1 待本人确认\n"
     assert data_agent.BEGIN not in brief.read_text()
     cfg = json.loads(p.config_path.read_text())
     assert agent not in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
