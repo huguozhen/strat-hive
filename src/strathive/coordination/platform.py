@@ -12,6 +12,7 @@ import uuid
 import httpx
 
 from strathive.core.rules import LedgerError, require
+from . import onboarding
 from strathive.remote import access
 from strathive.remote.feishu import api_base
 
@@ -396,7 +397,10 @@ class Platform:
         if ours != [binding]:
             cfg["bindings"] = [binding] + [b for b in cfg["bindings"] if b not in ours]
 
-    def bind(self, agent, chat, *, sid, title, mention=True):
+    def preflight(self, agent, title, model, runtime):
+        return onboarding.preflight(self, openclaw_command(self.cfg), agent, title, model, runtime)
+
+    def bind(self, agent, chat, *, sid, title, mention=True, model=None, display_name=None):
         require(chat != self.cfg["desk"], "reserved group")
         original = self.config_path.read_text()
         cfg = json.loads(original)
@@ -412,6 +416,11 @@ class Platform:
         require(agent not in entries or entries[agent].get("workspace") == workspace, "agent collision")
         self.feishu.verify(chat)
         entries[agent] = manager_entry(entries.get(agent), workspace, sid, title)
+        entry = entries[agent]
+        onboarding.set_model(entry, model)
+        if display_name:
+            entry["name"] = display_name
+            entry.setdefault("identity", {})["name"] = display_name
         self._route(cfg, agent, chat)
         for scope in scopes:
             if scope is not channel and "groups" not in scope:
@@ -427,7 +436,15 @@ class Platform:
         add(entries["main"]["tools"]["agentToAgent"]["send"], agent)
         ownership(cfg)
         self._connect_data(cfg, write=True)
+        if (model or display_name) and cfg != json.loads(original):
+            self.backup(original)
         self._write(original, cfg)
+        identity = Path(workspace) / "IDENTITY.md"
+        if identity.is_file() and not identity.is_symlink():
+            match = re.search(r"(?im)^[-* ]*name[*: ]+(.+)$", identity.read_text()[:8192])
+            if match and not entry.get("identity", {}).get("name"):
+                return match[1].strip()
+        return entry.get("identity", {}).get("name") or entry["name"]
 
     def detach(self, agent, chat):
         if not chat:
@@ -461,6 +478,19 @@ class Platform:
 
     def account(self):
         return feishu_account(json.loads(self.config_path.read_text())["channels"]["feishu"])
+
+    def wait_for_agent(self, agent):
+        for attempt in range(4):
+            if attempt:
+                time.sleep(0.5 * 2 ** (attempt - 1))
+            try:
+                result = self.cli("gateway", "call", "agents.list", "--params", "{}")
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                continue
+            for item in result["agents"]:
+                if item["id"] == agent:
+                    return (item.get("identity") or {}).get("name")
+        raise LedgerError("gateway_not_ready", "Gateway 尚未加载经理，请检查配置锁，待空闲后重载 Gateway，Bridge 会自动续办。")
 
     def session(self, agent, chat):
         key = f"agent:{agent}:feishu:group:{chat}"
@@ -505,7 +535,7 @@ def manager_entry(entry, workspace, sid, title):
     Managers are complete agents (#45): entries 0.5.0 and 0.5.1 cut down to the minimal profile get full tools back."""
     entry = dict(entry or {})
     entry["workspace"] = workspace
-    if not entry.get("name") or str(entry["name"]).startswith("投资经理"):
+    if not entry.get("name") or re.fullmatch(r"投资经理 (?:· .*（#\d+）|#\d+)", str(entry["name"])):
         entry["name"] = manager_name(sid, title)
     own = dict(entry.get("tools") or {})
     if own.get("profile") in (None, "minimal"):

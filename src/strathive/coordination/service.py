@@ -105,7 +105,8 @@ class Bridge:
                 return self.host.set_mention(payload["strategy"], payload.get("require_mention"))
             if op == "register":
                 # A remote request cannot switch an existing manager or select an arbitrary chat.
-                result = self.host.register(payload["strategy"], payload["mode"])
+                result = self.host.register(payload["strategy"], payload["mode"], model=payload.get("model"),
+                                            runtime=payload.get("runtime"), display_name=payload.get("display_name"))
                 if result["error"]:
                     self.wake.set()
                 return result

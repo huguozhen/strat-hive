@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 
-from strathive.core.rules import require
+from strathive.core.rules import LedgerError, require
 
 
 @dataclass
@@ -22,6 +22,12 @@ class Assignment:
     error: str = ""
     checked: int = 0
     issued: bool = False
+    display_name: str = ""
+    model: str = ""
+    runtime: str = ""
+    hint: str = ""
+    pending_model: str | None = None
+    pending_name: str | None = None
     # False lets the owner talk in the manager's group without @. Needs the Feishu "all group messages" scope.
     mention: bool = True
 
@@ -66,9 +72,14 @@ class Coordinator:
     def __init__(self, registry, assistant, platform):
         self.registry, self.call, self.platform = registry, assistant, platform
 
-    def register(self, strategy, mode, *, chat=None, transfer=False):
+    def register(self, strategy, mode, *, chat=None, transfer=False, model=None, runtime=None, display_name=None):
         require(type(strategy) is int and strategy > 0, "positive strategy ID required")
         require(mode in {"managed", "external"}, "choose managed or external")
+        require(mode == "managed" or (model is runtime is display_name is None), "managed options only")
+        for value in (model, runtime, display_name):
+            require(value is None or (isinstance(value, str) and value.strip() == value and
+                    0 < len(value) <= 128 and value.isprintable()), "invalid manager option")
+        require(model is None or re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_./:+-]+", model), "expected provider/model")
         require(mode == "managed" or not chat, "external agents manage their own channel")
         require(not chat or re.fullmatch(r"oc_[A-Za-z0-9]+", chat), "invalid group ID")
         with self.registry.lock:
@@ -77,6 +88,14 @@ class Coordinator:
             item = self.registry.get(strategy)
             if item and item.mode != mode:
                 require(transfer is True, "explicit handoff required")
+            if mode == "managed":
+                agent = self.registry.name(strategy)
+                try:
+                    resolved, actual = self.platform.preflight(agent, current["name"], model, runtime)
+                except LedgerError as exc:
+                    return dict(strategy=strategy, mode=mode, agent=agent, step="preflight",
+                                error=exc.code, hint=str(exc))
+            if item and item.mode != mode:
                 item.step = "transferring"
                 self.registry.save(item)
                 self._retire(item)
@@ -86,6 +105,9 @@ class Coordinator:
             if not item:
                 item = Assignment(strategy, mode)
             require(not chat or item.chat in (None, chat), "already bound to a different group")
+            if mode == "managed":
+                item.model, item.runtime = resolved, actual
+                item.pending_model, item.pending_name = model, display_name
             item.chat = chat or item.chat
             require(not item.chat or not any(x.chat == item.chat and x.strategy != strategy
                                               for x in self.registry.all()), "group already claimed")
@@ -117,7 +139,8 @@ class Coordinator:
             if item.step == "transferring":
                 return asdict(item)
             agent = self.registry.name(sid)
-            item.error = ""
+            ready = item.step == "ready"
+            item.error = item.hint = ""
             try:
                 item.step = "read"
                 detail = self.call("strategy_query", {"strategy_id": sid})
@@ -141,8 +164,14 @@ class Coordinator:
                             item.chat = self.platform.group(agent, sid, identity["name"])
                             self.registry.save(item)
                         item.step = "route"
-                        self.platform.bind(agent, item.chat, sid=sid, title=identity["name"],
-                                           mention=item.mention)
+                        item.display_name = self.platform.bind(
+                            agent, item.chat, sid=sid, title=identity["name"], mention=item.mention,
+                            model=item.pending_model, display_name=item.pending_name)
+                        item.pending_model = item.pending_name = None
+                        if not ready:
+                            item.step = "gateway"
+                            name = self.platform.wait_for_agent(agent)
+                            item.display_name = name or item.display_name
                         item.step = "session"
                         self.platform.session(agent, item.chat)
                         # Check and report jobs StratHive created before 0.5.2; managers schedule their own now.
@@ -151,10 +180,14 @@ class Coordinator:
                     item.step = "ready"
             except Exception as exc:
                 item.error = getattr(exc, "code", type(exc).__name__)
+                if isinstance(exc, LedgerError):
+                    item.hint = str(exc)
+                elif item.step == "session":
+                    item.hint = "请检查 Gateway 在线状态和经理加载情况，重载后 Bridge 会自动续办。"
             finally:
                 item.checked = int(time.time())
                 self.registry.save(item)
-            return asdict(item)
+            return dict(asdict(item), agent=agent)
 
     def route(self, sid):
         item = self.registry.get(sid)

@@ -91,12 +91,12 @@ export default {
       if (ctx.agentId !== "main" || ctx.sessionKey !== direct || ctx.backgroundRun) return null;
       return {
         name:"strathive_host", label:"投资经理托管",
-        description:"list 查看登记，register 为已有策略配置 managed 或 external。route 获取 sessions_send 的内部会话键。mention 设置托管经理群是否必须 @：require_mention=false 时本人在该群直接发言即可，默认 true。",
+        description:"list 查看登记，register 为已有策略配置 managed 或 external。托管时可选 model (provider/model)、runtime (预期运行时)、display_name (显示名)。route 获取 sessions_send 的内部会话键。mention 设置托管经理群是否必须 @：require_mention=false 时本人在该群直接发言即可，默认 true。",
         parameters:schema({op:{type:"string",enum:["list","register","route","mention"]},
           strategy:{type:"integer", minimum:1}, mode:{type:"string", enum:["managed","external"]},
-          require_mention:{type:"boolean"}}, ["op"]),
-        async execute(id, {op,strategy,mode,require_mention}) {
-          return output(await post({op,strategy,mode,require_mention,session:direct,agent:"main"}));
+          model:str, runtime:str, display_name:str, require_mention:{type:"boolean"}}, ["op"]),
+        async execute(id, {op,strategy,mode,model,runtime,display_name,require_mention}) {
+          return output(await post({op,strategy,mode,model,runtime,display_name,require_mention,session:direct,agent:"main"}));
         }
       };
     }, {name:"strathive_host", optional:true});

@@ -38,6 +38,8 @@ class TestPlatformAdapter(Platform):
                 raise TimeoutError
             return {"sessions": list(self.sessions.values())}
         if args[0] == "gateway":
+            if args[2] == "agents.list":
+                return {"agents": [{"id": a} for a in json.loads(self.config_path.read_text())["agents"]["entries"]]}
             data = json.loads(args[-1])
             self.sessions[data["key"]] = data
             return data
@@ -54,7 +56,9 @@ class TestPlatformAdapter(Platform):
 
 
 @pytest.fixture
-def host(ledger, tmp_path):
+def host(ledger, tmp_path, monkeypatch):
+    monkeypatch.setattr("strathive.coordination.onboarding.model_status", lambda *_: {
+        "resolvedDefault": "demo/model", "auth": {"providers": [{"provider": "demo", "effective": {"kind": "env"}}]}})
     path = tmp_path / "openclaw.json"
     path.write_text(json.dumps(dict(agents={"entries": {"main": {"workspace": str(tmp_path / "main")}}},
         plugins={"allow": []}, tools={}, bindings=[], channels={"feishu": dict(
@@ -304,3 +308,41 @@ def test_data_agent_rejects_conflicting_group(host):
     p = host.platform
     with pytest.raises(LedgerError):
         data_agent.configure(p, json.loads(p.config_path.read_text()), "oc_desk")
+
+
+@pytest.mark.parametrize("runtime,provider", [("codex", "openai"), ("claude-cli", "anthropic")])
+def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime, provider):
+    sid = ledger.create_strategy("网格")["id"]
+    p = host.platform
+    agent = host.registry.name(sid)
+    model = provider + "/demo"
+    route = dict(provider=provider, runtime=runtime, status="missing")
+    def probe(command, path, cfg, ident):
+        assert ident == agent and cfg["agents"]["entries"][agent]["model"] == model
+        return {"resolvedDefault": model, "auth": {"runtimeAuthRoutes": [route]}}
+    monkeypatch.setattr("strathive.coordination.onboarding.model_status", probe)
+    monkeypatch.setattr("shutil.which", lambda exe: "/bin/" + exe)
+    def register(expected=runtime):
+        return host.register(sid, "managed", model=model, runtime=expected, display_name="王经理")
+    assert register("other")["error"] == "runtime_mismatch"
+    assert register()["error"] == "auth_required"
+    if runtime == "codex":
+        route["status"] = "unavailable"
+        assert register()["error"] == "runtime_unavailable"
+    assert not p.token_file(agent).exists() and not p.feishu.groups
+    route["status"] = "usable"
+    cli = p.cli
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr(p, "cli", lambda *args: {"agents": []} if args[2] == "agents.list" else cli(*args))
+    result = register()
+    assert result["error"] == "gateway_not_ready" and "Gateway" in result["hint"]
+    assert not p.sessions
+    monkeypatch.setattr(p, "cli", cli)
+    result = host.sync(sid)
+    assert result["step"] == "ready" and result["display_name"] == "王经理"
+    assert len(p.feishu.groups) == len(p.sessions) == 1
+    entry = json.loads(p.config_path.read_text())["agents"]["entries"][agent]
+    assert entry["identity"]["name"] == "王经理" and entry["model"] == model
+    route["status"] = "missing"
+    assert register()["error"] == "auth_required"
+    assert host.route(sid) in p.sessions
