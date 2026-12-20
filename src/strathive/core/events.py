@@ -30,6 +30,12 @@ def local(at):
     return datetime.fromisoformat(at).astimezone(SHANGHAI).strftime("%m-%d %H:%M")
 
 
+def brief_reason(reason):
+    """One Unicode character per position, independent of encoded byte length."""
+    text = " ".join(reason.split())
+    return text[:100] + ("…" if len(text) > 100 else "")
+
+
 def card(name, summary, reason=""):
     """The fixed-format message the instruction desk shows as is: numbers come from the ledger, not from a paraphrase."""
     terms = summary["terms"]
@@ -44,18 +50,21 @@ def card(name, summary, reason=""):
     else:
         price = "不限价"
     side = "买入" if summary["side"] == "buy" else "卖出"
-    lines = [f"【{TITLES[name]} #{summary['instruction_id']}】策略 {summary['strategy_id']} · {summary['strategy_name']}",
+    urgent = "紧急 · " if terms.get("urgent") and name in ("instruction.submitted", "instruction.revised") else ""
+    lines = [f"【{urgent}{TITLES[name]} #{summary['instruction_id']}】策略 {summary['strategy_id']} · {summary['strategy_name']}",
              "",
              f"{side} {summary['code']} · {summary['security_name']}",
              f"数量 {amount}  ｜  {price}",
              f"有效期 {local(terms['valid_from'])} 至 {local(terms['valid_until'])}"]
+    if terms.get("trigger_condition"):
+        lines.append("条件单（请在券商端手动设置）  " + terms["trigger_condition"])
+    if terms.get("watch_id"):
+        lines.append(f"盯盘预约 #{terms['watch_id']}")
     if summary["filled_quantity"] or name not in {"instruction.submitted", "instruction.revised"}:
         lines.append(f"已成交 {summary['filled_quantity']}，剩余 {summary['remaining_quantity']}")
     why = reason or summary["reason"]
     if why:
-        brief = " ".join(why.split())
-        if len(brief) > 48:
-            brief = brief[:47] + "…"
+        brief = brief_reason(why)
         lines.append(f"{'原因' if reason else '依据'}  {brief}")
     if name in FOOTERS:
         lines.append("")

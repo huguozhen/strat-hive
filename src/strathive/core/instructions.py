@@ -3,16 +3,17 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from . import events
+from . import events, trader_watch
 from .requests import recoverable_write
-from .rules import decimal, quantity, require, timestamp
+from .rules import SHANGHAI, decimal, quantity, require, timestamp
 from .strategies import check_revision, method_digest, state_at, version_at
 
 OPEN = {"pending", "executing"}
 # Actions which end an instruction; a fill after one of them is outside its authority.
 TERMINAL = {"reject", "cancel", "complete", "auto_complete"}
 STATUS = {"reject": "rejected", "cancel": "cancelled", "complete": "completed", "auto_complete": "completed"}
-TERM_KEYS = {"quantity_min", "quantity_max", "price_min", "price_max", "valid_from", "valid_until"}
+TERM_KEYS = {"quantity_min", "quantity_max", "price_min", "price_max", "valid_from", "valid_until",
+             "trigger_condition", "urgent", "watch_id"}
 
 
 def decision_evidence(evidence, now):
@@ -35,6 +36,13 @@ def instruction_terms(terms):
             {"quantity_min", "quantity_max", "valid_from", "valid_until"} <= terms.keys(), "invalid instruction terms")
     result = {**terms, "quantity_min": quantity(terms["quantity_min"]), "quantity_max": quantity(terms["quantity_max"]),
               "valid_from": timestamp(terms["valid_from"]), "valid_until": timestamp(terms["valid_until"])}
+    require(type(result.get("urgent", False)) is bool, "urgent must be boolean")
+    if "watch_id" in result:
+        require(type(result["watch_id"]) is int and result["watch_id"] > 0, "invalid watch ID")
+    if "trigger_condition" in result:
+        condition = result["trigger_condition"]
+        require(isinstance(condition, str) and condition.strip() and len(condition) <= 100 and condition.isprintable(),
+                "expected a single-line condition up to 100 characters")
     require(result["quantity_min"] <= result["quantity_max"], "invalid instruction quantity range")
     require(result["valid_from"] < result["valid_until"], "invalid instruction validity")
     for field in ("price_min", "price_max"):
@@ -191,6 +199,7 @@ class InstructionUseCases:
         require(strategy["status"] in {"active", "liquidating"} and strategy["started_at"] <= now, "instructions require an active strategy", "ledger_conflict")
         require(side in {"buy", "sell"}, "side must be buy or sell")
         terms = instruction_terms(terms)
+        trader_watch.validate(tx, strategy_id, terms, now, reason)
         require(now < terms["valid_until"], "instruction has expired", "ledger_conflict")
         instrument = self._instrument(tx, security, capture=True)
         self._check_exit_order(tx, strategy, instrument["symbol"], side, terms["quantity_max"], now)
@@ -199,7 +208,13 @@ class InstructionUseCases:
         revision = self._new_instruction_revision(tx, strategy, instruction, 1, terms, now, reason, source, evidence)
         self._instruction_event(tx, instruction, revision, "submit", now)
         self._emit_instruction(tx, instruction, "instruction.submitted", now, source)
-        return self._instruction_view(tx, instruction, now)
+        midnight = datetime.fromisoformat(now).astimezone(SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0)
+        count = tx.connection.exec_driver_sql(
+            "SELECT count(*) FROM instruction WHERE strategy_id=? AND created_at>=? AND created_at<?",
+            (strategy_id, timestamp(midnight.isoformat()), timestamp((midnight + timedelta(days=1)).isoformat()))
+        ).scalar_one()
+        return dict(self._instruction_view(tx, instruction, now), daily_count=count,
+                    exceeds_suggested_count=count > 10)
 
     @staticmethod
     def _new_instruction_revision(tx, strategy, instruction, revision, terms, now, reason, source, evidence):
@@ -237,6 +252,10 @@ class InstructionUseCases:
         if action == "revise":
             require(strategy["status"] in {"active", "paused", "liquidating"}, "instruction requires a started strategy", "ledger_conflict")
             terms = instruction_terms(terms)
+            trader_watch.validate(tx, strategy["id"], terms, now, reason)
+            if strategy["status"] == "paused":
+                require(not terms.get("urgent") and all(terms.get(k) == revision["terms"].get(k)
+                        for k in ("trigger_condition", "watch_id")), "paused instructions cannot change execution mode")
             require(now < terms["valid_until"], "instruction has expired", "ledger_conflict")
             require(terms["quantity_max"] >= state["filled_quantity"], "maximum is below already filled quantity")
             self._check_exit_order(tx, strategy, instruction["symbol"], instruction["side"],

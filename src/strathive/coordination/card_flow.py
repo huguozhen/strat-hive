@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from decimal import Decimal
+from urllib.parse import quote
 import json
 import logging
 import uuid
@@ -21,6 +22,7 @@ class CardFlow:
             db.execute("""CREATE TABLE IF NOT EXISTS receipt_ref (
                 scope TEXT, message TEXT, trade_id INTEGER, PRIMARY KEY(scope,message))""")
         self.inbox.send_instruction = self.notify
+        self.inbox.after_delivery = self.buzz
         desk.on_write = self.refresh
         desk.on_receipt = self.send_receipt
         desk.on_change = self.update_receipt
@@ -63,6 +65,28 @@ class CardFlow:
             except NotSent:
                 logging.getLogger(__name__).warning("Card rejected, falling back to text")
         return self.inbox.send(self.inbox.chat, data["text"], token)
+
+    def buzz(self, payload, message):
+        data = payload["data"]
+        if payload["name"] not in ("instruction.submitted", "instruction.revised") or not data.get("terms", {}).get("urgent"):
+            return
+        ident = data["instruction_id"]
+        # Delayed webhooks must not escalate cancelled, expired, paused or superseded orders.
+        current = self.desk.call("instruction_query", {"instruction_id": ident})
+        revision = current["revision_record"]
+        if (current["status"] not in ("pending", "executing") or not current["authorized"]
+                or revision["number"] != data["revision"] or not revision["terms"].get("urgent")):
+            return
+        try:
+            result = self.feishu.request("PATCH", f"im/v1/messages/{quote(message, safe='')}/urgent_app",
+                                         params={"user_id_type": "open_id"}, json={"user_id_list": [self.inbox.owner]})
+            if result.get("invalid_user_id_list"):
+                logging.getLogger(__name__).warning("instruction=%s buzz rejected recipient", ident)
+            else:
+                logging.getLogger(__name__).info("instruction=%s app buzz accepted", ident)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("instruction=%s app buzz unconfirmed: %s", ident,
+                                                getattr(exc, "code", type(exc).__name__))
 
     def send_receipt(self, key, trade):
         token = str(uuid.uuid5(uuid.NAMESPACE_URL, key))

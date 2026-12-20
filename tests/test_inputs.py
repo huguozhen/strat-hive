@@ -145,6 +145,8 @@ def test_broker_csv_text_matches_the_file(ledger, tmp_path):
 def test_tool_catalog_publishes_the_shapes(ledger):
     server = BusinessMCP(ledger, registry=type("R", (), {"key": KEY})())
     schema = server._tool_manager.get_tool("instruction_submit").parameters
+    assert "100 字" in schema["properties"]["reason"]["description"]
+    assert {"urgent", "watch_id", "trigger_condition"} <= schema["$defs"]["InstructionTerms"]["properties"].keys()
     text = json.dumps(schema)
     assert all(field in text for field in ("quantity_min", "valid_until", "price_max"))
     terms = schema["$defs"]["InstructionTerms"]

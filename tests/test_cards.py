@@ -114,3 +114,72 @@ def test_timed_report(desk, ledger):
     current = ledger.accounts(1)["current"]
     assert current["positions"][0]["quantity"] == 3000
     assert current["cash"] == "7961.00"
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_buzz_only_after_primary_delivery_and_never_replay(desk, ledger, fail):
+    from test_notify import TERMS
+    from strathive.remote import notify
+    from strathive.core import events
+    from test_notify import SECRET
+    calls = []
+
+    class Buzz:
+        def request(self, method, path, **options):
+            calls.append((method, path, options))
+            if fail:
+                raise TimeoutError()
+            return {"invalid_user_id_list":[]}
+
+    flow = CardFlow(desk.service, Buzz())
+    sid = desk.plan["strategy_id"]
+    terms = dict(TERMS, valid_from=desk.clock.at, urgent=True, trigger_condition="现价 < 3.50")
+    reason = "风" * 99 + "险" + "后文"
+    order = ledger.submit_instruction(sid, "159915", "buy", terms, reason=reason)
+    desk.worker.run_once()
+    assert calls == [("PATCH", "im/v1/messages/om2/urgent_app",
+                      {"params":{"user_id_type":"open_id"}, "json":{"user_id_list":["owner"]}})]
+    message = json.dumps(desk.sent[-1],ensure_ascii=False)
+    event = ledger.events(after=0)["events"][-1]
+    for body in (message, event["data"]["text"]):
+        assert reason[:100] + "…" in body and "后文" not in body and "紧急" in body and "现价 < 3.50" in body
+    assert order["revision_record"]["reason"] == reason
+    assert ledger.instructions(order["id"])["notifications"][0]["status"] == "delivered"
+    payload = events.envelope(event)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    stamp = str(int(desk.clock.time.timestamp()))
+    headers = {"webhook-id":payload["eventId"], "webhook-timestamp":stamp,
+               "webhook-signature":notify.sign(SECRET, payload["eventId"], stamp, body)}
+    assert flow.inbox.receive(body, headers) == 200
+    assert len(calls) == 1 and len(desk.sent) == 2
+    ledger.change_instruction(order["id"], "cancel", reason="撤销")
+    desk.worker.run_once()
+    flow.buzz(payload, "om2")
+    assert len(calls) == 1 and "紧急" not in str(desk.sent[-1])
+
+
+def test_exactly_one_hundred_characters_not_truncated():
+    from strathive.core.events import brief_reason
+    assert brief_reason("甲" * 100) == "甲" * 100
+
+
+def test_rejected_card_buzzes_fallback_text(desk, ledger):
+    from strathive.remote.instruction_inbox import NotSent
+    from test_notify import TERMS
+    from types import SimpleNamespace
+    calls = []
+    def request(method, path, **options):
+        calls.append(path)
+        return {}
+    flow = CardFlow(desk.service, SimpleNamespace(request=request))
+    original = flow.inbox.send
+    def fallback(chat, content, key):
+        if isinstance(content, dict):
+            raise NotSent()
+        return original(chat, content, key)
+    flow.inbox.send = fallback
+    ledger.submit_instruction(desk.plan["strategy_id"], "159915", "buy",
+                              dict(TERMS, valid_from=desk.clock.at, urgent=True), reason="风险" * 50)
+    desk.worker.run_once()
+    assert "风险" * 50 in desk.sent[-1]
+    assert calls == ["im/v1/messages/om2/urgent_app"]

@@ -29,3 +29,7 @@ description: 负责 StratHive 全局资产与策略监督、建档、资金分�
 
 - 首次 ready 后按[入职验收](references/hiring.md#托管入职)跟进自动问候，核实 `strathive-manager-openclaw` 和共享的 `strathive-data-service`、在策略群问好、对齐方向并回报自主唤醒安排。登记就绪、实际沟通、定时运行分别验收。
 - 与本人以飞书私聊为主。问题、选项、授权请求和结果用可直接回复的文字表达。不要依赖 Control UI、终端或本地弹窗。外部经理没有 A2A 时，可由本人转交脱敏需求和交付结果。
+
+## 交易员盯盘预约
+
+经理申请时先查 `trader_watch_query`，核对策略、编号、北京时间起止和理由。确认申请至少提前一小时送达，建议单次不超过 20 分钟。核实本人有空且不存在冲突。仅凭本人私聊对具体申请的明确答复，调用 `trader_watch_decide(strategy_id, watch_id, decision, request_id)`，decision 为 confirm 或 decline。转述和沉默均不构成批准。回复本人并通知经理，外部经理请本人转达。改期须重新申请。预约不授予交易权限。定期核对经理的复盘和执行负荷，日均指令偏多、频繁漏单或滥用加急时跟进。

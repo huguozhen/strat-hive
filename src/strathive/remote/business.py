@@ -7,6 +7,7 @@ from typing import Literal
 
 from strathive.adapters.files import broker_text
 from strathive.application import Application
+from strathive.core import trader_watch
 from strathive.core.instructions import OPEN
 from strathive.core.liquidation import exit_mark, handoff_chain
 from strathive.core.requests import recoverable_write
@@ -14,7 +15,7 @@ from strathive.core.rules import require
 
 from .access import Principal, TOOLS
 from .market import MARKET_TOOLS, Market, MarketTools
-from .schemas import (Amount, BrokerPosition, FillFact, Fees, Handoff, InstructionTerms, MonitoringPolicy,
+from .schemas import (Amount, BrokerPosition, FillFact, Fees, Handoff, InstructionReason, InstructionTerms, MonitoringPolicy,
                       OpeningPosition, ReviewContent, StrategyDefinition, TradeChanges, arguments)
 
 
@@ -427,8 +428,29 @@ class Business(MarketTools):
         return self._command('configure_monitoring', request_id, strategy_id=strategy_id, configuration=configuration,
                              expected_revision=expected_policy_revision)
 
+    def trader_watch_request(self, strategy_id: int, start: str, end: str, reason: str, request_id: str):
+        """登记盯盘申请。至少提前 1 小时，建议不超过 20 分钟。另向本人发送编号、时段和理由，待本人确认。"""
+        self._strategy(strategy_id)
+        return self._write("trader_watch_request", request_id, dict(strategy_id=strategy_id, start=start, end=end, reason=reason),
+                           lambda app, tx: trader_watch.request(tx, strategy_id, app.now(), self.principal.name, start, end, reason))
+
+    def trader_watch_query(self, strategy_id: int, watch_id: int):
+        """核实盯盘时段，只有 confirmed 可用于依赖人工盯盘的指令。"""
+        with self.app.store.transaction() as tx:
+            self.principal.strategy(tx, strategy_id)
+            return trader_watch.query(tx, strategy_id, watch_id, self.app.now())
+
+    def trader_watch_decide(self, strategy_id: int, watch_id: int, decision: Literal["confirm", "decline"], request_id: str):
+        """仅按本人对指定盯盘申请的明确答复，确认或拒绝。预约不授权交易。"""
+        self._strategy(strategy_id)
+        return self._write("trader_watch_decide", request_id, dict(strategy_id=strategy_id, watch_id=watch_id, decision=decision),
+                           lambda app, tx: trader_watch.decide(tx, strategy_id, app.now(), self.principal.name, watch_id, decision))
+
     def instruction_submit(self, strategy_id: int, security: str, side: Literal['buy','sell'], terms: InstructionTerms,
-                           request_id: str, reason: str = '', evidence: dict | None = None):
+                           request_id: str, reason: InstructionReason = '', evidence: dict | None = None):
+        """提交人工执行的交易指令。reason 先用 100 字以内通俗中文说明原因、风险与时效。
+        每策略每日建议不超过 10 条。重大异动才用 terms.urgent，依赖盯盘须填已确认的 terms.watch_id。
+        terms.trigger_condition 仅说明人工设置的条件，系统不会自动下单。"""
         self._strategy(strategy_id)
         return self._command('submit_instruction', request_id, strategy_id=strategy_id, security=security, side=side, terms=terms,
                              reason=reason, source=self.principal.name, evidence=evidence)
@@ -466,7 +488,8 @@ class Business(MarketTools):
         return self._command('change_instruction', request_id, instruction_id=instruction_id, action=action,
                              expected_revision=expected_revision, reason=reason, terms=terms, source=self.principal.name)
 
-    def instruction_revise(self, instruction_id: int, terms: InstructionTerms, expected_revision: int, request_id: str, reason: str):
+    def instruction_revise(self, instruction_id: int, terms: InstructionTerms, expected_revision: int, request_id: str, reason: InstructionReason):
+        """修订指令并完整重填条款。reason 先用 100 字以内的通俗中文说明变更原因，并提醒处理旧委托。"""
         return self._instruction_change(instruction_id, 'revise', expected_revision, request_id, reason, terms)
 
     def instruction_note(self, instruction_id: int, expected_revision: int, request_id: str, reason: str):

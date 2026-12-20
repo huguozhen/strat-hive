@@ -94,6 +94,13 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 - 运行和清仓期间每天触发一次助理内部巡检，有异常时按异常类型去重，同类间隔 24 小时、不同类型最短 15 分钟。升级后给未报备安排留出 15 分钟。巡检不自动向用户发群消息。查看 `review`、`notice` 和 `notice_result`，核实未报备、超时和异常。暂停或结束停止常规巡检，方向待定的草稿不催促。
 - 从 `scripts/skills/manager.md`、`manager-data.md` 和外部包的公共参考生成独立包，修改后运行 `python3 scripts/skills/generate.py`。已安装的外部经理由其平台自行更新。
 
+### 人工执行和加急
+
+- 每个策略按北京时间自然日统计新建指令。达到或超过建议量时先核实交易员负荷。10 条是建议量，撤回和重试不会增加统计，已提交再撤回仍占原来的 1 条。
+- 经理使用 `trader_watch_request` 提前至少 1 小时申请，向本人发送预约编号、策略、北京时间起止及理由。超过 20 分钟仅提醒。由本人在助理私聊确认或拒绝具体申请，助理使用 `trader_watch_decide` 留痕。经理通过 `trader_watch_query` 查询。三项记录复用策略活动，普通活动接口不能写入预约决定。预约不创建交易指令。
+- 指令的 `terms.watch_id` 关联同策略已确认的时段，生效区间须在时段内。程序只能校验显式关联的预约。条件单字段 `terms.trigger_condition` 提醒交易员手动设置，平台不连接券商执行。卡片及文本理由显示前 100 字，保留完整账本记录。
+- 重大异动时对新建或修订的有效指令标记 `terms.urgent=true`。Bridge 保存原通知的投递回执后，核对指令版本、可执行状态，再用飞书 [应用内加急接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/urgent_app) 提醒固定交易员。需要 `im:message.urgent` 及群内加急权限。普通通知、过期指令和重复事件不触发加急。加急失败或超时保留原消息并写日志，不重复投递，不使用短信或电话。加急接口接受请求不能证明交易员已读或下单。
+
 ## 切换与回退
 
 旧版本先停调度并停止新写入，备份账本、remote.json、订阅游标、未结指令和 OpenClaw 配置。复用原订阅名称与已核对的游标，将订阅 agent 切到新中台。先在副本测试，旧群缺失消息映射时只用明确编号。确认唯一接收端后撤销旧 steward 及其他宽授权，移除旧通用 Skill，再开放新入口。
