@@ -1,6 +1,6 @@
 """Desired hosting state. Only strategy IDs cross the business/platform boundary."""
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import threading
 import time
 
 from strathive.core.rules import LedgerError, require
+from .supervision import assess
 
 
 @dataclass
@@ -28,6 +29,20 @@ class Assignment:
     hint: str = ""
     pending_model: str | None = None
     pending_name: str | None = None
+    pending_runtime: str | None = None
+    pending_thinking: str | None = None
+    thinking: str = ""
+    effective_thinking: str = ""
+    skills: list[str] = field(default_factory=list)
+    # Existing assignments must never be greeted on upgrade.
+    welcome: str = "existing"
+    review: dict = field(default_factory=dict)
+    notice: str = ""
+    notice_at: int = 0
+    notice_result: str = ""
+    welcome_attempt: int = 0
+    verify_pending: bool = False
+    verification_warning: str = ""
     # False lets the owner talk in the manager's group without @. Needs the Feishu "all group messages" scope.
     mention: bool = True
 
@@ -72,11 +87,11 @@ class Coordinator:
     def __init__(self, registry, assistant, platform):
         self.registry, self.call, self.platform = registry, assistant, platform
 
-    def register(self, strategy, mode, *, chat=None, transfer=False, model=None, runtime=None, display_name=None):
+    def register(self, strategy, mode, *, chat=None, transfer=False, model=None, runtime=None, thinking=None, display_name=None):
         require(type(strategy) is int and strategy > 0, "positive strategy ID required")
         require(mode in {"managed", "external"}, "choose managed or external")
-        require(mode == "managed" or (model is runtime is display_name is None), "managed options only")
-        for value in (model, runtime, display_name):
+        require(mode == "managed" or (model is runtime is thinking is display_name is None), "managed options only")
+        for value in (model, runtime, thinking, display_name):
             require(value is None or (isinstance(value, str) and value.strip() == value and
                     0 < len(value) <= 128 and value.isprintable()), "invalid manager option")
         require(model is None or re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_./:+-]+", model), "expected provider/model")
@@ -91,7 +106,7 @@ class Coordinator:
             if mode == "managed":
                 agent = self.registry.name(strategy)
                 try:
-                    resolved, actual = self.platform.preflight(agent, current["name"], model, runtime)
+                    resolved, actual = self.platform.preflight(agent, current["name"], model, runtime, thinking)
                 except LedgerError as exc:
                     return dict(strategy=strategy, mode=mode, agent=agent, step="preflight",
                                 error=exc.code, hint=str(exc))
@@ -103,11 +118,15 @@ class Coordinator:
             if item:
                 require(item.step != "transferring", "finish the pending handoff first")
             if not item:
-                item = Assignment(strategy, mode)
+                item = Assignment(strategy, mode, welcome="pending" if mode == "managed" else "external")
             require(not chat or item.chat in (None, chat), "already bound to a different group")
             if mode == "managed":
+                item.verify_pending = True
                 item.model, item.runtime = resolved, actual
                 item.pending_model, item.pending_name = model, display_name
+                item.pending_runtime, item.pending_thinking = runtime, thinking
+                if thinking is not None:
+                    item.thinking = thinking
             item.chat = chat or item.chat
             require(not item.chat or not any(x.chat == item.chat and x.strategy != strategy
                                               for x in self.registry.all()), "group already claimed")
@@ -166,8 +185,9 @@ class Coordinator:
                         item.step = "route"
                         item.display_name = self.platform.bind(
                             agent, item.chat, sid=sid, title=identity["name"], mention=item.mention,
-                            model=item.pending_model, display_name=item.pending_name)
-                        item.pending_model = item.pending_name = None
+                            model=item.pending_model, display_name=item.pending_name, selected=item.model,
+                            runtime=item.pending_runtime, thinking=item.pending_thinking)
+                        item.pending_model = item.pending_name = item.pending_runtime = item.pending_thinking = None
                         if not ready:
                             item.step = "gateway"
                             name = self.platform.wait_for_agent(agent)
@@ -176,7 +196,20 @@ class Coordinator:
                         self.platform.session(agent, item.chat)
                         # Check and report jobs StratHive created before 0.5.2; managers schedule their own now.
                         item.step = "cleanup"
-                        self.platform.clear_jobs(agent)
+                        jobs = self.platform.clear_jobs(agent)
+                        if item.verify_pending:
+                            item.step = "verify"
+                            self.platform.verify_manager(agent, item)
+                            item.verify_pending = False
+                            item.verification_warning = ""
+                        elif item.welcome == "existing" and not item.skills and not item.verification_warning:
+                            # An upgrade must not take an existing manager offline on a diagnostic failure.
+                            try:
+                                self.platform.verify_manager(agent, item)
+                            except Exception as exc:
+                                item.verification_warning = getattr(exc, "code", type(exc).__name__)
+                        item.review = assess(self.platform.root / "workspaces" / agent, jobs, detail,
+                                             int(time.time()))
                     item.step = "ready"
             except Exception as exc:
                 item.error = getattr(exc, "code", type(exc).__name__)

@@ -13,11 +13,17 @@ test("only the owner's assistant session can delegate, and desk tools require th
   const agentId = "sh-aaaaaaaaaaaa-1";
   const registerTool = (factory, {name}) => {tools[name] = factory};
   plugin.register({pluginConfig:{directory, port:8644, owner:"ou_a", chat:"oc_d"},
-    registerTool});
+    runtime:{agent:{resolveThinkingPolicy:({agentRuntime,model})=>{
+      assert.equal(agentRuntime,"codex");
+      assert.equal(model,"demo");
+      return {levels:[{id:"high"}]};
+    }}}, registerTool});
   const owner = {agentId:"main", sessionKey:"agent:main:feishu:direct:ou_a"};
   const manager = {agentId, sessionKey:"agent:"+agentId+":feishu:group:oc_b"};
   assert.ok(tools.strathive_host(owner));
   assert.ok(tools.strathive_call(manager));
+  assert.ok(tools.strathive_call({...manager,sessionKey:"agent:"+agentId+":cron:daily:run:42"}));
+  assert.equal(tools.strathive_call({...manager,backgroundRun:{}}),null);
   assert.equal(tools.strathive_host(manager), null);
   assert.equal(tools.strathive_host({...owner,backgroundRun:{}}), null);
   assert.equal(tools.strathive_call({...owner,sessionKey:"agent:main:main"}), null);
@@ -28,7 +34,10 @@ test("only the owner's assistant session can delegate, and desk tools require th
     return {json: async () => ({result:"已记录"})};
   });
   const registration = {op:"register", strategy:5, mode:"managed", model:"openai/demo",
-    runtime:"codex", display_name:"自由探索经理"};
+    runtime:"codex", thinking:"high", display_name:"自由探索经理"};
+  const unsupported = await tools.strathive_host(owner).execute("register", {...registration,thinking:"adaptive"});
+  assert.equal(unsupported.details.error,"invalid_thinking");
+  assert.equal(calls.length,0);
   await tools.strathive_host(owner).execute("register", registration);
   assert.deepEqual(calls.pop(), {...registration, session:owner.sessionKey, agent:owner.agentId});
   const desk = {agentId:"instruction",sessionKey:"agent:instruction:feishu:group:oc_d"};

@@ -1,4 +1,4 @@
-from strathive.core.events import local, STOP
+from strathive.core.events import brief_reason, local, STOP
 from decimal import Decimal
 import re
 
@@ -102,9 +102,13 @@ def order(d, notice="", intents=None):
         if d.get("amount") is not None:
             amount = Decimal(d["amount"])
             elements.append(md(f"成交金额 **{amount:,.2f} 元**　·　均价 **{amount / filled:.4f}**"))
-    reason = plain(d.get("reason", ""))
+    if terms.get("trigger_condition"):
+        elements.append(dict(tag="div", text=text("触发条件（请在券商端手动设置）　" + terms["trigger_condition"])))
+    if terms.get("watch_id"):
+        elements.append(md(f"盯盘预约 #{terms['watch_id']}"))
+    reason = brief_reason(d.get("reason") or "")
     if reason:
-        elements.extend([hr, md("**依据**　" + reason[:30] + ("…" if len(reason) > 30 else ""))])
+        elements.extend([hr, dict(tag="div", text=text("依据　" + reason))])
     if notice and notice != "新指令":
         elements.append(md(plain(notice)))
     if active:
@@ -119,7 +123,7 @@ def order(d, notice="", intents=None):
     elif d["status"] in ("expired", "suspended", "cancelled"):
         elements.append(md(STOP))
     return card(
-        f"指令 #{d['instruction_id']} · {direction(d['side'])}　{d['security_name']} · {d['code']}",
+        ("【紧急】" if active and terms.get("urgent") else "") + f"指令 #{d['instruction_id']} · {direction(d['side'])}　{d['security_name']} · {d['code']}",
         f"{d['strategy_name']}　/　第 {d['revision']} 版　/　{status}",
         theme,
         elements,

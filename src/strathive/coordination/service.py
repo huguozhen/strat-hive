@@ -8,6 +8,7 @@ import logging
 import re
 from pathlib import Path
 import threading
+import time
 
 import httpx
 from mcp import ClientSession
@@ -24,6 +25,7 @@ from strathive.remote.feishu import FeishuSender
 from strathive.remote.instruction_inbox import InstructionInbox
 
 from .desk import Desk
+from .supervision import follow_up, retry_welcome
 from .card_flow import CardFlow
 from .hosting import Coordinator, Registry
 
@@ -70,6 +72,23 @@ class Bridge:
         self.wake = threading.Event()
         self.stop = threading.Event()
 
+    def follow_ups(self):
+        since = int(time.time())
+        # The operator lock guarantees no other serving worker is delivering a greeting.
+        with self.host.registry.lock:
+            for item in self.host.registry.all():
+                if item.welcome == "sending":
+                    item.welcome = "unknown"
+                    self.host.registry.save(item)
+        while not self.stop.wait(10):
+            for item in self.host.registry.all():
+                if self.stop.is_set():
+                    return
+                try:
+                    follow_up(self.host, item.strategy, since)
+                except Exception as exc:
+                    log.warning("strategy=%d followup error=%s", item.strategy, type(exc).__name__)
+
     def reconcile(self):
         while not self.stop.is_set():
             self.wake.clear()
@@ -101,12 +120,15 @@ class Bridge:
                 return [dict(asdict(x), agent=self.host.registry.name(x.strategy)) for x in self.host.registry.all()]
             if op == "route":
                 return self.host.route(payload["strategy"])
+            if op == "retry_welcome":
+                return retry_welcome(self.host, payload["strategy"])
             if op == "mention":
                 return self.host.set_mention(payload["strategy"], payload.get("require_mention"))
             if op == "register":
                 # A remote request cannot switch an existing manager or select an arbitrary chat.
                 result = self.host.register(payload["strategy"], payload["mode"], model=payload.get("model"),
-                                            runtime=payload.get("runtime"), display_name=payload.get("display_name"))
+                                            runtime=payload.get("runtime"), thinking=payload.get("thinking"),
+                                            display_name=payload.get("display_name"))
                 if result["error"]:
                     self.wake.set()
                 return result
@@ -140,6 +162,8 @@ def create_app(bridge):
     @asynccontextmanager
     async def lifespan(app):
         thread = threading.Thread(target=bridge.reconcile, daemon=True)
+        worker = threading.Thread(target=bridge.follow_ups, daemon=True)
+        worker.start()
         thread.start()
         try:
             yield
@@ -147,6 +171,7 @@ def create_app(bridge):
             bridge.stop.set()
             bridge.wake.set()
             await run_in_threadpool(thread.join, 60)
+            await run_in_threadpool(worker.join, 5)
 
     async def post(request: Request):
         internal = request.url.path == "/bridge"

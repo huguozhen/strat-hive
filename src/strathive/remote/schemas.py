@@ -61,6 +61,9 @@ class Fees(TypedDict, total=False):
     transfer_fee: Amount | None
 
 
+InstructionReason = Annotated[str, Field(description="先用 100 字以内的通俗中文说明依据、风险和时效。通知展示前 100 字，账本保留全文。")]
+
+
 @with_config(STRICT)
 class InstructionTerms(TypedDict):
     quantity_min: Count
@@ -69,6 +72,9 @@ class InstructionTerms(TypedDict):
     price_max: NotRequired[Amount | None]
     valid_from: Time
     valid_until: Time
+    urgent: NotRequired[Annotated[bool, Field(strict=True, description="重大异动才标记紧急，尝试飞书应用内加急")]]
+    trigger_condition: NotRequired[Annotated[str, Field(max_length=100, description="交易员在券商端设置的触发条件")]]
+    watch_id: NotRequired[Annotated[int, Field(strict=True, gt=0, description="依赖人工盯盘时填写已确认的预约编号")]]
 
 
 @with_config(STRICT)

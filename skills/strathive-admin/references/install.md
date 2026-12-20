@@ -92,7 +92,7 @@ strathive remote service status
 ### 前提，由用户完成
 
 1. 已安装 OpenClaw，已完成 `openclaw onboard`，主 Agent 能正常对话。模型、鉴权和飞书设置会原样保留。
-2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取本人私聊和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。若要在投资经理群里免 @ 对话，还需开通接收群内全部消息的权限（敏感权限，通常要管理员审批），默认不需要。
+2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取本人私聊和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。若要在投资经理群里免 @ 对话，还需开通接收群内全部消息的权限（敏感权限，通常要管理员审批），默认不需要。指令加急需要开通并发布 `im:message.urgent`，并允许机器人在指令群加急自己发出的消息。仅使用应用内加急，目标固定为交易员。加急失败时保留普通通知和日志，禁止重发交易指令来测试。
 3. 用户自己建一个私有群，作为"指令中台"。群里只有用户本人和这个机器人。
 
 4. 本机已有 Hermes 或其他接收推送的服务时，先确认端口：`ss -ltnp | grep -E ':8644\b'`。8644 被占用时，为协调进程另选一个空闲端口，下文的 `port` 和推送地址一起改。不要为了腾端口停掉别的服务。
@@ -177,7 +177,13 @@ strathive-bridge status --config "$D/config.json"
 
 ### 投资经理
 
-托管经理是功能完备的 Agent，在自己的工作目录 `$D/workspaces/<Agent 名>/` 中读写文件、执行命令、联网检索、使用 Skill，自己安排看盘和汇报的定时任务。StratHive 不替它安排检查或汇报，用户需要时直接在群里告诉经理，或让助理转告。业务边界写在经理的 `AGENTS.md` 和 Skill 中：只操作本策略及其资金，账本只通过 `strathive_call` 读写。经理所用的 Agent 自带成熟的沙箱能力时，可以按需开启，没有不强求。
+托管经理是功能完备的 Agent，在自己的工作目录 `$D/workspaces/<Agent 名>/` 中读写文件、执行命令、联网检索、使用 Skill，自己安排看盘和汇报的定时任务。方向明确后，经理主动安排并验证唤醒任务，助理按约定独立核查。登记成功不能证明这些任务已经运行。业务边界写在经理的 `AGENTS.md` 和 Skill 中：只操作本策略及其资金，账本只通过 `strathive_call` 读写。经理所用的 Agent 自带成熟的沙箱能力时，可以按需开启，没有不强求。
+
+Bridge 将 `strathive-manager-openclaw` 复制到托管工作区。使用独立 Data 时，另从实例 Data 仓库的 `skills/strathive-data-service/` 安装完整消费 Skill 到当前 OpenClaw 配置的共享 Skill 目录，包含脚本。已有共享安装时直接复用，避免在工作区留下遮蔽共享更新的副本。用当前配置的 `openclaw skills list --agent <经理ID> --eligible` 和经理实际反馈核对两项名称。外部经理在自己的平台安装和更新 `strathive-manager` 与 `strathive-data-service`。不要授予数据维护 Skill 或上游凭证。
+
+`register` 支持 `runtime`、`model`、`thinking` 和 `display_name`。经理专属设置写入该经理的 models 和 thinkingDefault。检查群会话是否覆盖默认值。Bridge 首次登记核对两项 Skill，优先复用共享消费 Skill。未安装时可从配置 data_skill 指定的完整目录或本实例 Data 工作区仓库复制。升级前备份工作区，旧版托管经理 Skill 自动移到 Bridge 的 backups。仅首次新聘的托管经理自动发送欢迎消息。
+
+用 `list` 检查投递与唤醒情况。`step=ready` 表示登记就绪，欢迎消息以 `welcome=sent` 为准。若为 `unknown`，先核实原任务已结束且群里没有收到消息，再由助理调用 `retry_welcome`。策略运行或清仓期间，查看 `review`、`notice`、`notice_result`，核对经理的下次唤醒安排和实际执行记录。
 
 协调进程只维护经理条目中的工作目录、业务工具和默认显示名，以及 `AGENTS.md` 中 `strathive:begin` 到 `strathive:end` 之间的内容。用户为某个经理单独设置的模型、运行时（例如 `claude-cli`）、身份和自定义名称都会保留。
 
@@ -234,7 +240,7 @@ strathive-bridge check --config "$D/config.json"
 | 阶段 | 需要的权限 |
 |---|---|
 | 安装与升级 | 主 Agent 能执行本机命令。`openclaw onboard` 默认的 `tools.profile=full` 即可。`apt install` 和 `loginctl enable-linger` 由用户授权执行 |
-| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台仅使用记账和查询专用工具。每位投资经理只有 `strathive_call`，只能管理一条策略 |
+| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台仅使用记账和查询专用工具。经理通过 `strathive_call` 只管理一条策略，可使用自身工作区工具和已配置的数据中台协作路由 |
 
 验收完成并输出报告后，询问用户是否收紧助理的权限。这是最后一步：执行后，当前会话可能立即失去执行命令的能力。
 
@@ -257,6 +263,6 @@ strathive-bridge permissions --config "$D/config.json" --level daily
 
 升级时更新 Bridge、OpenClaw 插件和助理 Skill，备份 OpenClaw 配置。用服务账号和相同 profile 操作。日常显示名与内部 ID 独立，保留原工作区和群会话。
 
-1. 在 OpenClaw 的 agents.defaults.models 中为指定 provider/model 配置 agentRuntime.id。使用 codex 时通过 openclaw plugins list 检查插件，缺失时安装官方 @openclaw/codex 并启用 codex。按所选认证方式执行 openclaw models auth login --provider openai，或按插件配置核对 Codex 登录及 homeScope。使用 claude-cli 时检查服务 PATH 和上文 Anthropic 认证。不要把凭证发给助理。共享模型有其他使用者时先核对影响。
-2. Bridge 在运行时优先用助理的 strathive_host register。用 CLI 时需先停协调进程，以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --display-name 自由探索经理 登记。预检按拟用经理运行 models status --agent，读取认证与运行时状态。失败时根据 hint 修复再登记。需要指定经理 ID 登录时取预检回执的 agent。操作完成后恢复协调进程。
+1. 按经理选择 openclaw、codex 或 claude-cli，保留共享默认值。使用 codex 时通过 openclaw plugins list 检查插件，缺失时安装官方 @openclaw/codex 并启用 codex。按所选认证方式执行 openclaw models auth login --provider openai，或按插件配置核对 Codex 登录及 homeScope。使用 claude-cli 时检查服务 PATH 和上文 Anthropic 认证。不要把凭证发给助理。共享模型有其他使用者时先核对影响。
+2. Bridge 在运行时优先用助理的 strathive_host register。用 CLI 时需先停协调进程，以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --thinking high --display-name 自由探索经理 登记。预检按拟用经理运行 models status --agent，读取认证与运行时状态。失败时根据 hint 修复再登记。需要指定经理 ID 登录时取预检回执的 agent。操作完成后恢复协调进程。
 3. 若有配置操作占锁或 Gateway 仍未加载新经理，等待活跃任务结束后再重载。用 openclaw gateway call agents.list --json 和 strathive-bridge status --config 配置路径 核对。Bridge 会复用现有群并续办。通过原群确认能回复和查询本策略。换模型后检查原会话的模型覆盖及运行时绑定，必要时另开会话验证，保留原历史。

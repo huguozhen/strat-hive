@@ -12,10 +12,20 @@ def primary(model):
     return model.get("primary") if isinstance(model, dict) else model
 
 
-def set_model(entry, model):
+RUNTIMES = ("openclaw", "codex", "claude-cli")
+THINKING = ("off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max", "ultra", "persistent")
+
+
+def set_model(entry, model, *, selected=None, runtime=None, thinking=None):
     if model:
         current = entry.get("model")
         entry["model"] = dict(current, primary=model) if isinstance(current, dict) else model
+    if runtime:
+        require(runtime in RUNTIMES and selected and "/" in selected, "需要可解析的模型与运行时。", "runtime_mismatch")
+        entry.setdefault("models", {}).setdefault(selected, {})["agentRuntime"] = {"id": runtime}
+    if thinking is not None:
+        require(thinking in THINKING, "不支持的推理强度。", "invalid_thinking")
+        entry["thinkingDefault"] = thinking
 
 
 def model_status(command, config_path, cfg, agent):
@@ -32,7 +42,7 @@ def model_status(command, config_path, cfg, agent):
             raise LedgerError("model_status_failed", "请检查 OpenClaw 配置、配置锁及 models status --json。") from exc
 
 
-def preflight(platform, command, agent, title, model, runtime):
+def preflight(platform, command, agent, title, model, runtime, thinking=None):
     cfg = json.loads(platform.config_path.read_text())
     agents = cfg["agents"]
     entry = agents["entries"].setdefault(agent, {})
@@ -40,9 +50,9 @@ def preflight(platform, command, agent, title, model, runtime):
     require(not entry or entry.get("workspace") == workspace, "agent collision")
     entry["workspace"] = workspace
     entry.setdefault("name", title)
-    set_model(entry, model)
     defaults = agents.get("defaults", {})
-    selected = primary(entry.get("model")) or primary(defaults.get("model"))
+    selected = model or primary(entry.get("model")) or primary(defaults.get("model"))
+    set_model(entry, model, selected=selected, runtime=runtime, thinking=thinking)
     status = model_status(command, platform.config_path, cfg, agent)
     resolved = status.get("resolvedDefault") or status.get("defaultModel")
     require(resolved and (not model or model in (resolved, status.get("defaultModel"))),
@@ -56,9 +66,11 @@ def preflight(platform, command, agent, title, model, runtime):
         for key in ("*", provider + "/*", selected, resolved):
             policy = (models.get(key) or {}).get("agentRuntime", policy)
     actual = policy.get("id") or (routes[0]["runtime"] if len(routes) == 1 else "openclaw")
-    require(not runtime or runtime == actual, "请先为该模型配置匹配的 agentRuntime.id，避免改动共享默认值。",
+    require(actual in RUNTIMES and (not runtime or runtime == actual), "请检查该模型支持的运行时。",
             "runtime_mismatch")
     route = next((r for r in routes if r["runtime"] == actual), None)
+    if routes and route is None:
+        raise LedgerError("runtime_mismatch", "请核对该模型的运行时认证路由。")
     if actual == "claude-cli":
         backend = defaults.get("cliBackends", {}).get(actual, {})
         require(shutil.which(backend.get("command", "claude")), "请安装 Claude Code 并检查服务 PATH。",

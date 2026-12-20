@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import time
@@ -37,6 +38,7 @@ class InstructionInbox:
         self.path, self.source, self.secret = path, source, secret
         self.chat, self.owner, self.send, self.clock = chat, owner, send, clock
         self.send_instruction = None
+        self.after_delivery = None
         with closing(sqlite3.connect(path)) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS delivery (
                 source TEXT NOT NULL, event TEXT NOT NULL, digest TEXT NOT NULL,
@@ -99,6 +101,12 @@ class InstructionInbox:
                 return 503
             with db:
                 db.execute("UPDATE delivery SET message=? WHERE source=? AND event=?", (message, *key))
+        # A buzz is best effort. Commit the primary receipt first, even on failure or webhook replay.
+        if self.after_delivery and not probe:
+            try:
+                self.after_delivery(payload, message)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("post-delivery event=%s failure=%s", event, type(exc).__name__)
         return 200
 
     def resolve(self, *, chat: str, sender: str, parent_id: str,

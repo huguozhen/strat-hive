@@ -169,7 +169,7 @@ class Platform:
 
     def cli(self, *args):
         output = subprocess.run([*openclaw_command(self.cfg), *args, "--json"], capture_output=True,
-                                text=True, check=True, timeout=55)
+                                text=True, check=True, timeout=255 if '--expect-final' in args else 55)
         return json.loads(output.stdout)
 
     def token_file(self, agent):
@@ -200,11 +200,22 @@ class Platform:
 
     def skill(self, workspace, role):
         name = "strathive-" + role
-        shutil.copytree(Path(self.cfg["skills"]) / name, workspace / "skills" / name, dirs_exist_ok=True)
+        def copy_changed(source, target):
+            if not Path(target).is_file() or Path(source).read_bytes() != Path(target).read_bytes():
+                shutil.copy2(source, target)
+        shutil.copytree(Path(self.cfg["skills"]) / name, workspace / "skills" / name,
+                        dirs_exist_ok=True, copy_function=copy_changed)
 
     def workspace(self, agent, sid):
         path = self.root / "workspaces" / agent
-        self.skill(path, "manager")
+        self.skill(path, "manager-openclaw")
+        legacy = path / "skills/strathive-manager"
+        if legacy.exists():
+            require(not legacy.is_symlink() and (legacy / "SKILL.md").is_file(),
+                    "请核对旧经理 Skill 目录。", "skill_conflict")
+            backup = self.root / "backups" / f"{agent}-manager-{time.time_ns()}"
+            backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            legacy.rename(backup)
         target = path / "AGENTS.md"
         current = target.read_text() if target.exists() else ""
         updated = agents_block(current, manager_brief(sid, path))
@@ -397,10 +408,11 @@ class Platform:
         if ours != [binding]:
             cfg["bindings"] = [binding] + [b for b in cfg["bindings"] if b not in ours]
 
-    def preflight(self, agent, title, model, runtime):
-        return onboarding.preflight(self, openclaw_command(self.cfg), agent, title, model, runtime)
+    def preflight(self, agent, title, model, runtime, thinking=None):
+        return onboarding.preflight(self, openclaw_command(self.cfg), agent, title, model, runtime, thinking)
 
-    def bind(self, agent, chat, *, sid, title, mention=True, model=None, display_name=None):
+    def bind(self, agent, chat, *, sid, title, mention=True, model=None, display_name=None,
+             selected=None, runtime=None, thinking=None):
         require(chat != self.cfg["desk"], "reserved group")
         original = self.config_path.read_text()
         cfg = json.loads(original)
@@ -417,7 +429,7 @@ class Platform:
         self.feishu.verify(chat)
         entries[agent] = manager_entry(entries.get(agent), workspace, sid, title)
         entry = entries[agent]
-        onboarding.set_model(entry, model)
+        onboarding.set_model(entry, model, selected=selected, runtime=runtime, thinking=thinking)
         if display_name:
             entry["name"] = display_name
             entry.setdefault("identity", {})["name"] = display_name
@@ -436,7 +448,7 @@ class Platform:
         add(entries["main"]["tools"]["agentToAgent"]["send"], agent)
         ownership(cfg)
         self._connect_data(cfg, write=True)
-        if (model or display_name) and cfg != json.loads(original):
+        if (model or runtime or thinking or display_name) and cfg != json.loads(original):
             self.backup(original)
         self._write(original, cfg)
         identity = Path(workspace) / "IDENTITY.md"
@@ -500,23 +512,92 @@ class Platform:
                                json.dumps({"key": key, "agentId": agent}))
             require(created.get("key") == key, "failed to initialize session")
 
+    def dispatch(self, agent, chat, message, key):
+        if chat:
+            self.feishu.verify(chat)
+            session = f"agent:{agent}:feishu:group:{chat}"
+        else:
+            session = f"agent:main:feishu:direct:{self.feishu.owner}"
+        params = dict(agentId=agent, sessionKey=session, message=message, deliver=bool(chat),
+                      idempotencyKey=key, createSessionIfMissing=False)
+        if chat:
+            params.update(replyTo="chat:" + chat, replyChannel="feishu", replyAccountId=self.account())
+        result = self.cli("gateway", "call", "agent", "--expect-final", "--timeout", "240000",
+                          "--params", json.dumps(params, ensure_ascii=False))
+        if not chat:
+            return "completed" if result.get("status") == "ok" else "unknown"
+        receipt = (result.get("result") or result).get("deliveryStatus") or {}
+        if receipt.get("status") == "sent" and receipt.get("succeeded") is True:
+            return "sent"
+        return receipt["status"] if receipt.get("status") in ("failed", "suppressed") else "unknown"
+
+    def verify_manager(self, agent, item):
+        def eligible():
+            result = self.cli("skills", "list", "--agent", agent, "--eligible")
+            return {s["name"] for s in result["skills"] if s.get("eligible", True)}
+
+        manager, data = "strathive-manager-openclaw", "strathive-data-service"
+        names = eligible()
+        if data not in names:
+            # Prefer the profile's shared consumer. Never overwrite an operator-managed installation.
+            repo = self.root / "workspaces/data/data-service"
+            source = Path(self.cfg.get("data_skill", repo / "skills" / data))
+            dest = self.root / "workspaces" / agent / "skills" / data
+            if (source / "SKILL.md").is_file() and not dest.exists():
+                shutil.copytree(source, dest)
+                names = eligible()
+        item.skills = sorted(names & {manager, data})
+        require(len(item.skills) == 2, "请检查经理和数据消费 Skill 的安装、依赖及授权。", "skills_missing")
+        key = f"agent:{agent}:feishu:group:{item.chat}"
+        rows = self.cli("gateway", "call", "sessions.list", "--params",
+                        json.dumps({"agentId": agent, "search": key}))["sessions"]
+        row = next((s for s in rows if s["key"] == key), None)
+        require(row, "等待经理群会话加载。", "session_missing")
+        model = f"{row.get('modelProvider')}/{row.get('model')}"
+        runtime = (row.get("agentRuntime") or {}).get("id")
+        require((not item.model or item.model == model) and (not item.runtime or item.runtime == runtime),
+                "实际模型或运行时不符，请核对群会话覆盖和 Gateway 加载状态。", "session_mismatch")
+        if not item.model and row.get("modelProvider") and row.get("model"):
+            item.model = model
+        if not item.runtime and runtime:
+            item.runtime = runtime
+        item.effective_thinking = row.get("thinkingLevel") or row.get("thinkingDefault") or ""
+        if item.thinking:
+            levels = {x["id"] for x in row.get("thinkingLevels", [])}
+            require(item.thinking in levels and item.thinking == item.effective_thinking,
+                    "请核对模型支持的推理档位和群会话覆盖。", "thinking_mismatch")
+
     def clear_jobs(self, agent):
         """Remove the check and report jobs StratHive created before 0.5.2. Jobs the manager made stay."""
         prefix = "strathive." + agent + "."
+        kept = []
         for job in self.cli("cron", "list", "--all", "--agent", agent)["jobs"]:
             if str(job.get("name", "")).startswith(prefix) and job.get("agentId") == agent:
                 self.cli("cron", "rm", job["id"])
+            elif job.get("agentId") == agent and job.get("enabled"):
+                kept.append(job)
+        return kept
 
 
 BEGIN, END = "<!-- strathive:begin -->", "<!-- strathive:end -->"
 
 
 def manager_brief(sid, path):
-    return (f"你是策略 #{sid} 的投资经理，负责这条策略的研究、开发迭代和运行。按 strathive-manager 工作，"
-            "先用 strathive_call 查本策略。\n\n"
-            f"工作目录是 {path}，开发文件、回测和脚本放在这里。像平常一样读写文件、执行命令、联网检索、使用 Skill，"
-            "需要定时看盘或汇报时自己安排定时任务。\n\n"
-            "业务边界：只操作本策略及其资金，账本只通过 strathive_call 读写，不碰其他策略、助理和系统的凭证与配置。")
+    return (
+        f"你是策略 #{sid} 的投资经理。按本人指定的方向开发、验证、迭代并维护投资方法，在资金、风险和授权范围内"
+        "争取尽可能高的长期净收益，达成约定的绩效目标。综合运用基本面、公告、行业调研、市场观察、量化分析与编程。"
+        "有依据时提出可执行的交易指令，无信号时保留判断依据。\n\n"
+        "首次接手先读 strathive-manager-openclaw 和 strathive-data-service，用 strathive_call 核对本策略及状态。"
+        "在本策略飞书群简短问好，方向未定时等本人分配，已有明确方向则直接衔接。勿重复迎新。"
+        "OpenClaw 原生、Claude Code 和 Codex 都用飞书文字与本人沟通，不依赖 Control UI、终端或本地弹窗。"
+        "内部回复不代表群内送达，无法投递时如实报告。\n\n"
+        "方向确定后优先建立并验证自主唤醒计划，按经理 Skill 在工作区维护 WAKE.json，供助理定期核查。"
+        "已有计划先查重。草稿只研究，运行中按策略节奏主动检查，暂停停决策，清仓只做退出，结束停任务。"
+        "每次唤醒先重新核对状态，调度失败及时报告。\n\n"
+        f"工作目录是 {path}，在这里读写文件、执行命令、研究和回测。按经理 Skill 的数据中台指南复用共享数据。"
+        "缺少 Skill 或路由时报告并请本人转达需求，不自行登录上游。"
+        "只操作本策略及其资金，账本只通过 strathive_call 读写，不碰其他策略、助理和系统的凭证与配置。"
+    )
 
 
 def agents_block(text, body):
@@ -535,6 +616,10 @@ def manager_entry(entry, workspace, sid, title):
     Managers are complete agents (#45): entries 0.5.0 and 0.5.1 cut down to the minimal profile get full tools back."""
     entry = dict(entry or {})
     entry["workspace"] = workspace
+    if isinstance(entry.get("skills"), list):
+        entry["skills"] = [s for s in entry["skills"] if s != "strathive-manager"]
+        for name in ("strathive-manager-openclaw", "strathive-data-service"):
+            add(entry["skills"], name)
     if not entry.get("name") or re.fullmatch(r"投资经理 (?:· .*（#\d+）|#\d+)", str(entry["name"])):
         entry["name"] = manager_name(sid, title)
     own = dict(entry.get("tools") or {})
