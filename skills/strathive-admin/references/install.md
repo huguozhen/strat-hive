@@ -181,7 +181,9 @@ strathive-bridge status --config "$D/config.json"
 
 Bridge 将 `strathive-manager-openclaw` 复制到托管工作区。使用独立 Data 时，另从实例 Data 仓库的 `skills/strathive-data-service/` 安装完整消费 Skill 到当前 OpenClaw 配置的共享 Skill 目录，包含脚本。已有共享安装时直接复用，避免在工作区留下遮蔽共享更新的副本。用当前配置的 `openclaw skills list --agent <经理ID> --eligible` 和经理实际反馈核对两项名称。外部经理在自己的平台安装和更新 `strathive-manager` 与 `strathive-data-service`。不要授予数据维护 Skill 或上游凭证。
 
-`register` 支持 `runtime`、`model`、`thinking` 和 `display_name`。经理专属设置写入该经理的 models 和 thinkingDefault。检查群会话是否覆盖默认值。Bridge 首次登记核对两项 Skill，优先复用共享消费 Skill。未安装时可从配置 data_skill 指定的完整目录或本实例 Data 工作区仓库复制。升级前备份工作区，旧版托管经理 Skill 自动移到 Bridge 的 backups。仅首次新聘自动欢迎，投递结果与唤醒巡检见[部署说明](https://github.com/huguozhen/strat-hive/blob/main/docs/F006-agent-collaboration/02-deploy.md)。
+`register` 支持 `runtime`、`model`、`thinking` 和 `display_name`。经理专属设置写入该经理的 models 和 thinkingDefault。检查群会话是否覆盖默认值。Bridge 首次登记核对两项 Skill，优先复用共享消费 Skill。未安装时可从配置 data_skill 指定的完整目录或本实例 Data 工作区仓库复制。升级前备份工作区，旧版托管经理 Skill 自动移到 Bridge 的 backups。仅首次新聘的托管经理自动发送欢迎消息。
+
+用 `list` 检查投递与唤醒情况。`step=ready` 表示登记就绪，欢迎消息以 `welcome=sent` 为准。若为 `unknown`，先核实原任务已结束且群里没有收到消息，再由助理调用 `retry_welcome`。策略运行或清仓期间，查看 `review`、`notice`、`notice_result`，核对经理的下次唤醒安排和实际执行记录。
 
 协调进程只维护经理条目中的工作目录、业务工具和默认显示名，以及 `AGENTS.md` 中 `strathive:begin` 到 `strathive:end` 之间的内容。用户为某个经理单独设置的模型、运行时（例如 `claude-cli`）、身份和自定义名称都会保留。
 
