@@ -295,6 +295,11 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     assert "data" in cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
     brief = p.root / "workspaces" / agent / "AGENTS.md"
     assert data_agent.BEGIN in brief.read_text()
+    before = brief.read_text()
+    p.workspace(agent, 6)
+    assert brief.read_text() == before
+    assert data_agent.group_key("data", (p.root / "data.group").read_text().strip()) in before
+    assert (brief.parent / "skills/strathive-manager/references/data.md").is_file()
     p.detach(agent, chat)
     assert data_agent.BEGIN not in brief.read_text()
     cfg = json.loads(p.config_path.read_text())
@@ -345,6 +350,11 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     result = host.sync(sid)
     assert result["step"] == "ready" and result["display_name"] == "王经理"
     assert len(p.feishu.groups) == len(p.sessions) == 1
+    workspace = p.root / "workspaces" / agent
+    brief = (workspace / "AGENTS.md").read_text()
+    assert f"策略 #{sid}" in brief
+    assert all(term in brief for term in ("strathive-manager", "strathive-data-service", "飞书", "自主唤醒"))
+    assert not p.jobs  # Only the manager knows the mandate and its execution cadence.
     entry = json.loads(p.config_path.read_text())["agents"]["entries"][agent]
     assert entry["identity"]["name"] == "王经理" and entry["model"] == model
     route["status"] = "missing"

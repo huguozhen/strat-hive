@@ -54,7 +54,7 @@ export PATH="$PWD/.venv/bin:$PATH"
 strathive --help
 ```
 
-把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive-manager`，并按下文接入 MCP 服务。
+把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive-manager`，并按下文接入 MCP 服务。使用独立 Data 时，还应安装实例提供的 `strathive-data-service`。托管与外部经理的接入区别见[聘请流程](skills/strathive-assistant/references/hiring.md)和[数据中台指南](skills/strathive-manager/references/data.md)。
 
 ## 业务 MCP 服务
 

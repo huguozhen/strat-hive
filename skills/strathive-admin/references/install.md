@@ -177,7 +177,11 @@ strathive-bridge status --config "$D/config.json"
 
 ### 投资经理
 
-托管经理是功能完备的 Agent，在自己的工作目录 `$D/workspaces/<Agent 名>/` 中读写文件、执行命令、联网检索、使用 Skill，自己安排看盘和汇报的定时任务。StratHive 不替它安排检查或汇报，用户需要时直接在群里告诉经理，或让助理转告。业务边界写在经理的 `AGENTS.md` 和 Skill 中：只操作本策略及其资金，账本只通过 `strathive_call` 读写。经理所用的 Agent 自带成熟的沙箱能力时，可以按需开启，没有不强求。
+托管经理是功能完备的 Agent，在自己的工作目录 `$D/workspaces/<Agent 名>/` 中读写文件、执行命令、联网检索、使用 Skill，自己安排看盘和汇报的定时任务。方向明确后，经理主动安排并验证唤醒任务，助理按约定独立核查。登记成功不能证明这些任务已经运行。业务边界写在经理的 `AGENTS.md` 和 Skill 中：只操作本策略及其资金，账本只通过 `strathive_call` 读写。经理所用的 Agent 自带成熟的沙箱能力时，可以按需开启，没有不强求。
+
+Bridge 将 `strathive-manager` 复制到托管工作区。使用独立 Data 时，另从实例 Data 仓库的 `skills/strathive-data-service/` 安装完整消费 Skill 到当前 OpenClaw 配置的共享 Skill 目录，包含脚本。已有共享安装时直接复用，避免在工作区留下遮蔽共享更新的副本。用当前配置的 `openclaw skills list --agent <经理ID> --eligible` 和经理实际反馈核对两项名称。外部经理在自己的平台安装和更新这两个目录。不要授予数据维护 Skill 或上游凭证。
+
+`register` 不接受推理强度。按本人意愿和当前模型、运行时支持的档位，备份后仅配置该经理的 `agents.entries.<经理ID>.thinkingDefault`，校验配置并核对群会话是否覆盖默认值。无法核实时向本人报告，勿改共享默认值。登记时的 `runtime` 用于校验预期运行时。
 
 协调进程只维护经理条目中的工作目录、业务工具和默认显示名，以及 `AGENTS.md` 中 `strathive:begin` 到 `strathive:end` 之间的内容。用户为某个经理单独设置的模型、运行时（例如 `claude-cli`）、身份和自定义名称都会保留。
 
@@ -234,7 +238,7 @@ strathive-bridge check --config "$D/config.json"
 | 阶段 | 需要的权限 |
 |---|---|
 | 安装与升级 | 主 Agent 能执行本机命令。`openclaw onboard` 默认的 `tools.profile=full` 即可。`apt install` 和 `loginctl enable-linger` 由用户授权执行 |
-| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台仅使用记账和查询专用工具。每位投资经理只有 `strathive_call`，只能管理一条策略 |
+| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台仅使用记账和查询专用工具。经理通过 `strathive_call` 只管理一条策略，可使用自身工作区工具和已配置的数据中台协作路由 |
 
 验收完成并输出报告后，询问用户是否收紧助理的权限。这是最后一步：执行后，当前会话可能立即失去执行命令的能力。
 

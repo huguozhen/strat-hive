@@ -2,7 +2,7 @@
 
 [设计](README.md) · [飞书联调](01-feishu-probe.md)
 
-只使用外部投资经理时，直接在服务机上授予单个策略的凭证并复制 `strathive-manager` 目录即可。以下步骤用于希望同时使用 OpenClaw 和飞书的部署。默认用助理私聊处理账户与生命周期，指令中台群处理本人回单，每条托管策略一个群。
+只使用外部投资经理时，在服务机上授予单策略凭证，安装 `strathive-manager` 和本实例提供的 `strathive-data-service`。以下步骤用于希望同时使用 OpenClaw 和飞书的部署。默认用助理私聊处理账户与生命周期，指令中台群处理本人回单，每条托管策略一个群。
 
 ## 准备
 
@@ -78,12 +78,13 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 ## 日常操作与验收
 
 - 先执行 `strathive remote notify test desk`。检查飞书收到测试原文，测试消息不可用于操作指令。再执行[真实群验收](01-feishu-probe.md)。收不到消息先检查应用权限、群白名单、订阅密钥和游标，拒绝扩大群历史权限作为默认修复方式。
-- 助理建档后调用 strathive_host 的 register。参数示例为 `{"strategy":42,"mode":"managed","interval":3600,"report":"20:00"}`。更新时传完整计划，省略某项即关闭。草稿可汇报，运行中定时检查，暂停停检查，清仓使用退出任务，结束撤权、解除绑定并移除任务，保留历史。不删除群。上游业务状态是唯一依据。
+- 助理先按[聘请流程](../../skills/strathive-assistant/references/hiring.md)核对名称、描述、运行时、模型和推理强度。建档后调用 `strathive_host`，例如 `{"op":"register","strategy":42,"mode":"managed","runtime":"codex","model":"openai/demo","display_name":"研究经理"}`。将示例模型替换为实例已配置的完整模型名。Claude Code 的运行时为 `claude-cli`。推理强度需单独配置并在有效会话核实。
+- Bridge 复制经理 Skill，消费 Skill 由实例共享。通过 `route` 和 `sessions_send` 委派首次入职并验收两项 Skill 可见。核对经理能查本策略、在群里问好、方向确定后能自主唤醒。登记工具不接收检查间隔和汇报时间。经理自己管理计划，助理独立巡检，核对下一次计划和实际运行记录。
 - 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。助手写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。网关可能等对话结束才载入配置。若暂时处于 session 步骤，等下一轮重查。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
 - 在中台群引用通知并 @ 机器人，或写明指令编号，例如「#42 这笔算了，行情不对」。说「刚买了五百，三块二左右」时应追问精确价格、实际时间和券商回单等缺项。追问后十分钟内可直接 @ 补充。图片识别取决于通道和模型，不能识别就补文字。
 - 核对预览中的指令、操作与数据后，单独 @ 发送预览给出的 `确认 确认码`，不要引用。每个群同时保留一份预览，十分钟后或新的普通反馈到达时失效。用户回复和回单会进入中台模型，请核对模型及数据保留配置。
 - 更正、作废、待归属和认领单独发起。确认结果未知时先查询账本，不能换请求号重做。收到真实回单优先核对成交时间和当时条款。升级时重新运行安装步骤同步插件、工作区和工具权限并重启网关及协调进程。
-- 外部接入使用 `{"strategy":42,"mode":"external","interval":3600}`。经可信通道交付登记凭证到外部经理。只安装经理 Skill，按同一策略 ID 连接业务服务。无直接委派、建群和调度。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`，先核实群成员与用途。转移前后核对旧令牌失效。
+- 外部接入使用 `{"op":"register","strategy":42,"mode":"external"}`。经可信通道交付登记凭证到外部经理。在外部平台安装经理与数据消费 Skill，使用同一策略 ID 连接业务服务。无托管委派、建群和调度。数据需求按[转交流程](../../skills/strathive-manager/references/data.md)办理。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`，先核实群成员与用途。转移前后核对旧令牌失效。
 - 失败时保留 hosting.db、desk.db、配置及凭证备份。若建群响应未知，检查实际群，确认后用 bind 恢复。若投递超时，先查 delivery 表中 message 为空的记录，核对飞书实际消息与原事件。停服务并备份后，仅在确认已投递时补录消息 ID，确认未发时才清除对应占位并重试。不要清空数据库。
 
 ## 切换与回退
