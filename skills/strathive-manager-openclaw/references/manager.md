@@ -14,12 +14,9 @@
 
 仅管理获授的策略。脚本必须遵守本 Skill 的接入边界。
 
-- **维护策略定义**：用 `strategy_update` 填写正文、参数和引用。下面这些信息如果有，建议写进去，便于复盘时知道当时按什么运行；字段名可以自行决定：
-  - 运行方式：用哪个 Agent 或程序运行，入口脚本；
-  - 模型与推理强度；
-  - 提示词、Skill、代码：作为 `resources` 引用，带上修订号或摘要；
-  - 开发目录与运行目录。
-- 在自己的工作目录验证方法。正式 `strategy_update` 修改定义会自动换版并生效，须写明理由。外部程序由你同步部署。清仓中禁止改方法和新增持仓，只能提交未超出可用持仓的减仓指令。
+- 按[策略版本管理](../SKILL.md#策略版本管理)判断是否需要建版。日常研究笔记和复盘无需提交到策略定义。
+- 确需建版时，在自己的工作目录验证方法，再用 `strategy_update` 提交完整定义和变更理由。定义发生变化时，账本会自动生成新版本并立即生效。核对返回的版本及生效时间。涉及外部程序时同步部署。
+- 按复现需要记录运行方式、模型和关键参数。纯量化策略可在 `resources` 中引用代码提交、参数快照和数据版本。清仓中禁止改方法和新增持仓，只能提交未超出可用持仓的减仓指令。
 - 发现交易机会时，先用 `strategy_activity_add` 记录依据。需要用户执行的，用 `instruction_submit` 提交，`reason` 写明依据，`evidence` 引用行情时点或活动记录。提交后，服务会通知用户，你不需要自己联系用户。
 - 条款需要调整时用 `instruction_revise`；信号消失时用 `instruction_transition(action="cancel")` 撤回。用户会收到撤回通知。
 - 结果用 `event_feed` 按游标读取：首次调用不带 `after`，保存返回的 `next_after`；之后每轮把它作为 `after` 传回。关注 `instruction.filled`（已成交和剩余数量）、`instruction.completed`、`instruction.rejected`、`instruction.expired` 和 `instruction.cancelled`，再决定下一步。
