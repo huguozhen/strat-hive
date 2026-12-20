@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import re
+from functools import lru_cache
 
 from strathive.core.rules import SHANGHAI
 from strathive.data.history.bars import minute_ends
@@ -77,6 +78,11 @@ def snapshot(raw):
     return result
 
 
+@lru_cache(maxsize=128)
+def regular_grid(session):
+    return frozenset(minute_ends(session))
+
+
 def bar(raw):
     """Check a normalized unadjusted 1m bar labelled by its interval."""
     start, end = moment(raw["interval_start"]).astimezone(SHANGHAI), moment(raw["interval_end"]).astimezone(SHANGHAI)
@@ -92,4 +98,4 @@ def bar(raw):
             "volume_unit": raw.get("volume_unit", "shares"), "currency": "CNY", "adjustment": "none",
             "source": str(raw["source"]), "received_at": moment(raw["received_at"]).isoformat(),
             # Vendors may add auction prints outside the 240 regular minutes; keep them, flagged.
-            "in_session": end.isoformat() in set(minute_ends(raw["session_date"]))}
+            "in_session": end.isoformat() in regular_grid(raw["session_date"])}

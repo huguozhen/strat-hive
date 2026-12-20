@@ -33,7 +33,7 @@ def leaves(command=None, path=()):
 def test_cli_is_administration_only():
     commands = set(leaves())
     assert commands == MANAGEMENT and not set(RETIRED) & commands
-    assert len(RETIRED) == 60 and len(MANAGEMENT) == 53  # includes offline conversion, delivery review, ledger inspection and grant plan
+    assert len(RETIRED) == 60 and len(MANAGEMENT) == 59
     assert set(RETIRED.values()) | set(DIAGNOSTICS.values()) <= access.TOOLS
 
 
@@ -279,3 +279,24 @@ def test_calendar_retries_truncated_provider_and_distinguishes_unknown(ledger):
     assert not check("2026-12-12")["is_trading_day"]
     assert reader.call("market_calendar", {})[-1] == "2026-12-16"
     assert code(lambda: check("2026-12-17")) == "source_unavailable"
+
+
+def test_fast_history_export_does_not_mutate_start_receipt(tmp_path, monkeypatch):
+    from strathive.remote import exports
+
+    def produce(path):
+        path.write_text("ok")
+        return dict(row_count=1, snapshot=3, complete=True, coverage={})
+
+    class InlineThread:
+        def __init__(self, target, args, **kwargs):
+            self.run = lambda: target(*args)
+
+        def start(self):
+            self.run()
+
+    jobs = exports.Exports(tmp_path / "exports")
+    monkeypatch.setattr(exports.threading, 'Thread', InlineThread)
+    start = jobs.start("qa", {"format": "csv"}, produce)
+    assert start["state"] == "running" and "download_path" not in start
+    assert jobs.find("qa", start["export_id"])["state"] == "done"

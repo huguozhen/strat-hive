@@ -10,10 +10,10 @@ from decimal import Decimal, localcontext
 from strathive.core.rules import LedgerError, require
 from strathive.data.history.bars import period_bounds
 from strathive.data.indices import MAJOR, is_index
+from strathive.data.minutes import WIDTHS as MINUTE
 from strathive.data.intraday import session as clock
 
 DAILY = ("1d", "1w", "1mo", "1q")
-MINUTE = ("1m", "5m")
 PRICES = ("open", "high", "low", "close")
 
 
@@ -42,7 +42,7 @@ def today_bar(symbol, snapshot, session, unit):
             "volume": None if index else snapshot["volume"], "amount": snapshot["amount"],
             "volume_unit": unit, "adjustment": "none", "source": snapshot["source"], "as_of": snapshot["as_of"],
             "phase": snapshot["phase"], "layer": "intraday", "forming": snapshot["phase"] != "closed",
-            "complete": snapshot["phase"] == "closed"}
+            "complete": False, "status": "pending" if snapshot["phase"] == "closed" else "forming"}
 
 
 def fold(base, today, period):
@@ -55,13 +55,13 @@ def fold(base, today, period):
                 "volume": None if None in volumes else volumes[0] + volumes[1],
                 "amount": str(number(base["amount"]) + number(today["amount"])),
                 "as_of": today["as_of"], "layer": "history+intraday", "forming": today["forming"],
-                "complete": False, "base_count": base.get("base_count", 1) + 1}, True
+                "complete": False, "status": today["status"], "base_count": base.get("base_count", 1) + 1}, True
     return {**today, "period": period, "interval_start": first, "interval_end": last, "complete": False,
             "base_count": 1}, False
 
 
 def merged(market, symbols, period, start, adjustment):
-    require(period in DAILY + MINUTE, "period is 1d, 1w, 1mo, 1q, 1m or 5m")
+    require(period in DAILY + MINUTE, "unsupported period")
     require(adjustment in ("none", "qfq", "hfq"), "adjustment is none, qfq or hfq")
     require(market.history is not None, "the history component is not installed on this service",
             "history_backend_unavailable")
@@ -88,7 +88,7 @@ def merged(market, symbols, period, start, adjustment):
         books = {r["symbol"]: r for r in result["results"]}
         if period in MINUTE:
             result = market.intraday.bars(live, session_date=today, period=period, start="09:30",
-                                          end="14:59" if period == "1m" else "14:55", include_forming=True)
+                                          end="14:59", include_forming=False)
             intraday = {r["symbol"]: r for r in result["results"]}
     output = []
     for symbol in symbols:
@@ -102,6 +102,8 @@ def merged(market, symbols, period, start, adjustment):
                 step = {**step, "reason": "index_not_in_realtime_coverage"}
             elif missing is not None:
                 step = {**step, **missing}
+            if period in MINUTE and adjustment == "none" and symbol in intraday:
+                step["usable"] = True
             entry["today"] = step
             if step["usable"]:
                 if adjustment == "qfq" and step["ratio"] != 1:
@@ -110,7 +112,14 @@ def merged(market, symbols, period, start, adjustment):
                 if period in DAILY:
                     bar = today_bar(symbol, book, today, unit)
                     if bar is not None:
-                        bar = scaled(bar, step["multiple"]) | {"adjustment": adjustment}
+                        bar = scaled(bar, step["multiple"]) | {"adjustment": "none" if is_index(symbol) else adjustment}
+                        review = getattr(market.intraday, "close_book", None)
+                        if review and not bar["forming"]:
+                            status = review.status(symbol, today)
+                            if (status and status["state"] == "verified" and number(book["last"]) == number(status["price"])
+                                    and number(book["volume"]) == number(status["day_volume"])
+                                    and abs(number(book["amount"])-number(status["day_amount"])) <= Decimal(".50")):
+                                bar.update(status="verified", complete=True)
                         if period == "1d":
                             rows.append(bar)
                         else:
@@ -120,7 +129,7 @@ def merged(market, symbols, period, start, adjustment):
                     found = intraday.get(symbol)
                     for bar in (found or {}).get("bars", []):
                         rows.append(scaled({**bar, "layer": "intraday", "forming": not bar.get("is_closed", True),
-                                            "volume_unit": unit}, step["multiple"]) | {"adjustment": adjustment})
+                                            "volume_unit": unit or bar.get("volume_unit")}, step["multiple"]) | {"adjustment": "none" if is_index(symbol) else adjustment})
                     entry["today_coverage"] = (found or {}).get("coverage")
         entry["rows"] = rows
         output.append(entry)

@@ -46,6 +46,11 @@ class Business(MarketTools):
     def call(self, tool, arguments):
         """Single entry for every adapter: check the action grant, then execute the use case."""
         values = self.check(tool, arguments)
+        if tool in MARKET_TOOLS and hasattr(self.market, 'call'):
+            if tool == 'market_watch_set' and values.get('strategy_id') is not None:
+                require(self.ledger, 'omit strategy_id', 'ledger_unavailable')
+                self._strategy(values['strategy_id'])
+            return self.market.call(self.principal, tool, values, self.preview_key, self.ledger)
         return getattr(self, tool)(**values)
 
     def check(self, tool, values):
@@ -55,18 +60,19 @@ class Business(MarketTools):
         require(self.ledger or tool in MARKET_TOOLS, "this deployment serves market data only", "ledger_unavailable")
         return arguments(getattr(type(self), tool), values)
 
-    def _scoped(self, tx):
+    def _scoped(self, tx, references):
         app = Application(TransactionStore(self.app.store, tx), self.app.data)
         app.clock = self.app.clock
         app.actor = self.principal.name
         # Securities new to the ledger resolve through the catalog, as in the local use cases.
-        app.prepare_references()
+        app.references = references
+        app.references_prepared = True
         return app
 
     def _write(self, operation, request_id, inputs, apply, prepare=None):
         require(isinstance(request_id, str) and 0 < len(request_id.strip()) <= 128, "invalid request ID")
         def commit(tx, **kwargs):
-            app = self._scoped(tx)
+            app = self._scoped(tx, references)
             return dict(actor=self.principal.name, request_id=request_id, operation=operation, result=apply(app, tx, **context))
         # Keep caller and request visible in the durable ledger receipt.
         key = json.dumps([self.principal.name, request_id], ensure_ascii=False)
@@ -78,6 +84,7 @@ class Business(MarketTools):
             if previous is not None:
                 return previous["result"]
             context = prepare()
+        references = self.app.data.references()
         return recoverable_write(self.app.store, operation, commit, receipt_id, **data)["result"]
 
     def _strategy(self, strategy_id):
@@ -272,9 +279,10 @@ class Business(MarketTools):
         if request_id is not None:
             return self._write('trade.void' if changes is None else 'trade.edit', request_id,
                                {**inputs, 'preview_id': preview_id}, execute)
+        references = self.app.data.references()
         try:
             with self.app.store.transaction(write=True) as tx:
-                raise _Preview(execute(self._scoped(tx), tx))
+                raise _Preview(execute(self._scoped(tx, references), tx))
         except _Preview as preview:
             return preview.result
 

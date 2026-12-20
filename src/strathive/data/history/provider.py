@@ -97,7 +97,17 @@ class History:
                   'version': '0.25.0', 'commit': COMMIT,
                   'collection_sources': {'daily_bars': 'baostock_daily', 'daily_gap_fill': 'tdx_protocol',
                                          'snapshots': 'sina_snapshot', 'adj_factors': 'sina',
-                                         'minute_bars': 'tdx_protocol'}, **space(root, self.config)}
+                                         'minute_bars': 'tdx_protocol', 'registered_minute_gap_fill': 'galaxy',
+                                         'registered_index_minutes': 'galaxy'}, **space(root, self.config)}
+        from .migration import sources
+        from strathive.core.rules import SHANGHAI
+        selected = sources(root,utcnow().astimezone(SHANGHAI).date().isoformat())
+        result['collection_sources'].update(selected)
+        if selected['daily_bars']=='galaxy':
+            result['collection_sources'].update(daily_gap_fill='galaxy',daily_pre_close='baostock_daily',
+                                               daily_fallback='baostock_daily',daily_gap_fallback='tdx_protocol')
+        if selected['minute_bars']=='galaxy':
+            result['collection_sources']['registered_minute_gap_fill']='tdx_protocol'
         try:  # written by the worker after each full index run
             result['index_sync'] = json.loads((root / 'index-sync.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
@@ -118,6 +128,7 @@ class History:
                     if 'daily_check' in tables:
                         from .daily import capacity_state
                         result['daily_sync'] = capacity_state(db)
+                        result['daily_sync']['collector'] = selected['daily_bars']
                     if 'coverage' in tables and 'reason' in {r[1] for r in db.execute('PRAGMA table_info(coverage)')}:
                         # One scan: reasons on any receipt, plus open receipts that never got a reason.
                         reasons = {}
@@ -142,6 +153,12 @@ class History:
         require(python.is_file(), '历史组件未安装；请运行 strathive data history install。', 'history_backend_unavailable')
         with tempfile.TemporaryDirectory(prefix='strathive-history-') as temporary:
             request, response = Path(temporary) / 'request.json', Path(temporary) / 'response.json'
+            if action in ('index_sync', 'repair_apply', 'index_sample', 'run_daily', 'sync', 'migration_change'):
+                from strathive.sources.gateway import paths, fingerprint
+                from strathive.data.service import configuration as data_configuration
+                connection = data_configuration(settings.settings())['providers'].get('galaxy', {}).get('connection')
+                if connection:
+                    arguments['gateway'] = [str(paths(connection)[1]), fingerprint(connection)]
             request.write_text(json.dumps({'action': action, 'config': self.config, **arguments}), encoding='utf-8')
             env = {**os.environ,
                    'POLARS_MAX_THREADS': str(self.config['threads']), 'OMP_NUM_THREADS': str(self.config['threads'])}
@@ -168,6 +185,9 @@ class History:
         return self.call('bars', symbols=sorted({symbol(s) for s in symbols}), start=start, end=end,
                          period=period, adjustment=adjustment, output=str(Path(output).resolve()) if output else None,
                          snapshot=snapshot, lease_seconds=lease_seconds)
+
+    def known_instruments(self, symbols):
+        return self.call('known_instruments', symbols=symbols)
 
     def index_list(self):
         """Indices the history library covers (with tracking ETFs and stored range) and the uncovered ones."""

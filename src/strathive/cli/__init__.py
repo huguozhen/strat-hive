@@ -187,6 +187,17 @@ def retired_tool(args):
 
 def main():
     args = sys.argv[1:]
+    # Administrative history commands use the same installed release as the scheduler.
+    commands = [item for item in args if item != '--json']
+    if commands[:2] in (['data','history'], ['security','sync']) and (settings.config_dir() / 'data-link.json').exists():
+        import os
+        root = Path('/opt/strathive-data')
+        if (root / 'current/launch.py').is_file():
+            python = str(root / 'runtime/bin/python3.14')
+            os.environ['STRATHIVE_SDK_PREFIX'] = sys.base_prefix
+            os.execv(python, [python, '-IB', str(root / 'current/launch.py'), *args])
+        typer.echo(json.dumps({'ok':False, 'error':{'code':'source_unavailable','message':'Data CLI unavailable'}}))
+        return 1
     # Machine mode applies to the full invocation, including parser errors.
     options_end = args.index("--") if "--" in args else len(args)
     if "--json" in args[:options_end]:

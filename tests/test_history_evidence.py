@@ -136,3 +136,23 @@ def test_confirmed_missing_data_does_not_starve_unstarted_backfill(tmp_path):
     for offset in range(2):
         sync(backend, cfg, request, NOW + timedelta(hours=offset))
     assert {r['symbol'] for r in backend.calls} == {'SH.510300', 'SZ.159915'}
+
+
+def test_fund_cross_check_never_excuses_stocks_or_positive_trades():
+    for state in ('no_print', 'suspended'):
+        rows = [observation(state, 'baostock_eastmoney_fund')]
+        assert classify([SESSION], rows, is_fund=True)[SESSION]['state'] == state
+        assert classify([SESSION], rows)[SESSION]['state'] == 'unknown'
+        assert classify([SESSION], rows, is_fund=True, traded=[SESSION])[SESSION]['state'] == 'conflict'
+
+
+def test_removal_day_and_placeholder_scope():
+    from strathive.data.history.worker import last_session_bound, placeholder
+    row = dict(source='baostock', asset_type='stock', delist_date=date(2025, 7, 25))
+    assert last_session_bound(row) == date(2025, 7, 24)
+    assert last_session_bound(dict(row, source='tdx_protocol')) == row['delist_date']
+    assert last_session_bound(dict(row, asset_type='etf')) == row['delist_date']
+    bar = dict(source='tdx_protocol', open='1.0', high='1', low='1', close='1', volume=0, amount='0.0')
+    assert placeholder(bar)
+    for changes in (dict(source='manual:review'), dict(volume=1), dict(amount='1'), dict(high='2')):
+        assert not placeholder(dict(bar, **changes))

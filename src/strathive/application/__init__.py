@@ -9,7 +9,7 @@ from strathive.core.ledger import Ledger, resolve
 from strathive.core.replay import rebuild
 from strathive.core.rules import LedgerError, require, timestamp, money_text, SHANGHAI
 from strathive.core.requests import recoverable_write
-from strathive.data.service import Data
+from strathive.market_spi import configured, MarketData
 
 from .reports import ReportUseCases
 from .valuation import market_values
@@ -18,13 +18,14 @@ from .valuation import market_values
 class Application(ReportUseCases, Ledger):
     def __init__(self, store, data=None):
         super().__init__(store)
-        self.data = data or Data(catalog=store.catalog)
+        self.data: MarketData = data or configured(catalog=store.catalog)
 
     def instrument(self, security):
         return self.data.instruments(security)
 
     def prepare_references(self):
-        self.references = self.data.catalog.find()
+        if not getattr(self, 'references_prepared', False):
+            self.references = self.data.references()
 
     def _recover(self, operation, inputs, request_id):
         if request_id is None:
@@ -42,7 +43,9 @@ class Application(ReportUseCases, Ledger):
         day = None
         try:
             day = self.data.boundary_date(timestamp(at))
-            return {'session_date': day, **self.data.close_prices(symbols, day)}
+            result = self.data.close_prices(symbols, day)
+            prices = {k: {**v, 'valuation_rule': 'boundary_close_v1'} for k, v in result['prices'].items()}
+            return {'session_date': day, **result, 'prices': prices}
         except LedgerError as exc:
             if exc.code == 'invalid_input':
                 raise
@@ -277,12 +280,7 @@ class Application(ReportUseCases, Ledger):
             try:
                 instant = datetime.fromisoformat(at)
                 session = instant.astimezone(SHANGHAI).date().isoformat()
-                for symbol in mark["missing"]:
-                    candidates = [p for p in self.data.cache.find(symbol, "last") if p.as_of
-                                  and p.session_date == session
-                                  and 0 <= (instant - datetime.fromisoformat(p.as_of)).total_seconds() <= 300]
-                    if candidates:
-                        exit_prices[symbol] = max(candidates, key=lambda p: datetime.fromisoformat(p.as_of)).to_dict()
+                exit_prices = self.data.recent_prices(mark["missing"], at)["prices"]
                 missing = set(mark["missing"]) - exit_prices.keys()
                 if missing and instant.astimezone(SHANGHAI).hour >= 15 and self.data.boundary_date(at) == session:
                     exit_prices.update(self._prices_for(sorted(missing), at, live=False, offline=False))

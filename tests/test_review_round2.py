@@ -77,7 +77,7 @@ class Store:
 
 def published(*days):
     rows = [{"trade_date": date.fromisoformat(d), "source": "csindex"} for d in days]
-    return {"baostock_index": lambda *a: [], "csindex": lambda *a: rows, "cnindex": lambda *a: []}
+    return {"baostock_index": lambda *a: [], "galaxy": lambda *a: rows, "cnindex": lambda *a: []}
 
 
 def test_3_a_middle_gap_is_fetched_again_until_it_arrives_or_turns_final():
@@ -97,7 +97,11 @@ def test_3_a_middle_gap_is_fetched_again_until_it_arrives_or_turns_final():
     # A session never published turns final after three misses, then stops blocking completion.
     store = Store(week)
     store.rows["SZ.399986"] = {"2026-12-14"}
-    runs = [index_bars.run(store, {}, wednesday, published("2026-12-16")) for _ in range(3)]
+    runs = [index_bars.run(store, {}, wednesday, published("2026-12-16"))]
+    # Simulate an uncovered trailing date on each retry. Already stored days are never fetched again.
+    for _ in range(2):
+        store.rows["SZ.399986"].remove("2026-12-16")
+        runs.append(index_bars.run(store, {}, wednesday, published("2026-12-16")))
     assert [r["complete"] for r in runs] == [False, False, True]
     assert runs[-1]["final_gaps"] == {"SZ.399986": ["2026-12-15"]} and store.saved["SZ.399986"]["2026-12-15"] == 3
     later = index_bars.run(store, {}, wednesday + timedelta(days=1), published("2026-12-17"))

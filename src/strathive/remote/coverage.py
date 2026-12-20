@@ -79,6 +79,8 @@ MANAGEMENT = frozenset({
     "data history install", "data history uninstall", "data history init", "data history status",
     "data history inspect", "data history doctor", "data history report", "data history gaps",
     "data history maintain", "data history clean-staging",
+    "data history repair-preview", "data history repair-apply", "data history index-sample",
+    "data history extend-preview", "data history routes", "data history route",
     # Added by F003; server-side only.
     "remote serve", "remote status", "remote agent grant", "remote agent list", "remote agent revoke",
     "remote agent grants", "remote agent migration-plan", "remote notify add", "remote notify list", "remote notify remove", "remote notify test",

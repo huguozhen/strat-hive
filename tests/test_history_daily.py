@@ -870,3 +870,26 @@ def test_history_cell_cli_uses_exact_worker_actions(monkeypatch):
     assert calls[0] == ('retry_cell', {'security': STOCK, 'session': DATES[-1]})
     assert calls[1][0] == 'fill_cell' and calls[1][1]['values']['open'] == '10.0'
     assert calls[1][1]['replace'] and calls[1][1]['source'] == 'exchange statement'
+
+
+def test_zero_placeholder_with_evidence_and_later_trade(tmp_path, monkeypatch):
+    backend = Backend(tmp_path)
+    session = DATES[-1]
+    old = dict(fixture_row(session, 'stock'), volume=0, amount='0', source='tdx_protocol')
+    monkeypatch.setattr(backend, 'daily_coverage', lambda *_: ({STOCK: old}, {STOCK: 'suspended'}))
+    run = daily.Daily(backend, NOW)
+    key = (session, session, 'stock')
+    with run.journal() as db:
+        db.execute("INSERT INTO daily_check(observed_on,session_date,kind,state) VALUES (?,?,?,'running')", key)
+    assert run.reconcile(key, {STOCK}, {}, {STOCK}, set(), None)['state'] == 'complete'
+    assert run.reconcile(key, {STOCK}, {}, set(), set(), None, scan_only=True)['state'] == 'complete'
+    new = dict(fixture_row(session, 'stock'), source=daily.BAO)
+    assert run.reconcile(key, {STOCK}, {STOCK: new}, set(), set(), None)['state'] == 'partial'
+
+
+def test_galaxy_amount_rounding_does_not_reopen_daily_gap():
+    row = dict(fixture_row(DATES[-1], 'etf'), source='galaxy', amount='1000')
+    bao = dict(row, source=daily.BAO, amount='1000.50')
+    assert daily.comparable(bao, row)
+    for changes in (dict(close='9.99'), dict(volume='101'), dict(amount='1000.501')):
+        assert not daily.comparable(row, dict(bao, **changes))

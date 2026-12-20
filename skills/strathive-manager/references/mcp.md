@@ -19,9 +19,9 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 ## 读行情并判断数据质量
 
 - `market_snapshot` 返回盘口。`availability` 为 `current` 时可用于决策；`market_paused` 表示午休或收盘后的最后状态；`stale` 或 `unavailable` 时 `snapshot` 为空，只能引用 `last_observation` 及其时间，向用户说明数据不足，不要当作实时价。`empty_book` 表示该侧确实无挂单。
-- `intraday_bars` 默认返回最近 5 根已收完的 1m，可用 `period="5m"`、`last` 或 `start`/`end`（K 线起点 HH:MM）。`coverage.missing_starts` 列出缺失分钟，5m 的 `complete=false` 表示其中缺分钟；缺口如实报告，不要用相邻价格补齐。`outside_session_bars` 是部分 ETF 在 11:30、15:00 额外给出的边界 K 线。只有显式 `include_forming=true` 才返回形成中的 K 线（`is_closed=false`）。
+- `intraday_bars` 默认返回最近 5 根已收完的 1m，可用 5m、15m、30m、60m 周期、`last` 或 `start`/`end`（K 线起点 HH:MM）。`coverage.missing_starts` 列出缺失分钟，5m 的 `complete=false` 表示其中缺分钟；缺口如实报告，不要用相邻价格补齐。`outside_session_bars` 是部分 ETF 在 11:30、15:00 额外给出的边界 K 线。默认已经合入前一根，不要重复加量。用 `raw=true` 查看未合并的 1m。需要当时可见记录时传带时区的 `known_at`。只有显式 `include_forming=true` 才返回形成中的 K 线（`is_closed=false`）。
 - `history_bars` 查已发布历史，含缺口、停牌证据和快照号。结果有 `next_cursor` 时只带该游标继续翻页，直到为 null；所有页读取同一快照。翻页中断超过一小时会返回 `snapshot_expired`，需从头重新查询。需要完整文件时用 `history_export`，再用 `history_export_status` 查看进度；完成后，用同一令牌 GET 本服务上的 `download_path`，并用返回的 `sha256` 和 `row_count` 核对。导出保留 24 小时。
-- `market_bars` 把历史与今日接成一条序列：截至上一交易日取自历史库，今日一根取自盘中数据，未收盘时 `forming=true`。周、月、季线把今日并入当前周期，标为 `layer="history+intraday"`；1m/5m 拼接历史分钟与今日分钟。复权时今日按交易所昨收（除权参考价）衔接：`qfq` 把整段历史重新锚定到今日价格，所以除权日历史行会整体变动；`hfq` 把因子延伸到今日。每只证券的 `today` 给出 `ex_rights`、`ratio`；缺少衔接依据时 `usable=false`，并在 `reason` 说明原因，今日行缺失，不会用猜测的价格补上。`history_coverage` 仍需检查。
+- `market_bars` 把历史与今日接成一条序列：截至上一交易日取自历史库，今日一根取自盘中数据，未收盘时 `forming=true`。周、月、季线把今日并入当前周期，标为 `layer="history+intraday"`；1m/5m/15m/30m/60m 拼接历史分钟与今日分钟。复权时今日按交易所昨收（除权参考价）衔接：`qfq` 把整段历史重新锚定到今日价格，所以除权日历史行会整体变动；`hfq` 把因子延伸到今日。每只证券的 `today` 给出 `ex_rights`、`ratio`；缺少衔接依据时 `usable=false`，并在 `reason` 说明原因，今日行缺失，不会用猜测的价格补上。`history_coverage` 仍需检查。
 - `reference_quote` 是估值用参考价，可能降级为旧价或收盘价，必须同时报告其时间和来源；`market_close` 给指定交易日收盘价，`market_calendar` 给交易日。
 
 ## 持续关注

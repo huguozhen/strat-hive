@@ -1,9 +1,8 @@
 """Index daily levels in the history library.
 
 Coverage is every index tracked by a listed ETF in the latest exchange fund directory, plus the realtime
-majors. Exchange-disseminated indices (SH.000xxx, SZ.399xxx) come from BaoStock; indices only their publisher
-disseminates come from the publisher: CSI.xxxxxx from China Securities Index, CNI.xxxxxx from CNI. Hang Seng
-and other foreign publishers stay uncovered. Levels are index points and never adjusted. Publishers' older
+majors. Only exchange identifiers go to the gateway. Publisher-only CSI identifiers stay visible as
+unresolved until an authorized mapping is available. CNI levels use their original channel. Levels are index points and never adjusted. Publishers' older
 rows can carry a close only: those rows keep open/high/low empty and say close_only, nothing is filled in."""
 from datetime import datetime, timedelta, timezone
 import json
@@ -21,17 +20,13 @@ LAST_RUN = 'index-sync.json'   # summary of the last index run, read by `data hi
 RETRIES = 3
 # Publisher requests. A full history in one request took 5-30 s, so ask for six years at a time (two requests
 # from 2016), allow a minute per request and try again after a pause on a timeout, 5xx or 429.
-# The publishers' sites block an address that asks too often (#29: about 1000 csindex requests at 0.3 s apart got
-# HTTP 403 for hours), so each publisher is paced and capped per run; indices left over wait for the next run.
 SPAN_YEARS = 6
 TIMEOUT = 60
 PAUSES = (2, 10)
-PACE = {'csindex': 3.0, 'cnindex': 1.0}        # seconds between requests to one publisher
-BUDGET = {'csindex': 300, 'cnindex': 300}      # requests to one publisher per run
+PACE = {'cnindex': 1.0}        # seconds between requests to one publisher
+BUDGET = {'cnindex': 300}      # requests to one publisher per run
 STOPPING = ('history_source_blocked', 'history_source_deferred')   # stop asking that source for the rest of the run
-FIRST = '2016-01-01'
-SOURCES = {'SH': 'baostock_index', 'SZ': 'baostock_index', 'CSI': 'csindex', 'CNI': 'cnindex'}
-CSI_URL = 'https://www.csindex.com.cn/csindex-home/perf/index-perf'
+SOURCES = {'SH': 'baostock_index', 'SZ': 'baostock_index', 'CSI': 'index_mapping_required', 'CNI': 'cnindex'}
 CNI_URL = 'https://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat'
 HUNDRED_MILLION = Decimal(100_000_000)
 
@@ -234,27 +229,6 @@ def fetch_windows(client, url, security, first, end, params, parse, sleep=time.s
     return [rows[d] for d in sorted(rows)]
 
 
-def from_csindex(client, security, first, end, now, sleep=time.sleep):
-    code = security.split('.')[1]
-    return fetch_windows(client, CSI_URL, security, first, end,
-                         lambda a, b: {'indexCode': code, 'startDate': a.replace('-', ''), 'endDate': b.replace('-', '')},
-                         lambda payload: parse_csindex(payload, security, code, now), sleep)
-
-
-def parse_csindex(payload, security, code, now):
-    require(str(payload.get('code')) == '200', '中证指数行情请求失败。', 'history_source_failed')
-    result = []
-    for raw in payload.get('data') or ():
-        require(raw.get('indexCode') == code, '中证指数行情代码不符。', 'invalid_history_data')
-        session = f"{raw['tradeDate'][:4]}-{raw['tradeDate'][4:6]}-{raw['tradeDate'][6:]}"
-        value = raw.get('tradingValue')
-        # Turnover is published in units of 100 million yuan, rounded to 0.01.
-        amount = None if value is None else number(value) * HUNDRED_MILLION
-        result.append(checked(session, lambda: record(security, session, raw, raw.get('tradingVol'), amount, 'shares',
-                                                      'csindex', now)))
-    return result
-
-
 def from_cnindex(client, security, first, end, now, sleep=time.sleep):
     code = security.split('.')[1]
     return fetch_windows(client, CNI_URL, security, first, end,
@@ -281,12 +255,13 @@ def parse_cnindex(payload, security, code, now):
 
 
 def source_order(security, last_source):
-    """Sources to try in order. The one that served this index before goes first on every run: BaoStock lacks
-    some exchange-coded indices (e.g. CSI-run 399xxx) that only their publisher has."""
+    """A previous CSI website response never authorizes a new request."""
     market = security.split('.')[0]
-    if market not in ('SH', 'SZ'):
-        return [SOURCES[market]]
-    order = ['baostock_index', 'csindex', 'cnindex']
+    if market == 'CSI':
+        return []
+    if market == 'CNI':
+        return ['cnindex']
+    order = ['baostock_index', 'galaxy', 'cnindex']
     if last_source in order:
         order.remove(last_source)
         order.insert(0, last_source)
@@ -314,6 +289,8 @@ def fetch_levels(security, first, end, expected, order, fetchers, now, stopped=N
     import httpx
     sessions, errors, stopped = set(expected), [], {} if stopped is None else stopped
     for source in order:
+        if source == 'csindex' or source not in fetchers:
+            continue
         if source in stopped:
             errors.append(stopped[source])
             continue
@@ -402,15 +379,28 @@ def sync(backend, request, now):
 
     with writer(backend.root, wait=request.get('scheduled', False)), \
             httpx.Client(verify=ssl.create_default_context(), timeout=TIMEOUT, headers={'User-Agent': 'Mozilla/5.0'}) as client:
-        csi = Paced(client, '中证指数官网', PACE['csindex'], BUDGET['csindex'])
+        from .galaxy import levels
         cni = Paced(client, '国证指数官网', PACE['cnindex'], BUDGET['cnindex'])
         fetchers = {'baostock_index': from_baostock,
-                    'csindex': lambda *a: from_csindex(csi, *a),
+                    'galaxy': lambda *a: levels(request.get('gateway'), *a),
                     'cnindex': lambda *a: from_cnindex(cni, *a)}
         result = run(Lake(backend), request, now, fetchers)
         if not request.get('symbols'):  # a run over a chosen few does not stand for the whole directory
             save(backend.root / LAST_RUN, summary(result, datetime.now(timezone.utc)))
         return result
+
+
+def missing_ranges(sessions, have):
+    block = []
+    for session in sessions:
+        if session in have:
+            if block:
+                yield block
+                block = []
+        else:
+            block.append(session)
+    if block:
+        yield block
 
 
 def run(store, request, now, fetchers):
@@ -431,22 +421,41 @@ def run(store, request, now, fetchers):
     require(bool(recent), '日历无法确定已完成交易日。', 'history_calendar_gap')
     end = recent[-1]
     gaps = store.gaps()
-    start_default = request.get('start') or FIRST
+    base = day(end)
+    start_default = request.get('start') or base.replace(year=base.year - 3,
+        day=min(base.day, 28) if base.month == 2 else base.day).isoformat()
     written, current, failed, details, incomplete, finalized, invalid = [], [], {}, {}, {}, {}, {}
     deferred, stopped = [], {}
     try:
         for security in targets:
             pending = gaps.get(security, {})
-            open_gaps = sorted(d for d, attempts in pending.items() if attempts < RETRIES)
+            open_gaps = sorted(d for d, attempts in pending.items() if attempts < RETRIES and start_default <= d <= end)
             resume = (day(spans[security][1]) + timedelta(days=1)).isoformat() if security in spans else start_default
-            first = min([resume, *open_gaps])
+            first = max(start_default, min([resume, *open_gaps]))
             expected = store.sessions(first, end) if first <= end else []
             if not expected:
                 current.append(security)
                 continue
-            rows, errors = fetch_levels(security, first, end, expected,
-                                        source_order(security, spans.get(security, (None,) * 3)[2]), fetchers, now,
-                                        stopped)
+            order = source_order(security, spans.get(security, (None,) * 3)[2])
+            if not order:
+                failed[security] = 'index_mapping_required'
+                continue
+            existing = store.dates(security, first, end) if open_gaps else set()
+            rows, errors, observed = [], [], set()
+            final = {d for d, n in pending.items() if n >= RETRIES}
+            expected = [d for d in expected if d not in final]
+            for dates in missing_ranges(store.sessions(first, end) if final else expected, existing | final):
+                batch, issues = fetch_levels(security, dates[0], dates[-1], dates, order, fetchers, now, stopped)
+                if batch:
+                    observed.update(dates)
+                errors.extend(issues)
+                rows.extend(batch)
+                if not batch and any(e['code'] in ('history_source_limited', 'history_source_busy') for e in issues):
+                    break
+            if existing.issuperset(expected):
+                gaps[security] = {d: a for d, a in pending.items() if d not in existing}
+                current.append(security)
+                continue
             bad = {r['trade_date'].isoformat(): r['invalid'] for r in rows if 'invalid' in r}
             rows = [r for r in rows if 'invalid' not in r]
             if bad:
@@ -468,11 +477,14 @@ def run(store, request, now, fetchers):
                     break
                 continue
             store.write(security, rows, f'index_bars {security} {first}..{end}')
-            have = store.dates(security, first, end) | {r['trade_date'].isoformat() for r in rows}
+            have = existing | {r['trade_date'].isoformat() for r in rows}
             begin = first if security in spans else min(r['trade_date'].isoformat() for r in rows)
             missing = [d for d in expected if d >= begin and d not in have]
-            kept = {d: a for d, a in pending.items() if a >= RETRIES}  # final gaps stay on record
+            kept = {d: a for d, a in pending.items() if d not in have}  # final gaps stay on record
             for d in missing:
+                if d not in observed:
+                    kept[d] = pending.get(d, 0)
+                    continue
                 attempts = pending.get(d, 0) + 1
                 kept[d] = attempts
                 if attempts == RETRIES:

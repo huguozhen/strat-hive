@@ -77,6 +77,7 @@ def normalize(row, period, revision):
     require((volume == 0) == (number(result['amount']) == 0), '成交量和成交额的零值不一致。', 'invalid_history_data')
     result['volume'] = int(volume)
     if period == '1m':
+        result['source_label'] = 'start' if row['source'] == 'galaxy' else 'end'
         at = row['bar_time']
         at = datetime.fromisoformat(at) if isinstance(at, str) else at
         at = at.replace(tzinfo=SHANGHAI) if at.tzinfo is None else at.astimezone(SHANGHAI)
@@ -181,5 +182,9 @@ def coverage(rows, sessions, period):
         expected = set(minute_ends(session)) if period == '1m' else {session}
         missing = expected - by_date[session]
         if missing:
-            gaps.append({'session_date': session, 'missing_count': len(missing), 'expected_count': len(expected)})
+            gap = {'session_date': session, 'missing_count': len(missing), 'expected_count': len(expected)}
+            if period == '1m':
+                from strathive.data.minutes import missing_intervals
+                gap['intervals'] = missing_intervals(missing)
+            gaps.append(gap)
     return gaps
