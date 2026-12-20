@@ -33,6 +33,21 @@ class TestPlatformAdapter(Platform):
     __test__ = False
 
     def cli(self, *args):
+        if args[0] == "skills":
+            return {"skills": [{"name": name} for name in ("strathive-manager-openclaw", "strathive-data-service")]}
+        if args[:3] == ("gateway", "call", "sessions.list"):
+            params = json.loads(args[-1])
+            entry = json.loads(self.config_path.read_text())["agents"]["entries"][params["agentId"]]
+            model = entry.get("model", "demo/model")
+            runtime = entry.get("models", {}).get(model, {}).get("agentRuntime", {"id": "openclaw"})
+            provider, name = model.split("/", 1)
+            return {"sessions": [dict(key=params["search"], model=name, modelProvider=provider, agentRuntime=runtime,
+                                      thinkingDefault=entry.get("thinkingDefault", "medium"),
+                                      thinkingLevel=getattr(self, "override", None),
+                                      thinkingLevels=[{"id": "high"}, {"id": "medium"}])]}
+        if args[:3] == ("gateway", "call", "agent"):
+            self.turns.append(json.loads(args[-1]))
+            return {"status": "ok", "result": {"deliveryStatus": {"status": "sent", "succeeded": True}}}
         if args[0] == "sessions":
             if self.offline:
                 raise TimeoutError
@@ -67,6 +82,7 @@ def host(ledger, tmp_path, monkeypatch):
     platform = TestPlatformAdapter(dict(openclaw_config=str(path), skills="skills", port=8644,
                                         desk="oc_desk", issue_credentials=True), tmp_path, FakeFeishu())
     platform.jobs, platform.sessions, platform.offline, platform.added = {}, {}, False, 0
+    platform.turns = []
     platform.install()
     assistant = Business(ledger, agent(*access.ROLES["assistant"], all_objects=True), KEY)
     return Coordinator(Registry(tmp_path / "host.db", "test"), assistant.call, platform)
@@ -286,12 +302,15 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     assert cfg["agents"]["entries"]["instruction"]["tools"]["agentToAgent"]["send"] == ["data"]
     assert not p.token_file("data").exists()
     assert (p.root / "workspaces/data/data-service").resolve() == repo.resolve()
+    data_notes = p.root / "workspaces/data/AGENTS.md"
+    data_notes.write_text(data_notes.read_text().replace(data_agent.BEGIN, data_agent.BEGIN + "\n保留七条规范"))
     agent = "sh-012345abcdef-6"
     chat = p.group(agent, 6, "example")
     p.workspace(agent, 6)
     p.bind(agent, chat, sid=6, title="example")
     cfg = json.loads(p.config_path.read_text())
     assert agent in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
+    assert "保留七条规范" in data_notes.read_text() and agent in data_notes.read_text()
     assert "data" in cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
     brief = p.root / "workspaces" / agent / "AGENTS.md"
     assert data_agent.BEGIN in brief.read_text()
@@ -299,9 +318,10 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     p.workspace(agent, 6)
     assert brief.read_text() == before
     assert data_agent.group_key("data", (p.root / "data.group").read_text().strip()) in before
-    assert (brief.parent / "skills/strathive-manager/references/data.md").is_file()
+    assert (brief.parent / "skills/strathive-manager-openclaw/references/data.md").is_file()
     p.detach(agent, chat)
     assert data_agent.BEGIN not in brief.read_text()
+    assert "保留七条规范" in data_notes.read_text() and agent not in data_notes.read_text()
     cfg = json.loads(p.config_path.read_text())
     assert agent not in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
     assert "data" not in cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
@@ -315,7 +335,7 @@ def test_data_agent_rejects_conflicting_group(host):
         data_agent.configure(p, json.loads(p.config_path.read_text()), "oc_desk")
 
 
-@pytest.mark.parametrize("runtime,provider", [("codex", "openai"), ("claude-cli", "anthropic")])
+@pytest.mark.parametrize("runtime,provider", [("codex", "openai"), ("claude-cli", "anthropic"), ("openclaw", "deepseek")])
 def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime, provider):
     sid = ledger.create_strategy("网格")["id"]
     p = host.platform
@@ -330,7 +350,7 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     monkeypatch.setattr("strathive.coordination.onboarding.model_status", probe)
     monkeypatch.setattr("shutil.which", lambda exe: "/bin/" + exe)
     def register(expected=runtime):
-        return host.register(sid, "managed", model=model, runtime=expected, display_name="王经理")
+        return host.register(sid, "managed", model=model, runtime=expected, thinking="high", display_name="王经理")
     assert register("other")["error"] == "runtime_mismatch"
     assert register()["error"] == "auth_required"
     route["status"] = "indeterminate"
@@ -357,6 +377,103 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     assert not p.jobs  # Only the manager knows the mandate and its execution cadence.
     entry = json.loads(p.config_path.read_text())["agents"]["entries"][agent]
     assert entry["identity"]["name"] == "王经理" and entry["model"] == model
+    assert entry["models"][model]["agentRuntime"]["id"] == runtime
+    assert entry["thinkingDefault"] == result["effective_thinking"] == "high"
+    assert result["skills"] == ["strathive-data-service", "strathive-manager-openclaw"]
     route["status"] = "missing"
     assert register()["error"] == "auth_required"
     assert host.route(sid) in p.sessions
+
+
+def test_welcome_once_with_verified_session_and_skills(host, ledger, monkeypatch):
+    from strathive.coordination.supervision import follow_up, retry_welcome
+    sid = ledger.create_strategy("入职")["id"]
+    p = host.platform
+    assert host.register(sid, "managed", thinking="random")["error"] == "invalid_thinking"
+    assert not p.feishu.groups
+    p.override = "medium"
+    result = host.register(sid, "managed", thinking="high")
+    assert result["error"] == "thinking_mismatch"
+    follow_up(host, sid, 0)
+    assert not p.turns
+    p.override = None
+    with monkeypatch.context() as m:
+        cli = p.cli
+        m.setattr(p, "cli", lambda *args: {"skills": []} if args[0] == "skills" else cli(*args))
+        assert host.sync(sid)["error"] == "skills_missing"
+    assert host.sync(sid)["step"] == "ready"
+    follow_up(host, sid, 0)
+    assert host.registry.get(sid).welcome == "sent"
+    host.register(sid, "managed", display_name="杨经理")
+    follow_up(host, sid, 0)
+    assert len(p.turns) == len(p.feishu.groups) == 1
+    turn = p.turns[0]
+    assert turn["sessionKey"] == host.route(sid) and turn["replyTo"] == "chat:" + host.registry.get(sid).chat and turn["deliver"]
+    assert "strathive-manager-openclaw" in turn["message"] and "strathive-data-service" in turn["message"]
+    with pytest.raises(LedgerError):
+        retry_welcome(host, sid)
+
+
+def test_welcome_ambiguous_and_review_dedup(host, ledger, monkeypatch):
+    from strathive.coordination.supervision import follow_up, retry_welcome
+    _, _, sid = setup_strategy(ledger)
+    p = host.platform
+    host.register(sid, "managed")
+    with monkeypatch.context() as m:
+        def timeout(*args):
+            assert host.registry.get(sid).welcome == "sending"
+            raise TimeoutError()
+        m.setattr(p, "dispatch", timeout)
+        follow_up(host, sid, 0)
+    assert host.registry.get(sid).welcome == "unknown"
+    follow_up(host, sid, 0)
+    follow_up(host, sid, 0)
+    assert len(p.turns) == 1 and p.turns[0]["agentId"] == "main" and not p.turns[0]["deliver"]
+    retry_welcome(host, sid)
+    follow_up(host, sid, 0)
+    assert host.registry.get(sid).welcome == "sent"
+    host.register(sid, "external", transfer=True)
+    follow_up(host, sid, 0)
+    assert len(p.turns) == 2
+
+
+def test_watchdog_plan_and_actual_execution(tmp_path):
+    from strathive.coordination.supervision import assess
+    plan = tmp_path / "WAKE.json"
+    detail = {"identity": {"status": "draft"}}
+    def review(jobs=()):
+        return assess(tmp_path, jobs, detail, 1000)
+    assert review()["issues"] == []
+    plan.write_text('{"mode":"waiting"}')
+    assert review()["issues"] == []
+    detail["identity"]["status"] = "active"
+    plan.write_text('{"mode":"task","next_at":"1970-01-01T00:10:00Z"}')
+    assert review()["issues"] == ["overdue"]
+    plan.write_text('{"mode":"cron","job_id":"a"}')
+    assert review([{"id":"b"}])["issues"] == ["job_missing"]
+    jobs = [{"id":"a", "state":{"nextRunAtMs": 1100000}}]
+    assert review(jobs)["wake"] == "scheduled"
+    detail["monitoring"] = {"execution_health":{"status":"overdue"}}
+    assert review(jobs)["issues"] == ["activity_overdue"]
+    jobs[0]["state"]["lastRunStatus"] = "error"
+    assert "job_failed" in review(jobs)["issues"]
+    detail["identity"]["status"] = "paused"
+    assert not review(jobs)["issues"]
+
+
+def test_existing_manager_skill_migration(host, ledger):
+    from strathive.coordination.hosting import Assignment
+    from strathive.coordination.supervision import follow_up
+    sid = ledger.create_strategy("旧经理")["id"]
+    p = host.platform
+    agent = host.registry.name(sid)
+    path = p.root / "workspaces" / agent
+    legacy = path / "skills/strathive-manager"
+    legacy.mkdir(parents=True)
+    (legacy / "SKILL.md").write_text("原有自定义内容")
+    host.registry.save(Assignment.load(json.dumps({"strategy": sid, "mode": "managed"})))
+    assert host.sync(sid)["welcome"] == "existing"
+    follow_up(host, sid, 0)
+    assert not p.turns and not legacy.exists()
+    assert next((p.root / "backups").glob("*-manager-*/SKILL.md")).read_text() == "原有自定义内容"
+    assert (path / "skills/strathive-manager-openclaw/SKILL.md").exists()

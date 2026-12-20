@@ -38,6 +38,7 @@ jobs:
           done
           cmp skills/strathive-assistant/SKILL.md "$staged/usr/share/strathive/skills/strathive-assistant/SKILL.md"
           cmp skills/strathive-instruction/SKILL.md "$staged/usr/share/strathive/skills/strathive-instruction/SKILL.md"
+          cmp skills/strathive-manager-openclaw/SKILL.md "$staged/usr/share/strathive/skills/strathive-manager-openclaw/SKILL.md"
           cmp skills/strathive-manager/SKILL.md "$staged/usr/share/strathive/skills/strathive-manager/SKILL.md"
           cmp skills/strathive-admin/SKILL.md "$staged/usr/share/strathive/skills/strathive-admin/SKILL.md"
           cmp dist/history-component.json "$staged/opt/strathive/python/lib/python3.14/site-packages/strathive/resources/history/component.json"

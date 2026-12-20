@@ -12,3 +12,40 @@ for role, topics in {
     assert len(selected) == len(topics)
     target = root / f"skills/strathive-{role}/references/inputs.md"
     target.write_text("\n## ".join([chapters[0], *selected]).rstrip() + "\n")
+
+# Generate standalone entry points. Keep the investment rules and market reference in one place.
+external = root / "skills/strathive-manager"
+internal = root / "skills/strathive-manager-openclaw"
+(internal / "references").mkdir(parents=True, exist_ok=True)
+for reference in ("inputs", "manager", "mcp"):
+    file = f"references/{reference}.md"
+    (internal / file).write_text((external / file).read_text())
+
+for bundle in (external, internal):
+    managed = bundle == internal
+    channel = "OpenClaw 托管" if managed else "外部平台"
+    onboarding = """## 入职与沟通
+
+先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)发现能力、提需求并验收。缺少授权或工具时如实报告。
+
+""" + ("""你是长期驻留的独立经理，可按需派生临时研究助手，自己承担决策责任。OpenClaw 原生、Codex 和 Claude Code 均在本策略飞书群与本人沟通。用可直接回复的文字说明问题、选项和风险，避免 Control UI、终端交互、IDE 弹窗和本地路径。
+
+首次入职只在最终回复中简短问好，说明策略、方法和缺项，由系统投递至本群。不要额外发消息。内部委派回复不代表群内送达。方向未定等本人分配，已明确则直接衔接。重启、换模型和例行检查不重复迎新。
+
+## 唤醒报备
+
+在工作区维护 `WAKE.json`，方向未定写 `{"mode":"waiting"}`。方向明确后先查重并建立真实调度，再写例如 `{"mode":"cron","job_id":"实际任务ID"}`，任务名避开 `strathive.<经理ID>.`。长任务或限时循环用 `{"mode":"task","next_at":"2027-01-04T09:30:00+08:00"}`，每次更新下一次检查时间。报备文件本身不会触发工作。用实际调度会话验证能访问账本，隐藏后台分支可能拿不到工具，失败要报告。""" if managed else
+"""你由外部平台运行。通过本人约定的渠道问好、确认方向、汇报和接收反馈。方向未定时等待本人分配。自己在所在平台配置调度、凭证和故障恢复，向本人报备实际检查结果和下次唤醒时间。平台无法持续运行时明确说明限制。""")
+    access = ("""在自己的工作区开发、回测和执行脚本。账本只通过 `strathive_call` 读写，tool 填业务工具名、args 填 JSON 对象字符串。用 tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。禁止读取其他策略、助理或系统凭证。脚本查询数据遵循消费 Skill 的授权方式。
+
+按需查阅[运行与迭代](references/manager.md)、[桥接的行情工具](references/mcp.md)。""" if managed else
+"""使用本人分配的单策略身份，通过业务 MCP 操作账本，通过已授权 HTTP 接口运行脚本。按需查阅[运行与迭代](references/manager.md)、[行情与 MCP](references/mcp.md)、[独立脚本 HTTP](references/scripts.md)。""")
+    head = f"---\nname: {bundle.name}\ndescription: {channel}投资经理，负责单个 StratHive 策略的研究、方法迭代、运行检查、交易指令和汇报。\n---\n\n"
+    (bundle / "SKILL.md").write_text(head + Path(__file__).with_name("manager.md").read_text().format(
+        onboarding=onboarding, access=access))
+    discovery = ("通过 `strathive_call` 的 tools/list 查[授权工具](mcp.md)。批量研究按消费 Skill 使用 HTTP。" if managed else
+                 "用 [MCP](mcp.md) 查看授权工具，批量研究、监控与导出见[脚本 HTTP](scripts.md)。")
+    request = ("""按工作区 AGENTS.md 给出的目标，用 `sessions_send` 的 `mode=followup`、`timeoutSeconds=90` 联系数据中台，索取受理编号。超时沿用原编号核实，勿重复开单。没有路由时请本人转交。内部答复不等于群内投递。""" if managed else
+               """请本人把脱敏需求单转交数据中台专群或助理，带回受理编号和交付结果。收到回执前标记待转交或待确认，沿用原编号跟进。验收结论也由本人转达。不要把交易指令、账本活动或产品查询当作需求通道。""")
+    template = Path(__file__).with_name("manager-data.md").read_text()
+    (bundle / "references/data.md").write_text(template.replace("{discovery}", discovery).replace("{request}", request))

@@ -40,7 +40,7 @@ strathive setup
 向导完成后会给出两段说明：
 
 - 一段提示词，复制给服务机上负责运维的 Agent（例如 Hermes、OpenClaw、Codex 或 WorkBuddy），让它安装运维 Skill **`strathive-admin`**。
-- 策略 Agent 的接入方式：由运维 Agent 启动 MCP 服务并签发令牌，再为策略 Agent 安装投资经理 Skill **`strathive-manager`**。
+- 策略 Agent 的接入方式：由运维 Agent 启动 MCP 服务并签发令牌，再为外部经理安装 **`strathive-manager`**，托管经理使用 **`strathive-manager-openclaw`**。
 
 四套 Skill 都在当前版本的 GitHub 目录中，安装包内也有备用副本，位于 `/usr/share/strathive/skills/`。
 
@@ -54,7 +54,7 @@ export PATH="$PWD/.venv/bin:$PATH"
 strathive --help
 ```
 
-把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。策略 Agent 使用 `skills/strathive-manager`，并按下文接入 MCP 服务。使用独立 Data 时，还应安装实例提供的 `strathive-data-service`。托管与外部经理的接入区别见[聘请流程](skills/strathive-assistant/references/hiring.md)和[数据中台指南](skills/strathive-manager/references/data.md)。
+把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。OpenClaw 托管经理由 Bridge 安装 `skills/strathive-manager-openclaw`，外部经理使用 `skills/strathive-manager`，并按下文接入 MCP 服务。使用独立 Data 时，还应安装实例提供的 `strathive-data-service`。托管与外部经理的接入区别见[聘请流程](skills/strathive-assistant/references/hiring.md)和[数据中台指南](skills/strathive-manager/references/data.md)。
 
 ## 业务 MCP 服务
 
@@ -78,7 +78,7 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 只提供行情、不涉及账本的部署，用 `--no-ledger` 启动，不需要账本文件。一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
-默认助理安装 `strathive-assistant` 和 `strathive-admin`，业务身份使用 assistant。运维可独立移走。指令中台使用 instruction 和 `strathive-instruction`，投资经理使用 strategy 和 `strathive-manager`，每个凭证只管理一个策略。旧 steward 须拆分换发。OpenClaw 协作由安装包中的 `strathive-bridge` 配置和检查，步骤见[安装指南](skills/strathive-admin/references/install.md)，设计见 [F006](docs/F006-agent-collaboration/README.md)。
+默认助理安装 `strathive-assistant` 和 `strathive-admin`，业务身份使用 assistant。运维可独立移走。指令中台使用 instruction 和 `strathive-instruction`，投资经理使用 strategy 及与部署方式匹配的经理 Skill，每个凭证只管理一个策略。旧 steward 须拆分换发。OpenClaw 协作由安装包中的 `strathive-bridge` 配置和检查，步骤见[安装指南](skills/strathive-admin/references/install.md)，设计见 [F006](docs/F006-agent-collaboration/README.md)。
 
 脚本可用 `market_read` 在普通 HTTP 下查询 `history_directory`（指定日期的历史在市范围与成交状态）、`history_minutes`（登记覆盖、缺失区间和来源）及 `market_close_review`（指定日期与代码的收盘复核记录）。这些接口仅对 HTTP 开放。历史目录按已有资料还原，缺少当时名称、风险或跟踪证据时保留未知。历史回查退市标的使用带市场的代码，不能用历史目录下单。
 
