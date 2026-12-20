@@ -11,7 +11,7 @@ from .monitoring import MonitoringUseCases
 from .replay import rebuild
 from .liquidation import Liquidation, exit_mark
 from .rules import (
-    COST_BASIS, SHANGHAI, LedgerError, decimal, fees_for, money,
+    COST_BASIS, SHANGHAI, LedgerError, commission_rate, decimal, fee_rules, fees_for, money,
     money_text, quantity, require, timestamp, to_cents,
 )
 
@@ -303,6 +303,32 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
             rebuild(tx, account_id)
             return {**event, "amount": money_text(amount)}
 
+    def strategy_fees(self, strategy_id, *, security=None, side=None, count=None, price=None, effective_at=None):
+        order = (security, side, count, price)
+        require(all(x is None for x in order) or all(x is not None for x in order),
+                "provide security, side, quantity and price together")
+        at = timestamp(effective_at) if effective_at is not None else self.now()
+        with self.store.transaction() as tx:
+            strategy = tx.get("strategy", strategy_id)
+            if strategy["account_id"] is None:
+                return {"strategy_id": strategy_id, "status": "unbound"}
+            account = tx.get("account", strategy["account_id"])
+            result = dict(strategy_id=strategy_id, status="bound", rule_version=1, basis="gross_per_fill",
+                          currency="CNY", rounding="half_up_per_fee_to_cent",
+                          commission_source="current_account", minimum_and_tax_source="core_estimate",
+                          unitemized={"handling_fee": "inclusion_unknown", "regulatory_fee": "inclusion_unknown"},
+                          rules=[fee_rules(k, direction, at, commission_rate(account, k))
+                                 for k in ("stock", "etf") for direction in ("buy", "sell")])
+            if security is not None:
+                instrument = self._instrument(tx, security)
+                rate = commission_rate(account, instrument["kind"])
+                trade = self._trade_details(instrument, side, count, price, at, rate, {})
+                estimate = self._present_trade(trade, {"effective_at": at}, instrument)
+                gross = money(estimate["gross"], "gross")
+                net = (gross if side == "sell" else -gross) - sum(trade["fees"].values())
+                result["estimate"] = dict(estimate, cash_delta=money_text(net))
+            return result
+
     def record_trade(self, strategy_id, security, side, count, price, effective_at, overrides=None,
                      reason="", note="", *, request_id=None, instruction_id=None,
                      instruction_revision_id=None, external_source=None, external_trade_id=None,
@@ -325,7 +351,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         account = tx.get("account", strategy["account_id"])
         effective_at = self._trade_time(account, strategy, effective_at)
         instrument = self._instrument(tx, security, capture=True)
-        rate = account["etf_commission_rate"] if instrument["kind"] == "etf" else account["commission_rate"]
+        rate = commission_rate(account, instrument["kind"])
         details = self._trade_details(instrument, side, count, price, effective_at,
                                       rate, overrides or {})
         link = self._instruction_link(tx, strategy, details, effective_at, instruction_id, instruction_revision_id)
@@ -395,7 +421,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         previous_kind = tx.get("instrument", previous_symbol)["kind"]
         rate = trade["commission_rate"]
         if instrument["kind"] != previous_kind:
-            rate = account["etf_commission_rate"] if instrument["kind"] == "etf" else account["commission_rate"]
+            rate = commission_rate(account, instrument["kind"])
         details = {}
         if changes.keys() & {"effective_at", "security", "side", "quantity", "price", "overrides"}:
             overrides = {**trade["overrides"], **changes.get("overrides", {})}

@@ -20,7 +20,7 @@ GRANTS = {
                               "history_bars", "reference_quote", "market_calendar", "market_close",
                               "history_export", "history_export_status", "market_bars"}),
     "market_watch": frozenset({"market_watch_set", "market_watch_status"}),
-    "strategy_read": frozenset({"strategy_query", "trade_query", "instruction_query", "valuation_query",
+    "strategy_read": frozenset({"strategy_query", "strategy_fee_query", "trade_query", "instruction_query", "valuation_query",
                            "strategy_performance", "review_query", "event_feed"}),
     # Strategy agents decide: propose, revise and withdraw instructions. They never record fills.
     "strategy_decide": frozenset({"strategy_activity_add", "instruction_submit", "instruction_revise", "instruction_note",

@@ -91,6 +91,17 @@ class Business(MarketTools):
         with self.app.store.transaction() as tx:
             return self.principal.strategy(tx, strategy_id)
 
+    def strategy_fee_query(self, strategy_id: int, security: str | None = None,
+                           side: Literal['buy', 'sell'] | None = None, quantity: int | None = None,
+                           price: Amount | None = None, effective_at: str | None = None):
+        """Read Core's fee schedule for this strategy. Supply all four order fields for a single-fill estimate.
+        Uses current account commission even for historical dates. Actual receipts take precedence."""
+        self._strategy(strategy_id)
+        if security is not None:
+            self.app.prepare_references()
+        return self.app.strategy_fees(strategy_id, security=security, side=side, count=quantity,
+                                      price=price, effective_at=effective_at)
+
     def strategy_query(self, strategy_id: int | None = None,
                        view: Literal['detail', 'definition', 'activities', 'versions', 'monitoring', 'history'] = 'detail',
                        version: int | None = None, as_of: str | None = None, offline: bool = False):

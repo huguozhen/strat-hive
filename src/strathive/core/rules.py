@@ -69,27 +69,37 @@ def timestamp(value):
         raise LedgerError("invalid_input", "expected an ISO 8601 timestamp within range") from exc
 
 
+def commission_rate(account, kind):
+    return account["etf_commission_rate" if kind == "etf" else "commission_rate"]
+
+
+def fee_rules(kind, side, effective_at, rate):
+    """The schedule used by both order estimates and trade booking. None requires a receipt."""
+    day = datetime.fromisoformat(effective_at).astimezone(SHANGHAI).date().isoformat()
+    stock = kind == "stock"
+    rates = {"commission": str(rate), "stamp_duty": "0", "transfer_fee": "0"}
+    if stock:
+        rates["transfer_fee"] = "0.00001" if day >= "2022-04-29" else None
+        if side == "sell":
+            rates["stamp_duty"] = "0.0005" if day >= "2023-08-28" else None
+    return {"kind": kind, "side": side, "trade_date": day, "rates": rates,
+            "minimum_commission": "5.00", "requires_actual": [k for k, v in rates.items() if v is None]}
+
+
 def fees_for(kind, side, effective_at, gross, rate, overrides):
     """按成交日估算费用，再应用用户提供的实际费用。"""
-    trade_date = datetime.fromisoformat(effective_at).astimezone(SHANGHAI).date().isoformat()
     require(set(overrides) <= set(FEE_NAMES), "unknown fee override")
-    rates = {
-        "commission": max(Decimal(5), gross * rate),
-        "stamp_duty": gross * Decimal("0.0005") if kind == "stock" and side == "sell" else Decimal(0),
-        "transfer_fee": gross * Decimal("0.00001") if kind == "stock" else Decimal(0),
-    }
-    historical = kind == "stock" and (
-        trade_date < "2022-04-29" or (side == "sell" and trade_date < "2023-08-28")
-    )
-    if historical:
-        required = {"transfer_fee"} if trade_date < "2022-04-29" else set()
-        if side == "sell":
-            required.add("stamp_duty")
-        require(required <= overrides.keys(), "enter actual fees for dates outside the built-in schedule")
-    calculated = {name: to_cents(amount) for name, amount in rates.items()}
-    if historical:
-        for name in required:
-            calculated[name] = None
+    rules = fee_rules(kind, side, effective_at, rate)
+    require(set(rules["requires_actual"]) <= overrides.keys(), "enter actual fees for dates outside the built-in schedule")
+    calculated = {}
+    for key, value in rules["rates"].items():
+        if value is None:
+            calculated[key] = None
+            continue
+        amount = gross * Decimal(value)
+        if key == "commission":
+            amount = max(Decimal(rules["minimum_commission"]), amount)
+        calculated[key] = to_cents(amount)
     actual = dict(calculated)
     actual.update({name: money(amount, name) for name, amount in overrides.items()})
     return calculated, actual

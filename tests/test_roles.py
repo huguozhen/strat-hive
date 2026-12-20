@@ -39,3 +39,28 @@ def test_separate_roles_and_scopes(ledger):
             access.grant(config, "mixed", [], roles=roles)
     with pytest.raises(LedgerError):
         access.principal("bad", dict(config["agents"]["strategy"], all_objects=True))
+
+
+def test_strategy_fee_schedule_and_estimate(ledger):
+    clock, account, sid = setup_strategy(ledger)
+    manager = Business(ledger, access.Principal("manager", frozenset({"strategy_read"}), strategies={sid}), KEY)
+    def fees(**kwargs):
+        return manager.call("strategy_fee_query", dict(strategy_id=sid, **kwargs))
+    ledger.edit_account(account, etf_rate="0.001")
+    schedule = fees()
+    assert "account_id" not in schedule and "cash" not in schedule
+    assert schedule["rules"][2]["rates"]["commission"] == "0.001"
+    assert code(lambda: manager.call("strategy_fee_query", {"strategy_id": sid+1})) == "forbidden"
+    assert code(lambda: fees(price="1")) == "invalid_input"
+    assert fees(effective_at="2022-01-01T09:00:00")["rules"][1]["requires_actual"] == ["stamp_duty", "transfer_fee"]
+    for security in ("600000", "159915"):
+        for side in ("buy", "sell"):
+            count = 700 if security == "159915" else 100
+            estimate = fees(security=security, side=side, quantity=count, price="10")["estimate"]
+            actual = ledger.record_trade(sid, security, side, count, "10", clock.advance())
+            assert actual["fees"] == estimate["fees"]
+            assert estimate["fees"]["commission"] == ("7.00" if count == 700 else "5.00")
+            assert estimate["cash_delta"].startswith("-") == (side == "buy")
+    draft = ledger.create_strategy("draft")
+    owner = Business(ledger, access.Principal("owner", frozenset({"strategy_read"}), all_objects=True), KEY)
+    assert owner.call("strategy_fee_query", {"strategy_id": draft["id"]})["status"] == "unbound"
