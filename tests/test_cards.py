@@ -47,7 +47,7 @@ def test_quick_text_carries_reference_and_progress_updates(flow, desk, ledger):
     args = dict(instruction_id=ident, quantity=800, price="3.48")
     service.execute("first", "trade_record", args)
     assert "1,200" in str(sent[-1]) and "继续成交" in str(sent[-1])
-    warning = service.execute("duplicate", "trade_record", dict(args, finish_reason="剩下不做了"))
+    warning = service.execute("duplicate", "trade_record", dict(args, finish_reason="剩下不做了", seen=ledger.instructions(ident)["execution_ref"]))
     assert warning["status"] == "warning" and len(ledger.trades()) == 1
     assert ledger.instructions(ident)["status"] == "executing" and len(sent) == 2
     result = service.execute("done", "trade_record", dict(instruction_id=ident, quantity=1200, price="3.49"))
@@ -155,7 +155,8 @@ def test_buzz_only_after_primary_delivery_and_never_replay(desk, ledger, fail):
     ledger.change_instruction(order["id"], "cancel", reason="撤销")
     desk.worker.run_once()
     flow.buzz(payload, "om2")
-    assert len(calls) == 1 and "紧急" not in str(desk.sent[-1])
+    assert len(calls) == 2 and calls[-1][1] == "im/v1/messages/om2"
+    assert "紧急" not in calls[-1][2]["json"]["content"]
 
 
 def test_exactly_one_hundred_characters_not_truncated():

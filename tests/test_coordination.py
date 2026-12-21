@@ -49,6 +49,11 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         worker.run_once()
         plan = submit(ledger, clock, sid)
         worker.run_once()
+        import time
+        for _ in range(100):
+            if len(sent) == 2:
+                break
+            time.sleep(0.1)
         assert len(sent) == 2
         assert client.post("/bridge", json={}).status_code == 403
 
@@ -111,6 +116,10 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         )
         assert result["result"]["status"] == "recorded"
         assert ledger.instructions(plan["id"])["status"] == "rejected"
+        for _ in range(100):
+            if "未执行" in str(sent[1]):
+                break
+            time.sleep(0.1)
         assert "未执行" in str(sent[1])
         flow = dict(strategy_id=sid, kind="release", amount="1.00", reason="核减预算",
                     expected_revision=ledger.strategies(sid)["revision"], request_id="release-1")

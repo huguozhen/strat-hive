@@ -68,7 +68,7 @@ class Bridge:
                          lookup=lambda tool, fields: self.host.call(tool, fields))
         self.host = Coordinator(Registry(root / "hosting.db", cfg["instance"]),
                                 mcp_client(self.url, cfg["assistant_token"]), platform)
-        self.cards = CardFlow(self.desk, platform.feishu)
+        self.cards = CardFlow(self.desk, platform.feishu, background=True)
         self.wake = threading.Event()
         self.stop = threading.Event()
 
@@ -166,6 +166,8 @@ def create_app(bridge):
     async def lifespan(app):
         thread = threading.Thread(target=bridge.reconcile, daemon=True)
         worker = threading.Thread(target=bridge.follow_ups, daemon=True)
+        cards = threading.Thread(target=bridge.cards.run, args=(bridge.stop,), daemon=True)
+        cards.start()
         worker.start()
         thread.start()
         try:
@@ -175,6 +177,7 @@ def create_app(bridge):
             bridge.wake.set()
             await run_in_threadpool(thread.join, 60)
             await run_in_threadpool(worker.join, 5)
+            await run_in_threadpool(cards.join, 40)
 
     async def post(request: Request):
         internal = request.url.path == "/bridge"

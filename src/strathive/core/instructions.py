@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from . import events, trader_watch
+from .execution import execution, check_execution
 from .requests import recoverable_write
 from .rules import SHANGHAI, decimal, quantity, require, timestamp
 from .strategies import check_revision, method_digest, state_at, version_at
@@ -78,7 +79,7 @@ class InstructionUseCases:
         terms = revision["terms"]
         state = state_at(tx, strategy, at)
         allowed = state == "active" or (state == "liquidating" and instruction["side"] == "sell")
-        if not terms["valid_from"] <= at < terms["valid_until"] or not allowed:
+        if at < revision["created_at"] or not terms["valid_from"] <= at < terms["valid_until"] or not allowed:
             return False
         if any(e["action"] == "exit_suspend" and e["recorded_at"] <= at
                for e in tx.find("instruction_event", instruction_revision_id=revision["id"])):
@@ -107,8 +108,8 @@ class InstructionUseCases:
         total = 0
         evidence = []
         for event, fill in fills:
-            used = tx.get("instruction_revision", fill["instruction_revision_id"])
             at = event["effective_at"]
+            used = next((r for r in reversed(revisions) if r["created_at"] <= at), revisions[0])
             used_terms = used["terms"]
             total += fill["quantity"]
             if used_terms["price_min"] is not None and Decimal(fill["price"]) < Decimal(used_terms["price_min"]):
@@ -122,7 +123,7 @@ class InstructionUseCases:
             if not self._authorized_at(tx, instruction, used, strategy, at, fill=True):
                 deviations.append("execution_outside_authorization")
             current = version_at(tx, strategy, at)
-            evidence.append({"trade_id": fill["id"], "instruction_revision_id": used["id"],
+            evidence.append({"trade_id": fill["id"], "linked_revision_id": fill["instruction_revision_id"], "instruction_revision_id": used["id"],
                              "decision_version_id": used["decision_version_id"],
                              "execution_version_id": current["id"] if current else None,
                              "effective_at": at, "quantity": fill["quantity"], "deviations": deviations})
@@ -136,13 +137,17 @@ class InstructionUseCases:
         completion_target = terms["quantity_max"] if action == "auto_complete" else terms["quantity_min"]
         authorized_quantity = sum(f["quantity"] for f in evidence
                                   if "execution_outside_authorization" not in f["deviations"])
-        return {**instruction, "authorized_quantity": authorized_quantity,
+        instrument = tx.get("instrument", instruction["symbol"])
+        view = {**instruction, "authorized_quantity": authorized_quantity,
+                "code": instrument["code"], "security_name": instrument["name"], "strategy_name": strategy["name"],
+                "amount": str(sum(Decimal(f["price"]) * f["quantity"] for _, f in fills)),
                 "can_complete_expired": status == "expired" and authorized_quantity >= terms["quantity_min"],
                 "status": status, "revision_record": revision, "fills": evidence,
                 "filled_quantity": total, "remaining_quantity": max(0, terms["quantity_max"] - total),
                 "progress": progress, "completion_needs_review": status == "completed" and total < completion_target,
                 "authorized": status in OPEN and self._authorized_at(tx, instruction, revision, strategy, now),
                 "events": events}
+        return {**view, **execution(tx, view, revisions, now)}
 
     def _instruction_summary(self, tx, instruction, at):
         view = self._instruction_view(tx, instruction, at)
@@ -231,6 +236,25 @@ class InstructionUseCases:
                                  instruction_id=instruction_id, action=action, expected_revision=expected_revision,
                                  reason=reason, terms=terms, source=source, evidence=evidence)
 
+    def report_order(self, tx, instruction_id, expected_revision, seen, status, outstanding, reason):
+        row = tx.get("instruction", instruction_id)
+        check_revision(row, expected_revision)
+        now = self.now()
+        view = self._instruction_view(tx, row, now)
+        check_execution(view, seen)
+        require(status in ("working", "cancelling", "cleared"), "invalid order status")
+        if status == "cleared":
+            require(outstanding in (None, 0), "确认无在途委托时剩余量必须为零")
+            outstanding = 0
+        else:
+            outstanding = quantity(outstanding)
+        broker = dict(status=status, outstanding=outstanding, reported_at=now,
+                      filled_quantity=view["filled_quantity"], version=view["revision_record"]["number"])
+        self._instruction_event(tx, row, view["revision_record"], "execution_note", now, reason)
+        updated = tx.update("instruction", instruction_id, revision=row["revision"] + 1)
+        self._emit_instruction(tx, updated, "instruction.noted", now, self.actor, reason, {"broker": broker})
+        return self._instruction_view(tx, updated, now)
+
     def _change_instruction(self, tx, instruction_id, action, expected_revision, reason, terms, source, evidence):
         instruction = tx.get("instruction", instruction_id)
         check_revision(instruction, expected_revision)
@@ -258,6 +282,7 @@ class InstructionUseCases:
                         for k in ("trigger_condition", "watch_id")), "paused instructions cannot change execution mode")
             require(now < terms["valid_until"], "instruction has expired", "ledger_conflict")
             require(terms["quantity_max"] >= state["filled_quantity"], "maximum is below already filled quantity")
+            require(terms["quantity_max"] > state["filled_quantity"], "已达到新上限，请撤回剩余或由交易员确认完成 (complete or cancel)")
             self._check_exit_order(tx, strategy, instruction["symbol"], instruction["side"],
                                    terms["quantity_max"] - state["filled_quantity"], now, instruction_id)
             if strategy["status"] == "paused":
@@ -354,7 +379,9 @@ class InstructionUseCases:
             view = self._instruction_view(tx, row, now)
             terms = view["revision_record"]["terms"]
             told = {e["name"] for e in tx.find("event_log", instruction_id=row["id"],
-                                               name=["instruction.expiring", "instruction.expired"])}
+                                               name=["instruction.expiring", "instruction.expired"])
+                    if e["name"] == "instruction.expired" or
+                    e["data"].get("terms", {}).get("valid_until") == terms["valid_until"]}
             if view["status"] == "expired":
                 if "instruction.expired" not in told:
                     due.append((row["id"], "instruction.expired"))

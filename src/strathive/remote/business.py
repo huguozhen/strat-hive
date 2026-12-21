@@ -9,6 +9,7 @@ from strathive.adapters.files import broker_text
 from strathive.application import Application
 from strathive.core import trader_watch
 from strathive.core.instructions import OPEN
+from strathive.core.execution import today_open, check_execution
 from strathive.core.liquidation import exit_mark, handoff_chain
 from strathive.core.requests import recoverable_write
 from strathive.core.rules import require
@@ -170,7 +171,7 @@ class Business(MarketTools):
                      instruction_revision_id: int | None = None, external_source: str | None = None,
                      external_trade_id: str | None = None,
                      expected_instruction_revision: int | None = None, finish_reason: str | None = None,
-                     warn_on_duplicate: bool = False):
+                     warn_on_duplicate: bool = False, seen: str | None = None):
         """Record a fill. With warn_on_duplicate, an exact match returns a warning without posting."""
         self._strategy(strategy_id)
         args = dict(strategy_id=strategy_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
@@ -180,6 +181,8 @@ class Business(MarketTools):
         if warn_on_duplicate:
             args["warn_on_duplicate"] = True
         inputs = dict(args)
+        if seen is not None:
+            inputs["seen"] = seen
         if expected_instruction_revision is not None:
             require(instruction_id is not None, "instruction ID required for revision check")
             inputs["expected_instruction_revision"] = expected_instruction_revision
@@ -195,6 +198,11 @@ class Business(MarketTools):
                 row = self.principal.lookup(tx, "instruction", instruction_id)
                 require(row["strategy_id"] == strategy_id and row["revision"] == expected_instruction_revision,
                         "instruction changed, check the receipt again", "revision_conflict")
+            if seen is not None:
+                require(instruction_id is not None, "missing instruction")
+                linked = self.principal.lookup(tx, "instruction", instruction_id)
+                require(linked["strategy_id"] == strategy_id, "instruction outside strategy", "forbidden")
+                check_execution(app.instructions(instruction_id), seen)
             result = app.record_trade(**args)
             if result.get("status") == "warning":
                 return result
@@ -459,7 +467,17 @@ class Business(MarketTools):
         with self.app.store.transaction() as tx:
             self.principal.strategy(tx, self.principal.lookup(tx, 'instruction', instruction_id)['strategy_id'])
 
-    def instruction_query(self, strategy_id: int | None = None, instruction_id: int | None = None):
+    def instruction_query(self, strategy_id: int | None = None, instruction_id: int | None = None,
+                          today_unfinished: bool = False):
+        """按编号、策略查询，或传 today_unfinished=true 查看北京时间今日仍未结的指令。"""
+        if today_unfinished:
+            from .notify import visible_strategies
+            require(instruction_id is None, "omit instruction_id for daily summary")
+            with self.app.store.transaction() as tx:
+                if strategy_id is not None:
+                    self.principal.strategy(tx, strategy_id)
+                return today_open(self.app, tx, {strategy_id} if strategy_id is not None
+                                  else visible_strategies(tx, self.principal))
         require((strategy_id is None) != (instruction_id is None), "choose one target")
         if strategy_id is not None:
             self._strategy(strategy_id)
@@ -492,15 +510,35 @@ class Business(MarketTools):
         """修订指令并完整重填条款。reason 先用 100 字以内的通俗中文说明变更原因，并提醒处理旧委托。"""
         return self._instruction_change(instruction_id, 'revise', expected_revision, request_id, reason, terms)
 
-    def instruction_note(self, instruction_id: int, expected_revision: int, request_id: str, reason: str):
+    def instruction_note(self, instruction_id: int, expected_revision: int, request_id: str, reason: str,
+                         order_status: Literal["working","cancelling","cleared"] | None = None,
+                         outstanding: int | None = None, seen: str | None = None):
+        """备注。仅交易员可报告券商挂单、撤单中或已无在途。outstanding 为全部未成交挂单量。"""
+        if order_status:
+            self.principal.allow("trade_record")
+            self._instruction(instruction_id)
+            params = dict(instruction_id=instruction_id, expected_revision=expected_revision, seen=seen,
+                          status=order_status, outstanding=outstanding, reason=reason)
+            return self._write("instruction.order", request_id, params,
+                               lambda app, tx: app.report_order(tx, **params))
+        require(outstanding is None, "missing order status")
         return self._instruction_change(instruction_id, 'note', expected_revision, request_id, reason)
 
     def instruction_transition(self, instruction_id: int, action: Literal['reject','cancel','complete'],
-                               expected_revision: int, request_id: str, reason: str):
+                               expected_revision: int, request_id: str, reason: str, seen: str | None = None):
         """End an instruction. reject: the person will not do it (only before any fill). complete: stop with the
         quantity target met. cancel: withdraw the rest. A strategy may only cancel; refusing and completing record
         the person's reply."""
         self.principal.transition(action)
+        if seen is not None:
+            self._instruction(instruction_id)
+            def transition(app, tx):
+                check_execution(app.instructions(instruction_id), seen)
+                return app.change_instruction(instruction_id, action, expected_revision=expected_revision,
+                                              reason=reason, source=self.principal.name)
+            return self._write("instruction.checked_transition", request_id,
+                               dict(instruction_id=instruction_id, action=action, reason=reason,
+                                    expected_revision=expected_revision, seen=seen), transition)
         return self._instruction_change(instruction_id, action, expected_revision, request_id, reason)
 
     def pending_fill_receive(self, account_id: int, payload: FillFact, source: str, reason: str, request_id: str,

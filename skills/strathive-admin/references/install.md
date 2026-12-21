@@ -260,6 +260,12 @@ strathive-bridge permissions --config "$D/config.json" --level daily
 
 升级时先停 Bridge，按升级指南执行 `strathive-bridge install` 刷新插件、工具授权和中台工作区。先重启 OpenClaw Gateway 加载校验本人来源的新插件，再启动 Bridge 开放经理到助理的通信。用 `strathive-bridge check` 核对配置，实际查询一笔历史成交，核对中台可读取工具返回值。不要在生产账本提交虚构交易。
 
+### 指令主卡升级与排查
+
+先备份 desk.db、配置和工作区，在副本中用模拟飞书演练。按实例、目标群及指令核对旧 delivery 和 instruction_view。首次运行时最近的已知卡成为主卡，其他已知卡标为失效。旧文本及无视图消息保留引用，空回执需核对，勿按猜测补发。更新实际工作区的 SKILL.md 和中台 AGENTS.md 生成部分，保留个性化内容。同步升级 Remote、Bridge 和插件，不改业务账本格式。
+
+Remote 的 delivered 只表示 Bridge 接收。核对 desk.db 中 main_card 的 state、error、due、failures，obsolete_card 的 done 和 card_notice 的 status。ready 表示有主卡回执，text 为降级提示，legacy 为无卡片视图的历史消息，closed 为首次发布前已结束。unknown 表示首次发送结果待核，先在原群核对，禁止重置游标或直接重发。已删除或超出编辑期限的卡需人工核对。回退时保留主卡映射、投递记录、成交及游标，禁止直接恢复旧发送路径重复投递。
+
 ### 新聘托管经理或更换模型
 
 升级时更新 Bridge、OpenClaw 插件和助理 Skill，备份 OpenClaw 配置。用服务账号和相同 profile 操作。日常显示名与内部 ID 独立，保留原工作区和群会话。

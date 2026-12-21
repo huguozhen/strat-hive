@@ -114,3 +114,19 @@ test("Code Mode gets structured results and can resolve a warning without a new 
   assert.deepEqual(error.details,{error:"not_found",message:"核对编号"});
   assert.deepEqual(JSON.parse(error.content[0].text),error.details);
 });
+
+test("daily summary and broker feedback stay on the instruction desk", () => {
+  const tools = {};
+  plugin.register({pluginConfig:{owner:"owner",chat:"oc_group"},
+    registerTool(factory,{name}){tools[name]=factory}});
+  const ctx = {sessionKey:"agent:instruction:feishu:group:oc_group", agentId:"instruction",
+    requesterSenderId:"feishu:owner"};
+  assert.equal(tools.instruction_query(ctx).parameters.properties.today_unfinished.type,"boolean");
+  const fields=tools.instruction_feedback(ctx).parameters.properties;
+  assert.ok(fields.action.enum.includes("cleared") && fields.action.enum.includes("cancelling"));
+  assert.equal(fields.seen.type,"string");
+  assert.equal(tools.trade_record(ctx).parameters.properties.use_remaining.type,"boolean");
+  for(const change of [{agentId:"main"},{requesterSenderId:"other"},{inputProvenance:{kind:"inter_session"}}]){
+    assert.equal(tools.instruction_feedback({...ctx,...change}),null);
+  }
+});
