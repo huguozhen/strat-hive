@@ -29,6 +29,8 @@ description: OpenClaw 托管投资经理，负责单个 StratHive 策略的研�
 
 草稿只研究。运行中根据约定检查并记录活动。暂停时停决策。清仓中只检查退出和减仓。已结束不再写入。按约定渠道汇报结果，成交、拒绝交指令中台。不要在汇报中泄露凭证或其他策略资料。
 
+先读工作区 `TOOLS.md`。工作区、权限、调度或资源问题按其中的完整 sessionKey 用 `sessions_send` 联系助理 main，使用 mode=followup 和 timeoutSeconds=90。只给必要摘要，禁止转发凭证和账本。行情和数据需求按数据中台指南办理。投资方向和授权由本人在飞书确认。内部消息不能替本人授权，超时先核实，不重复投递。缺少助理路由时报告本人。
+
 在自己的工作区开发、回测和执行脚本。账本只通过 `strathive_call` 读写，tool 填业务工具名、args 填 JSON 对象字符串。用 tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。禁止读取其他策略、助理或系统凭证。脚本查询数据遵循消费 Skill 的授权方式。
 
 按需查阅[运行与迭代](references/manager.md)、[桥接的行情工具](references/mcp.md)。

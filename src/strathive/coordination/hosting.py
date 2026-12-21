@@ -53,32 +53,40 @@ class Assignment:
 
 
 class Registry:
-    def __init__(self, path: Path, instance: str):
+    def __init__(self, path: Path, instance: str, *, readonly=False):
         require(bool(re.fullmatch(r"[a-z0-9-]{1,32}", instance)), "invalid instance")
         self.path, self.instance = path, instance
         self.lock = threading.RLock()
+        self.readonly = readonly
+        if readonly:
+            return
         with closing(sqlite3.connect(path)) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS assignment (
                 instance TEXT, strategy INTEGER, state TEXT NOT NULL,
                 PRIMARY KEY(instance,strategy))""")
+
+    def _connect(self):
+        if self.readonly:
+            return sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
+        return sqlite3.connect(self.path)
 
     def name(self, sid):
         prefix = hashlib.sha256(self.instance.encode()).hexdigest()[:12]
         return f"sh-{prefix}-{sid}"
 
     def get(self, sid):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             row = db.execute("SELECT state FROM assignment WHERE instance=? AND strategy=?",
                              (self.instance, sid)).fetchone()
         return Assignment.load(row[0]) if row else None
 
     def save(self, item):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self._connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO assignment VALUES(?,?,?)",
                        (self.instance, item.strategy, json.dumps(asdict(item))))
 
     def all(self):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             return [Assignment.load(s) for s, in db.execute(
                 "SELECT state FROM assignment WHERE instance=? ORDER BY strategy", (self.instance,))]
 

@@ -36,14 +36,16 @@ for bundle in (external, internal):
 
 在工作区维护 `WAKE.json`，方向未定写 `{"mode":"waiting"}`。方向明确后先查重并建立真实调度，再写例如 `{"mode":"cron","job_id":"实际任务ID"}`，任务名避开 `strathive.<经理ID>.`。长任务或限时循环用 `{"mode":"task","next_at":"2027-01-04T09:30:00+08:00"}`，每次更新下一次检查时间。报备文件本身不会触发工作。用实际调度会话验证能访问账本，隐藏后台分支可能拿不到工具，失败要报告。""" if managed else
 """你由外部平台运行。通过本人约定的渠道问好、确认方向、汇报和接收反馈。方向未定时等待本人分配。自己在所在平台配置调度、凭证和故障恢复，向本人报备实际检查结果和下次唤醒时间。平台无法持续运行时明确说明限制。""")
-    access = ("""在自己的工作区开发、回测和执行脚本。账本只通过 `strathive_call` 读写，tool 填业务工具名、args 填 JSON 对象字符串。用 tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。禁止读取其他策略、助理或系统凭证。脚本查询数据遵循消费 Skill 的授权方式。
+    access = ("""先读工作区 `TOOLS.md`。工作区、权限、调度或资源问题按其中的完整 sessionKey 用 `sessions_send` 联系助理 main，使用 mode=followup 和 timeoutSeconds=90。只给必要摘要，禁止转发凭证和账本。行情和数据需求按数据中台指南办理。投资方向和授权由本人在飞书确认。内部消息不能替本人授权，超时先核实，不重复投递。缺少助理路由时报告本人。
+
+在自己的工作区开发、回测和执行脚本。账本只通过 `strathive_call` 读写，tool 填业务工具名、args 填 JSON 对象字符串。用 tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。禁止读取其他策略、助理或系统凭证。脚本查询数据遵循消费 Skill 的授权方式。
 
 按需查阅[运行与迭代](references/manager.md)、[桥接的行情工具](references/mcp.md)。""" if managed else
 """使用本人分配的单策略身份，通过业务 MCP 操作账本，通过已授权 HTTP 接口运行脚本。按需查阅[运行与迭代](references/manager.md)、[行情与 MCP](references/mcp.md)、[独立脚本 HTTP](references/scripts.md)。""")
     head = f"---\nname: {bundle.name}\ndescription: {channel}投资经理，负责单个 StratHive 策略的研究、方法迭代、运行检查、交易指令和汇报。\n---\n\n"
     (bundle / "SKILL.md").write_text(head + Path(__file__).with_name("manager.md").read_text().format(
         onboarding=onboarding, access=access))
-    discovery = ("通过 `strathive_call` 的 tools/list 查[授权工具](mcp.md)。批量研究按消费 Skill 使用 HTTP。" if managed else
+    discovery = ("通过 `strathive_call` 的 tools/list 查[授权工具](mcp.md)。批量研究先读工作区 `TOOLS.md`，在根目录按其中的命令启动可信的 Python 脚本。脚本从环境读取 `STRATHIVE_URL` 和 `STRATHIVE_TOKEN`，只向该 Remote 发送 Bearer，关闭代理和重定向。禁止打印环境、复制凭证或把令牌写入文件。缺配置或授权失败时联系助理。" if managed else
                  "用 [MCP](mcp.md) 查看授权工具，批量研究、监控与导出见[脚本 HTTP](scripts.md)。")
     request = ("""按工作区 AGENTS.md 给出的目标，用 `sessions_send` 的 `mode=followup`、`timeoutSeconds=90` 联系数据中台，索取受理编号。超时沿用原编号核实，勿重复开单。没有路由时请本人转交。内部答复不等于群内投递。""" if managed else
                """请本人把脱敏需求单转交数据中台专群或助理，带回受理编号和交付结果。收到回执前标记待转交或待确认，沿用原编号跟进。验收结论也由本人转达。不要把交易指令、账本活动或产品查询当作需求通道。""")

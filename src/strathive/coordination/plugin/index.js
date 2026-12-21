@@ -42,8 +42,31 @@ export default {
   name: "StratHive",
   register(api) {
     const {directory, port, owner, chat} = api.pluginConfig;
+    const manager = /^sh-[a-f0-9]{12}-\d+$/;
     const direct = "agent:main:feishu:direct:" + owner;
     const desk = "agent:instruction:feishu:group:" + chat;
+    const fromOwner = (sender, channel) => (!channel || channel === "feishu") &&
+      [owner, "feishu:" + owner].includes(sender);
+    const ownerTurn = ctx => !ctx.backgroundRun && fromOwner(ctx.requesterSenderId, ctx.messageChannel) &&
+      (!ctx.inputProvenance || ctx.inputProvenance.kind === "external_user");
+    const assistant = ctx => ctx.agentId === "main" && ctx.sessionKey === direct && ownerTurn(ctx);
+
+    // An internal follow-up can share the owner's DM. Keep native tools (including exec
+    // in admin mode) out of unattributed turns as well as the two Bridge tools below.
+    api.on("before_tool_call", (event, ctx) => {
+      // OpenClaw's send list grants an agent, not a particular session on that agent.
+      if (manager.test(ctx.agentId) && event.toolName === "sessions_send") {
+        const {sessionKey, agentId} = event.params;
+        if ((agentId === "main" || /^agent:main:/i.test(sessionKey)) && sessionKey !== direct) {
+          return {block:true, blockReason:"请使用 TOOLS.md 指定的助理会话。"};
+        }
+      }
+      if (ctx.agentId === "main" && ctx.sessionKey === direct &&
+          !fromOwner(ctx.requester?.senderId, ctx.requester?.channel)) {
+        return {block:true, blockReason:"内部协作只能答复来源方，操作请由本人在飞书私聊发起。"};
+      }
+    });
+
     async function post(payload, timeout=90000) {
       const secret = readFileSync(join(directory, "bridge.token"), "utf8").trim();
       const res = await fetch("http://127.0.0.1:" + port + "/bridge", {
@@ -56,8 +79,7 @@ export default {
 
     for (const [name, description, parameters] of deskTools) {
       api.registerTool(ctx => {
-        if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || ctx.backgroundRun ||
-            ![owner,"feishu:"+owner].includes(ctx.requesterSenderId)) return null;
+        if (ctx.agentId !== "instruction" || ctx.sessionKey !== desk || !ownerTurn(ctx)) return null;
         return {name, label:description, description, parameters,
           async execute(id, fields) {
             try {
@@ -75,20 +97,21 @@ export default {
     api.registerTool(ctx => {
       const session = ctx.sessionKey;
       const agent = ctx.agentId;
-      if (ctx.backgroundRun || !session || !(agent === "main" && session === direct ||
-          /^sh-[a-f0-9]{12}-\d+$/.test(agent) && session.startsWith("agent:" + agent + ":"))) return null;
+      if (ctx.backgroundRun || !session || !(assistant(ctx) ||
+          manager.test(agent) && session.startsWith("agent:" + agent + ":"))) return null;
       return {
         name:"strathive_call", label:"StratHive",
         description:"调用授权的业务工具。tool 填工具名，args 填 JSON 对象字符串。tools/list 传 {} 列出工具，传 name 查参数结构。写入须使用稳定的 request_id。",
         parameters:schema({tool:str,args:str},["tool","args"]),
         async execute(id, {tool,args}) {
-          return output(await post({op:"call",session,agent,tool,args:JSON.parse(args)}));
+          return output(await post({op:"call",session,agent,tool,args:JSON.parse(args),
+            ...(agent === "main" ? {sender:owner} : {})}));
         }
       };
     }, {name:"strathive_call", optional:true});
 
     api.registerTool(ctx => {
-      if (ctx.agentId !== "main" || ctx.sessionKey !== direct || ctx.backgroundRun) return null;
+      if (!assistant(ctx)) return null;
       return {
         name:"strathive_host", label:"投资经理托管",
         description:"list 查看登记，register 为已有策略配置 managed 或 external。托管时可选 model (provider/model)、runtime (经理专属运行时)、thinking (推理强度)、display_name (显示名)。首次自动问候，核实未送达后才能 retry_welcome。route 获取 sessions_send 的内部会话键。mention 设置托管经理群是否必须 @：require_mention=false 时本人在该群直接发言即可，默认 true。",
@@ -103,7 +126,7 @@ export default {
             const allowed = policy.levels.map(level => level.id);
             if (!allowed.includes(thinking)) return output({error:"invalid_thinking", allowed});
           }
-          return output(await post({op,strategy,mode,model,runtime,thinking,display_name,require_mention,session:direct,agent:"main"}));
+          return output(await post({op,strategy,mode,model,runtime,thinking,display_name,require_mention,session:direct,agent:"main",sender:owner}));
         }
       };
     }, {name:"strathive_host", optional:true});

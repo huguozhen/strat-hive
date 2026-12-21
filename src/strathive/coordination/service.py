@@ -115,7 +115,8 @@ class Bridge:
             return self.desk.execute(payload.get("invocation"), payload["tool"], payload.get("fields", {}))
         agent = payload["agent"]
         if agent == "main":
-            require(session == f"agent:main:feishu:direct:{cfg['owner']}", "owner DM required", "forbidden")
+            require(session == f"agent:main:feishu:direct:{cfg['owner']}" and payload.get("sender") == cfg["owner"],
+                    "owner DM required", "forbidden")
             if op == "list":
                 return [dict(asdict(x), agent=self.host.registry.name(x.strategy)) for x in self.host.registry.all()]
             if op == "route":

@@ -9,7 +9,7 @@ test("only the owner's assistant session can delegate, and desk tools require th
   const directory = mkdtempSync(join(tmpdir(), "strathive-"));
   t.after(() => rmSync(directory, {recursive:true}));
   writeFileSync(join(directory, "bridge.token"), "test");
-  const tools = {}, calls = [];
+  const tools = {}, calls = [], hooks = {};
   const agentId = "sh-aaaaaaaaaaaa-1";
   const registerTool = (factory, {name}) => {tools[name] = factory};
   plugin.register({pluginConfig:{directory, port:8644, owner:"ou_a", chat:"oc_d"},
@@ -17,9 +17,25 @@ test("only the owner's assistant session can delegate, and desk tools require th
       assert.equal(agentRuntime,"codex");
       assert.equal(model,"demo");
       return {levels:[{id:"high"}]};
-    }}}, registerTool});
-  const owner = {agentId:"main", sessionKey:"agent:main:feishu:direct:ou_a"};
+    }}}, registerTool, on(name, fn) {hooks[name] = fn}});
+  const direct = {agentId:"main", sessionKey:"agent:main:feishu:direct:ou_a"};
+  const owner = {...direct,requesterSenderId:"feishu:ou_a",messageChannel:"feishu",
+    inputProvenance:{kind:"external_user"}};
+  const before = hooks.before_tool_call;
+  assert.equal(before({toolName:"exec"}, direct).block, true);
+  assert.equal(before({toolName:"exec"}, {...direct, requester:{senderId:"ou_a",channel:"feishu"}}), undefined);
+  for (const ctx of [direct, {...owner, requesterSenderId:"stranger"}, {...owner, messageChannel:"telegram"},
+      {...owner, inputProvenance:{kind:"inter_session",sourceTool:"sessions_send"}},
+      {...owner, inputProvenance:{kind:"internal_system"}}]) {
+    assert.equal(tools.strathive_host(ctx), null);
+    assert.equal(tools.strathive_call(ctx), null);
+  }
   const manager = {agentId, sessionKey:"agent:"+agentId+":feishu:group:oc_b"};
+  const send = params => before({toolName:"sessions_send",params}, manager);
+  assert.equal(send({sessionKey:direct.sessionKey}), undefined);
+  assert.equal(send({sessionKey:"agent:main:main"}).block, true);
+  assert.equal(send({agentId:"main", label:"other"}).block, true);
+  assert.equal(send({sessionKey:"agent:data:feishu:group:oc_data"}), undefined);
   assert.ok(tools.strathive_host(owner));
   assert.ok(tools.strathive_call(manager));
   assert.ok(tools.strathive_call({...manager,sessionKey:"agent:"+agentId+":cron:daily:run:42"}));
@@ -39,7 +55,9 @@ test("only the owner's assistant session can delegate, and desk tools require th
   assert.equal(unsupported.details.error,"invalid_thinking");
   assert.equal(calls.length,0);
   await tools.strathive_host(owner).execute("register", registration);
-  assert.deepEqual(calls.pop(), {...registration, session:owner.sessionKey, agent:owner.agentId});
+  assert.deepEqual(calls.pop(), {...registration, session:owner.sessionKey, agent:owner.agentId, sender:"ou_a"});
+  await tools.strathive_call(owner).execute("list",{tool:"tools/list",args:"{}"});
+  assert.equal(calls.pop().sender,"ou_a");
   const desk = {agentId:"instruction",sessionKey:"agent:instruction:feishu:group:oc_d"};
   assert.equal(tools.desk_context,undefined);
   assert.equal(tools.trade_record(owner),null);
@@ -77,7 +95,7 @@ test("Code Mode gets structured results and can resolve a warning without a new 
   const ctx = {sessionKey:"agent:instruction:feishu:group:oc_group",agentId:"instruction",
     runId:"r",requesterSenderId:"feishu:owner"};
   const tools = {};
-  plugin.register({pluginConfig:config,registerTool(factory,{name}){tools[name]=factory}});
+  plugin.register({pluginConfig:config,on(){},registerTool(factory,{name}){tools[name]=factory}});
   const manifest = JSON.parse(readFileSync(new URL("../src/strathive/coordination/plugin/openclaw.plugin.json",import.meta.url)));
   assert.deepEqual(Object.keys(tools).sort(), manifest.contracts.tools.sort());
   const replies = [{result:{recorded:1,results:[

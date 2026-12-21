@@ -13,7 +13,7 @@
 1. 经理是独立、长期存在的 Agent，临时子 Agent 可协助研究。用 `strathive_host` 的 `register`，例如 `{"op":"register","strategy":42,"mode":"managed","model":"openai/demo","runtime":"codex","thinking":"high","display_name":"研究经理"}`。替换示例，运行时分别为 `openclaw`、`claude-cli`、`codex`。尽量同时提供已核实的完整模型名、运行时和支持的档位。仅改称呼时保留已有模型设置。
 2. 根据 `error`、`hint` 或返回的可用档位处理预检问题，不索取凭证。Bridge 配置独立身份与工作区，建飞书私有群、绑定路由，核实两项 Skill、群会话模型、运行时和推理强度。用 `list` 查看续办进度。建群结果未知时先核对已有群，禁止重复建档、邀请或签发。
 3. 仅 `step=ready` 表示登记已就绪。核对 `skills` 中的 `strathive-manager-openclaw` 和 `strathive-data-service`、`effective_thinking` 及实际回复。若出现覆盖或不匹配，核对原群会话，保留历史。缺消费 Skill 时由运维检查共享安装，不安装维护角色或上游凭证。
-4. Bridge 自动把初始化提示送到新经理的群会话。经理先读两个 Skill，核对策略并在群内问好，方向未定等本人分配，已有明确方向先建自主唤醒。不要再通过 sessions_send 重发初始化。若本人已明确方向但尚未传达，等首次回复后用 `route` 和 `sessions_send` 单独补充方向。
+4. Bridge 自动把初始化提示送到新经理的群会话。经理先读工作区 TOOLS.md 和两个 Skill，核对策略并在群内问好，方向未定等本人分配，已有明确方向先建自主唤醒。不要再通过 sessions_send 重发初始化。若本人已明确方向但尚未传达，等首次回复后用 `route` 和 `sessions_send` 单独补充方向。
 5. `welcome` 的 pending、sending、sent、existing 分别表示待投递、处理中、群投递成功、沿用原经理。unknown、failed 或 suppressed 时先核对群消息和最近运行，只有确认未送达且原任务已结束时才用 `retry_welcome` 加策略编号重试。更名、换模型和升级不重复迎新。
 
 ## 验收和持续监督
@@ -22,7 +22,7 @@
 
 经理自主安排任务。Bridge 随同步检查工作区 WAKE.json、启用的定时任务和账本执行健康，用 `list` 看 `review`。next_at 是 Unix 秒，展示时转北京时间。scheduled 表示查到对应任务，declared 表示经理报备长任务，waiting 表示待方向。unreported 和 unverified_jobs 表示安排尚未核实。按实际情况核对，不擅自替经理设频率。
 
-日常巡检及异常提示为内部任务，核对 `strategy_query` 的 monitoring 和 activities、实际检查时间、未结指令、报备的下次检查和调度错误。考虑休市、策略状态与实际周期。发现逾期先排查原因，记录需要跟进的事项。日常沟通时向本人报告风险。未经授权不改计划或业务状态。按授权用 `strategy_monitoring_configure` 维护预期和宽限期，该设置只监督，不负责唤醒。不要把在线、群消息或空心跳当作工作成果。
+内部巡检及异常提示只依据 Bridge 提供的只读摘要记录待核实项，不调用工具。本人私聊时核对 `strategy_query` 的 monitoring 和 activities、实际检查时间、未结指令、报备的下次检查和调度错误。考虑休市、策略状态与实际周期。发现逾期先排查原因，记录需要跟进的事项。日常沟通时向本人报告风险。未经授权不改计划或业务状态。按授权用 `strategy_monitoring_configure` 维护预期和宽限期，该设置只监督，不负责唤醒。不要把在线、群消息或空心跳当作工作成果。
 
 ## 外部经理
 

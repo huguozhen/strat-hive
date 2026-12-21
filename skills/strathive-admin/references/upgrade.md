@@ -270,11 +270,17 @@ strathive remote service enable
 4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。停写期间使用新版执行 `strathive db init`，核对 revision 为 1001。格式 1000 会在原文件旁另存 migration_backup 后升级，保留这个备份。
 5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload`。保持 Bridge 停止，避免安装时锁冲突。
 6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。从 0.5.0 或 0.5.1 升级时，这一步还会补上 `agents.ownership` 和群绑定的飞书账号，经理群在协调进程下一轮同步时修正。已托管的经理在下一轮同步时恢复完整能力，StratHive 原先替它们建的检查和汇报任务会被删除。请提醒用户：需要定时检查或汇报的，直接告诉对应经理自己安排。
-7. 核对 agents.entries.instruction 的 model、runtime、identity。若旧版清掉了设置，检查预演的 desk_backup 路径和字段，确认属于同一工作区且确需恢复，再给第 6 步命令加 `--restore-desk --dry-run` 预览。确认后仅去掉 `--dry-run` 执行。恢复只补缺失字段。没有合适备份时请本人核定模型并手动配置。执行 `systemctl --user enable --now strathive-bridge`，待经理工作区同步后执行 `openclaw gateway restart`，实测中台对话和经理自建会话，核对当天 market_calendar 的来源和覆盖；数据不足请报告未知。
+7. 核对 agents.entries.instruction 的 model、runtime、identity。若旧版清掉了设置，检查预演的 desk_backup 路径和字段，确认属于同一工作区且确需恢复，再给第 6 步命令加 `--restore-desk --dry-run` 预览。确认后仅去掉 `--dry-run` 执行。恢复只补缺失字段。没有合适备份时请本人核定模型并手动配置。先执行 `openclaw gateway restart` 加载新插件，再执行 `systemctl --user enable --now strathive-bridge`，待经理工作区同步后，实测中台对话和经理自建会话，核对当天 market_calendar 的来源和覆盖；数据不足请报告未知。
 8. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。
 
 旧版不能读取 1001。若尚无新写入，停服保留现场，用旧版和升级前备份恢复到新路径，核对资产和服务单元后切换。有新写入时先停写备份，核对调资、成交、指令、补价和投递记录，在新版上修复。禁止直接回填格式号或覆盖账本。
 
+
+### 托管经理接入与权限升级
+
+仅升级接入能力时，无需迁移账本。先检查在途任务，在授权窗口备份配置、插件、程序、登记库、Skill 和实际工作区文件。保留工作区符号链接。停 Bridge 后按安装指南更新插件、系统和助理 Skill，先重载 Gateway 再启动 Bridge。禁止让旧插件处理经理发给助理的新路由。
+
+Bridge 逐个同步已有托管经理，维护 TOOLS.md 受管区块和经理 Skill，修正发送名单为 main 和已绑定的 data。原 ID、群、模型、个人笔记、调度与迎新状态保持不变。核对 `hosting.access` 和第二轮同步，不重新登记或签发。按 TOOLS.md 在实际工作区用可信脚本只读查工具目录。外部经理由所属平台维护。回退时停 Bridge，先撤回新路由，恢复受管文件、插件和程序，重载 Gateway 后再启动 Bridge。保留新增业务和投递记录。
 
 ### 升级指令中台
 

@@ -71,7 +71,7 @@ openclaw-strathive config validate
 uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 ```
 
-安装会复制 Skill、注册插件、配置会话路由与单向委派。关闭运维共用时设置 `admin_skill=false`，移走旧助理目录中的运维 Skill，另行撤销运维工具。安装 Skill 本身不授予系统权限。关闭自动签发时设置 `issue_credentials=false`，由运维为登记的经理名称签发单策略令牌并放在 `$D/credentials/<agent>.token`。不要让多个进程并发修改授权和网关配置。
+安装会复制 Skill、注册插件、配置会话路由与助理、托管经理双向通信。关闭运维共用时设置 `admin_skill=false`，移走旧助理目录中的运维 Skill，另行撤销运维工具。安装 Skill 本身不授予系统权限。关闭自动签发时设置 `issue_credentials=false`，由运维为登记的经理名称签发单策略令牌并放在 `$D/credentials/<agent>.token`。不要让多个进程并发修改授权和网关配置。
 
 生产值守时把最后一条命令交给 systemd 用户服务，指定绝对解释器路径和配置路径，使用 `UMask=0077`、`Restart=on-failure`、私有 `EnvironmentFile` 和与服务相同的用户。只启动一个协调进程。协调服务监听回环地址，内部桥接另校验随机凭证。不要反向代理内部接口。网关进程需要读桥接凭证，同机任意代码执行权限足以跨越该边界。
 
@@ -86,6 +86,15 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 - 更正、作废、待归属和认领单独发起。确认结果未知时先查询账本，不能换请求号重做。收到真实回单优先核对成交时间和当时条款。升级时重新运行安装步骤同步插件、工作区和工具权限并重启网关及协调进程。
 - 外部接入使用 `{"op":"register","strategy":42,"mode":"external"}`。经可信通道交付登记凭证到外部经理。在外部平台安装经理与数据消费 Skill，使用同一策略 ID 连接业务服务。无托管委派、建群和调度。数据需求按[转交流程](../../skills/strathive-manager/references/data.md)办理。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`，先核实群成员与用途。转移前后核对旧令牌失效。
 - 失败时保留 hosting.db、desk.db、配置及凭证备份。若建群响应未知，检查实际群，确认后用 bind 恢复。若投递超时，先查 delivery 表中 message 为空的记录，核对飞书实际消息与原事件。停服务并备份后，仅在确认已投递时补录消息 ID，确认未发时才清除对应占位并重试。不要清空数据库。
+
+### 托管经理数据与通信升级
+
+1. 在授权窗口检查在途任务、通知和写入。备份 OpenClaw 配置、Bridge 程序和插件、登记库、系统和实际加载的 Skill，以及工作区的 AGENTS.md、TOOLS.md。工作区可能是符号链接，保留实际目录和链接关系。
+2. 停 Bridge，更新程序、插件与 Skill，先预览再执行 `strathive-bridge install`。先让 Gateway 加载新版插件，再启动新版 Bridge。旧插件缺少本人来源校验，不能与新增的反向通信权限混用。无需为这项改动迁移账本、重签令牌或重启 Data。
+3. 已登记的托管经理随后台同步补齐 TOOLS.md 的受管区块、经理 Skill、助理路由和发送许可。保留自定义笔记、原群、模型、WAKE.json、任务和欢迎状态。无需重新登记。经理只可主动联系 main 及已绑定的 data，不能横向联系其他经理或指令中台。转出或结束时撤销授权，移走受管接入说明。外部经理沿用独立平台配置。
+4. 运行 `strathive-bridge check --config "$D/config.json"`，检查 `hosting.access`。核对两轮同步无重复变更，确认网关加载、原群和本人私聊会话存在。在经理工作区根目录按 TOOLS.md 启动可信脚本，只读检查工具目录和可用的数据产品。内部消息仅供协作，真实消息送达另行验收。回退先停 Bridge，撤回新增权限并恢复配置、受管文件、插件与程序，再重载网关和启动 Bridge。若已有新业务写入或投递，保全现场，避免用旧库覆盖新记录。
+
+启动工具仅给脚本进程及其子进程提供本经理的 Remote 地址和 Bearer。令牌还具有本策略的业务权限，账本仍须通过 strathive_call 访问。共享操作系统账号只适用于同一信任域，工作目录校验无法隔离恶意本机代码。不要向不受信任的脚本注入凭证。
 
 ### 入职投递与巡检
 

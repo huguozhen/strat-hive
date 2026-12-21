@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 import secrets
 import sys
-from urllib.parse import urlsplit
 
 from strathive.core.rules import LedgerError, require
+from .manager_data import remote_url
 from .platform import Feishu, Platform, atomic, feishu_credentials, openclaw_config_path
 
 NEEDS_FEISHU = {"install", "serve", "register", "transfer", "bind", "mention"}
@@ -18,9 +18,8 @@ def load(path):
     cfg = json.loads(path.read_text())
     root = path.resolve().parent
     require(root.stat().st_mode & 0o077 == 0, "use a private directory (0700)")
-    url = urlsplit(cfg["mcp"])
-    require(url.scheme == "http" and url.hostname == "127.0.0.1" and url.path == "/mcp",
-            "coordinator requires a loopback MCP endpoint")
+    remote_url(cfg["mcp"])
+    cfg["config_path"] = path.resolve()
     cfg["openclaw_config"] = str(openclaw_config_path(cfg))
     return cfg, root
 
