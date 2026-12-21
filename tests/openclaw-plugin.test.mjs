@@ -21,9 +21,9 @@ test("only the owner's assistant session can delegate, and desk tools require th
   const direct = {agentId:"main", sessionKey:"agent:main:feishu:direct:ou_a"};
   const owner = {...direct,requesterSenderId:"feishu:ou_a",messageChannel:"feishu",
     inputProvenance:{kind:"external_user"}};
-  const before = hooks.before_tool_call;
-  assert.equal(before({toolName:"exec"}, direct).block, true);
-  assert.equal(before({toolName:"exec"}, {...direct, requester:{senderId:"ou_a",channel:"feishu"}}), undefined);
+  // Code Mode's outer exec has no requester even in the owner's DM.
+  // Only the individual StratHive factories have the trusted sender context.
+  assert.equal(hooks.before_tool_call, undefined);
   for (const ctx of [direct, {...owner, requesterSenderId:"stranger"}, {...owner, messageChannel:"telegram"},
       {...owner, inputProvenance:{kind:"inter_session",sourceTool:"sessions_send"}},
       {...owner, inputProvenance:{kind:"internal_system"}}]) {
@@ -31,11 +31,6 @@ test("only the owner's assistant session can delegate, and desk tools require th
     assert.equal(tools.strathive_call(ctx), null);
   }
   const manager = {agentId, sessionKey:"agent:"+agentId+":feishu:group:oc_b"};
-  const send = params => before({toolName:"sessions_send",params}, manager);
-  assert.equal(send({sessionKey:direct.sessionKey}), undefined);
-  assert.equal(send({sessionKey:"agent:main:main"}).block, true);
-  assert.equal(send({agentId:"main", label:"other"}).block, true);
-  assert.equal(send({sessionKey:"agent:data:feishu:group:oc_data"}), undefined);
   assert.ok(tools.strathive_host(owner));
   assert.ok(tools.strathive_call(manager));
   assert.ok(tools.strathive_call({...manager,sessionKey:"agent:"+agentId+":cron:daily:run:42"}));

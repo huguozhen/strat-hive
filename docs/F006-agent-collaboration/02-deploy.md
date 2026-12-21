@@ -79,7 +79,7 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 
 - 先执行 `strathive remote notify test desk`。检查飞书收到测试原文，测试消息不可用于操作指令。再执行[真实群验收](01-feishu-probe.md)。收不到消息先检查应用权限、群白名单、订阅密钥和游标，拒绝扩大群历史权限作为默认修复方式。
 - 助理先按[聘请流程](../../skills/strathive-assistant/references/hiring.md)核对名称、描述、运行时、模型和推理强度。建档后调用 `strathive_host`，例如 `{"op":"register","strategy":42,"mode":"managed","runtime":"codex","thinking":"high","model":"openai/demo","display_name":"研究经理"}`。将示例模型替换为实例已配置的完整模型名。Claude Code 的运行时为 `claude-cli`。原生运行时为 `openclaw`。填写 `thinking` 后核对群会话的 `effective_thinking`。
-- Bridge 安装 `strathive-manager-openclaw`，优先复用共享的 `strathive-data-service`。登记时核对实际会话和两项 Skill，首次自动触发经理入职。核对经理能查本策略、在群里问好、方向确定后能自主唤醒。登记工具不接收检查间隔和汇报时间。经理自己管理计划，助理独立巡检，核对下一次计划和实际运行记录。
+- Bridge 安装 `strathive-manager-openclaw`，优先复用共享的 `strathive-data-service`。登记时核对实际会话和两项 Skill，首次自动触发经理入职。核对经理能查本策略、在群里问好、方向确定后能自主唤醒。登记工具不接收检查间隔和汇报时间。经理自己管理计划，Bridge 在同步时核对下一次计划和实际运行记录。
 - 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。助手写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。网关可能等对话结束才载入配置。若暂时处于 session 步骤，等下一轮重查。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
 - 在中台群引用通知并 @ 机器人，或写明指令编号，例如「#42 这笔算了，行情不对」。说「刚买了五百，三块二左右」时应追问精确价格、实际时间和券商回单等缺项。追问后十分钟内可直接 @ 补充。图片识别取决于通道和模型，不能识别就补文字。
 - 核对预览中的指令、操作与数据后，单独 @ 发送预览给出的 `确认 确认码`，不要引用。每个群同时保留一份预览，十分钟后或新的普通反馈到达时失效。用户回复和回单会进入中台模型，请核对模型及数据保留配置。
@@ -100,7 +100,8 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 
 - `step=ready` 表示登记就绪，欢迎投递单独看 `welcome`。既有经理标记 existing，外部经理不触发。新聘从 pending 到 sending，收到成功回执才记 sent。结果未知、部分投递或中断时记 unknown。核实原任务结束且群里没有消息后，助理可用 `{"op":"retry_welcome","strategy":42}`。每次仅向已核验的原群投递，不重复建群或建任务。
 - 工作区的 `WAKE.json` 按托管经理 Skill 报备。Bridge 核对本经理启用的 Cron ID、执行错误、下次运行时间或长任务报备时间，过期容差 5 分钟。活动依据来自账本监督策略。未配置活动阈值时不推断业绩或履职情况。只有经理创建实际调度。
-- 运行和清仓期间每天触发一次助理内部巡检，有异常时按异常类型去重，同类间隔 24 小时、不同类型最短 15 分钟。升级后给未报备安排留出 15 分钟。巡检不自动向用户发群消息。查看 `review`、`notice` 和 `notice_result`，核实未报备、超时和异常。暂停或结束停止常规巡检，方向待定的草稿不催促。
+- Bridge 将程序化检查结果保存到 `review`，正常、异常和恢复时都不会为此唤醒助理或写入私聊。按需使用 `strathive_host` 的 `list` 或 Bridge 的 `status` 查看。旧登记的 `notice`、`notice_at`、`notice_result` 仅为历史记录，不再更新或补发。首次迎新和人工核实后的重试仍只投递到对应经理群。
+- 插件只在自身工具上检查身份。OpenClaw 的 Code Mode 外层 `exec` 可能不带发送人信息，插件不对其设置全局拦截。原生命令和其他工具由 OpenClaw 配置控制，内部消息不得视为本人授权。
 - 从 `scripts/skills/manager.md`、`manager-data.md` 和外部包的公共参考生成独立包，修改后运行 `python3 scripts/skills/generate.py`。已安装的外部经理由其平台自行更新。
 
 ### 人工执行和加急

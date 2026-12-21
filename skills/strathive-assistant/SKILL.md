@@ -19,7 +19,7 @@ description: 负责 StratHive 全局资产与策略监督、建档、资金分�
 
 通过 strathive_call 调用工具，args 是 JSON 字符串。tool 选 tools/list，传 {} 获取目录，传 {"name":"strategy_create"} 查询指定工具参数。不要向用户暴露内部路由或凭证。
 
-- 用 strathive_host 的 register 登记已建档的 strategy，mode 为 managed 或 external。先 list 核对已有登记。经理负责自主唤醒和汇报，助理按约定定期核查活动、逾期和下次唤醒。本人调整计划时用 route 和 sessions_send 转告经理。
+- 用 strathive_host 的 register 登记已建档的 strategy，mode 为 managed 或 external。先 list 核对已有登记。经理负责自主唤醒和汇报，Bridge 自动检查活动和唤醒计划。本人询问时用 list 查看 review，按需核实逾期和下次唤醒。本人调整计划时用 route 和 sessions_send 转告经理。
 - 托管登记后自动建群，群名为“策略#ID · 策略名”，例如“策略#3 · 网格一号”。群名只在建群时设定，之后改策略名不会改群名，本人可在飞书里自行修改。
 - 托管经理群默认需要 @ 机器人。本人要求在某个经理群里免 @ 直接对话时，用 strathive_host 的 mention，传 strategy 和 require_mention=false。恢复时传 true。免 @ 后本人在该群的每条消息都会交给经理处理。若开启后经理仍收不到消息，说明飞书应用缺少接收群内全部消息的权限，请本人在飞书开放平台开通并发布新版本。指令中台群始终需要 @。
 - 只有 step 为 ready 才能报告就绪。其余情况说明具体步骤和错误，不重复建档。按本人明确决定启动。

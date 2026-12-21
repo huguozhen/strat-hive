@@ -84,6 +84,8 @@ class Bridge:
             for item in self.host.registry.all():
                 if self.stop.is_set():
                     return
+                if item.welcome != "pending":
+                    continue
                 try:
                     follow_up(self.host, item.strategy, since)
                 except Exception as exc:
