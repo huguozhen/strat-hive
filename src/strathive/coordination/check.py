@@ -42,7 +42,9 @@ def private(path):
 
 
 def run(cfg, root, platform):
+    from .projection import health
     report = Report()
+    report.guard("desk.cards", lambda: health(root), warn=True)
     files = {"assistant_token": Path(cfg["assistant_token"]), "instruction_token": Path(cfg["instruction_token"]),
              "webhook_secret": Path(cfg["webhook_secret"]), "bridge_token": root / "bridge.token"}
     for name, path in files.items():

@@ -1,4 +1,4 @@
-from strathive.core.events import brief_reason, local, STOP
+from strathive.core.events import brief_reason, local
 from decimal import Decimal
 import re
 
@@ -64,7 +64,8 @@ def order(d, notice="", intents=None):
     price = f"{lo} – {hi}" if lo and hi else f"≤ {hi}" if hi else f"≥ {lo}" if lo else "不限价"
     quantity = f"{high:,}" if low == high else f"{low:,} – {high:,}"
     filled = d["filled_quantity"]
-    active = d["status"] in ("pending", "executing")
+    opened = d["status"] in ("pending", "executing")
+    active = opened and d.get("authorized", True) and d["remaining_quantity"] > 0
     theme = ("red" if d["side"] == "buy" else "green") if active else "grey"
     status = {
         "pending": "待反馈",
@@ -75,11 +76,30 @@ def order(d, notice="", intents=None):
         "cancelled": "已撤回",
         "rejected": "未执行",
     }.get(d["status"], d["status"])
-    elements = [pair("指令价格（元）", price, "计划数量（份）", quantity)]
+    if d.get("completion_needs_review"):
+        status = "已结束 · 成交更正待复核"
+    elif d.get("progress") == "overfilled":
+        status += " · 已超量"
+    elif opened and not active:
+        status = "暂勿新增 · 已达上限" if not d["remaining_quantity"] else "暂勿执行 · 暂停或未生效"
+    elif d["status"] in ("cancelled", "rejected") and filled:
+        status = "已成交 · 余量已撤回" if d["status"] == "cancelled" else "已拒绝 · 有成交待核"
+    elif active and d.get("check_orders"):
+        status = "先核旧委托 · 暂勿新增"
+    elif active and filled >= low:
+        status = "已达下限 · 可结束"
+    elements = []
+    if not active:
+        elements.append(md("**停止新增委托**　已挂单请核实券商结果。真实成交仍可引用补报。"))
+    elif d.get("check_orders"):
+        elements.append(md("**暂勿新增**　请核实挂单、条件单及未回报成交。"))
+    if notice:
+        elements.append(dict(tag="div", text=text(notice)))
+    elements.append(pair("指令价格（元）", price, "累计计划（份）", quantity))
     if hi:
         elements.append(
             pair(
-                "金额上限（元）",
+                "按限价估算全量（元）",
                 f"{Decimal(hi) * high:,.2f}",
                 "有效期",
                 local(terms["valid_from"]) + " 至 " + local(terms["valid_until"]),
@@ -94,7 +114,7 @@ def order(d, notice="", intents=None):
                 pair(
                     "累计成交",
                     f"{filled:,} 份",
-                    "剩余",
+                    "计划差额" if active else "计划未执行",
                     f"{d['remaining_quantity']:,} 份",
                 ),
             ]
@@ -102,26 +122,39 @@ def order(d, notice="", intents=None):
         if d.get("amount") is not None:
             amount = Decimal(d["amount"])
             elements.append(md(f"成交金额 **{amount:,.2f} 元**　·　均价 **{amount / filled:.4f}**"))
-    if terms.get("trigger_condition"):
+    if d.get("deviations"):
+        elements.append(md("**成交偏差**　" + "、".join(d["deviations"])))
+    broker = d.get("broker")
+    if broker:
+        label = {"working":"已报挂单", "cancelling":"撤单中", "cleared":"已确认无在途"}[broker["status"]]
+        elements.append(md(f"上次反馈 {local(broker['reported_at'])}　{label} · 未成交 {broker['outstanding']:,} 份"))
+    if active:
+        room = d.get("new_quantity_max")
+        if room is None:
+            elements.append(md("在途待核，计划差额不能直接当作新增量。"))
+        else:
+            elements.append(md(f"按已报在途计算，最多新增 **{room:,} 份**。"))
+        if d.get("expiring"):
+            elements.append(md("**即将到期**"))
+    if active and terms.get("trigger_condition"):
         elements.append(dict(tag="div", text=text("触发条件（请在券商端手动设置）　" + terms["trigger_condition"])))
     if terms.get("watch_id"):
         elements.append(md(f"盯盘预约 #{terms['watch_id']}"))
     reason = brief_reason(d.get("reason") or "")
     if reason:
         elements.extend([hr, dict(tag="div", text=text("依据　" + reason))])
-    if notice and notice != "新指令":
-        elements.append(md(plain(notice)))
+    if d.get("execution_ref"):
+        elements.append(md("核对码 " + d["execution_ref"]))
     if active:
         if intents:
             elements.append(
                 row(
-                    button("继续成交" if filled else "记录成交", intents["fill"], True),
+                    button("补报成交" if d.get("check_orders") else "继续成交" if filled else "记录成交", intents["fill"], True),
                     button("结束剩余" if filled else "不执行", intents["stop"]),
                 )
             )
         elements.append(md("引用此卡片回复实际成交数量和价格即可记账。"))
-    elif d["status"] in ("expired", "suspended", "cancelled"):
-        elements.append(md(STOP))
+
     return card(
         ("【紧急】" if active and terms.get("urgent") else "") + f"指令 #{d['instruction_id']} · {direction(d['side'])}　{d['security_name']} · {d['code']}",
         f"{d['strategy_name']}　/　第 {d['revision']} 版　/　{status}",

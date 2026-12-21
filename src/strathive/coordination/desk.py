@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 
+from strathive.core.execution import check_execution
 from strathive.core.rules import SHANGHAI, LedgerError, require
 from strathive.remote.instruction_inbox import InstructionInbox
 
@@ -131,7 +132,12 @@ class Desk:
                     )
             data = self.call(name, dict(args, request_id=op))
         except LedgerError as exc:
-            return _error(exc)
+            result = _error(exc)
+            if exc.code == "revision_conflict":
+                with db:
+                    db.execute("UPDATE desk_request SET result=? WHERE id=? AND result IS NULL",
+                               (json.dumps(result), op))
+            return result
         except Exception as exc:
             logging.getLogger(__name__).warning("desk operation unavailable: %s", type(exc).__name__)
             return dict(status="unknown", message="未取得回执。请先查账本核实结果，勿重复提交。")
@@ -159,10 +165,28 @@ class Desk:
             self._publish(op, name, args, data)
         return result
 
+    @staticmethod
+    def _seen(item, args):
+        # Only an untouched, currently valid first submission can safely omit its reference.
+        if (not args.get("seen") and item["revision"] == 1 and item["authorized"]
+                and not item["check_orders"]):
+            args["seen"] = item["execution_ref"]
+        check_execution(item, args.get("seen"))
+
     def _prepare(self, tool, args):
         if tool == "trade_record":
             if args.get("instruction_id") is not None:
                 item = self.call("instruction_query", {"instruction_id": args["instruction_id"]})
+                if "finish_reason" in args or args.get("use_remaining"):
+                    self._seen(item, args)
+                else:
+                    # A quoted old card still identifies the order for an explicit actual fill.
+                    args.pop("seen", None)
+                if args.pop("use_remaining", False):
+                    require(item["authorized"] and not item["check_orders"] and item["remaining_quantity"] > 0,
+                            "请提供实际成交量，当前无法从计划推算。")
+                    require("quantity" not in args, "请明确使用实际成交量或剩余量。")
+                    args["quantity"] = item["remaining_quantity"]
                 args["expected_instruction_revision"] = item["revision"]
                 args.setdefault("strategy_id", item["strategy_id"])
                 args.setdefault("side", item["side"])
@@ -182,10 +206,17 @@ class Desk:
             return tool, args
         if tool == "instruction_feedback":
             action = args.pop("action", None)
-            require(action in ("note", "stop"), "请选择备注或结束指令。")
+            require(action in ("note", "stop", "working", "cancelling", "cleared"), "请选择有效反馈。")
+            require("order_status" not in args, "请用 action 反馈委托状态。")
             item = self.call("instruction_query", {"instruction_id": args.get("instruction_id")})
             args["expected_revision"] = item["revision"]
             if action == "note":
+                return "instruction_note", args
+            self._seen(item, args)
+            if action != "stop":
+                args["order_status"] = action
+                args.setdefault("reason", {"working":"本人报告挂单", "cancelling":"本人报告撤单中",
+                                            "cleared":"本人确认无在途委托"}[action])
                 return "instruction_note", args
             filled = item["filled_quantity"]
             args["action"] = (
@@ -226,13 +257,13 @@ class Desk:
         try:
             if self.on_receipt and name == "trade_record" and not args.get("instruction_id"):
                 self.on_receipt(op, data)
-            if self.on_change and name in ("trade_correct", "trade_void"):
-                self.on_change(data["result"])
             if self.on_write:
                 affected = {args.get("instruction_id")}
                 if name in ("trade_correct", "trade_void"):
                     affected.update(i["id"] for i in data["after"]["instructions"])
                 for ident in affected - {None}:
                     self.on_write(ident)
+            if self.on_change and name in ("trade_correct", "trade_void"):
+                self.on_change(data["result"])
         except Exception as exc:
             logging.getLogger(__name__).warning("ledger committed, card unavailable: %s", type(exc).__name__)

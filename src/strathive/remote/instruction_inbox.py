@@ -37,6 +37,7 @@ class InstructionInbox:
             raise ValueError("a fixed source, secret, chat and owner are required")
         self.path, self.source, self.secret = path, source, secret
         self.chat, self.owner, self.send, self.clock = chat, owner, send, clock
+        self.accept_event = self.resolve_card = None
         self.send_instruction = None
         self.after_delivery = None
         with closing(sqlite3.connect(path)) as db:
@@ -75,6 +76,8 @@ class InstructionInbox:
         # Commit the claim before contacting Feishu. A crash after sending may
         # leave a NULL receipt. Never guess that an unknown delivery failed.
         digest = hashlib.sha256(body).hexdigest()
+        if self.accept_event and not probe:
+            return self.accept_event(payload, digest)
         key = (self.source, event)
         with closing(sqlite3.connect(self.path)) as db:
             with db:
@@ -117,6 +120,8 @@ class InstructionInbox:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT strategy_id, instruction_id, revision FROM delivery "
                              "WHERE source=? AND chat=? AND message=?", (self.source, chat, parent_id)).fetchone()
+        if not row and self.resolve_card:
+            row = self.resolve_card(parent_id)
         if not row or not row[1] or (instruction_id is not None and row[1] != instruction_id):
             return None
         return Reference(*row)

@@ -469,6 +469,9 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         if "instruction_id" in changes:
             require("instruction_revision_id" not in changes, "choose one instruction reference")
             link = self._instruction_link(tx, strategy, {**trade, **details}, effective_at, changes["instruction_id"])
+        elif link is not None and effective_at != old_at and "instruction_revision_id" not in changes:
+            ident = tx.get("instruction_revision", link)["instruction_id"]
+            link = self._instruction_link(tx, strategy, {**trade, **details}, effective_at, instruction_id=ident)
         elif link is not None:
             self._instruction_link(tx, strategy, {**trade, **details}, effective_at, instruction_revision_id=link)
         if changes.keys() & {"reason", "instruction_id", "instruction_revision_id"}:
@@ -480,7 +483,8 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         if trade["symbol"] != previous_symbol:
             tx.remove_unused_instrument(previous_symbol)
         now = self.now()
-        for revision_id in sorted({current_link, link} - {None}):
+        for revision_id in {tx.get("instruction_revision", rid)["instruction_id"]: rid
+                            for rid in sorted({current_link, link} - {None})}.values():
             self._touch_instruction_progress(tx, revision_id, now, trade_id, changed=True,
                                              notify=bool(details) or link != current_link)
         self._touch_account(tx, account["id"])
