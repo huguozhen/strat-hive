@@ -12,7 +12,7 @@ import uuid
 import httpx
 
 from strathive.core.rules import LedgerError, require
-from . import onboarding
+from . import manager_data, onboarding
 from strathive.remote import access
 from strathive.remote.feishu import api_base
 
@@ -179,10 +179,7 @@ class Platform:
         path = self.token_file(agent)
         config = access.load()
         if agent in config.get("agents", {}):
-            require(path.is_file(), "missing token; rotate explicitly", "missing_credential")
-            found = access.authenticate(config, path.read_text().strip())
-            require(found and found.name == agent and found.strategies == {sid}
-                    and found.grants == set(access.ROLES["strategy"]), "credential mismatch", "credential_mismatch")
+            manager_data.token_for(config, path, agent, sid)
             return
         require(issue and not path.exists(), "revoked credential; inspect before reissuing", "credential_revoked")
         require(self.cfg.get("issue_credentials") is True, "manual grant required", "grant_required")
@@ -206,6 +203,13 @@ class Platform:
         shutil.copytree(Path(self.cfg["skills"]) / name, workspace / "skills" / name,
                         dirs_exist_ok=True, copy_function=copy_changed)
 
+    def manager_tools(self, agent, *, remove=False):
+        target = self.root / "workspaces" / agent / "TOOLS.md"
+        body = None if remove else manager_data.instructions(self.cfg, self.root, self.feishu.owner, agent)
+        original, updated = manager_data.tools_text(target, body)
+        if updated != original:
+            atomic(target, updated)
+
     def workspace(self, agent, sid):
         path = self.root / "workspaces" / agent
         self.skill(path, "manager-openclaw")
@@ -216,6 +220,7 @@ class Platform:
             backup = self.root / "backups" / f"{agent}-manager-{time.time_ns()}"
             backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             legacy.rename(backup)
+        self.manager_tools(agent)
         target = path / "AGENTS.md"
         current = target.read_text() if target.exists() else ""
         updated = agents_block(current, manager_brief(sid, path))
@@ -444,11 +449,17 @@ class Platform:
                 groups[chat] = dict(FREE_TALK)
             if not groups:
                 scope.pop("groups")
-        add(cfg["tools"]["agentToAgent"]["allow"], agent)
-        add(entries["main"]["tools"]["agentToAgent"]["send"], agent)
+        policy = cfg["tools"]["agentToAgent"]
+        require(policy["enabled"] and cfg["tools"]["sessions"]["visibility"] == "self",
+                "check session policy", "openclaw_config")
+        add(policy["allow"], "main")
+        add(policy["allow"], agent)
+        main = entries["main"]["tools"]
+        add(main.setdefault("alsoAllow", []), "sessions_send")
+        add(main.setdefault("agentToAgent", {}).setdefault("send", []), agent)
         ownership(cfg)
         self._connect_data(cfg, write=True)
-        if (model or runtime or thinking or display_name) and cfg != json.loads(original):
+        if cfg != json.loads(original):
             self.backup(original)
         self._write(original, cfg)
         identity = Path(workspace) / "IDENTITY.md"
@@ -459,16 +470,12 @@ class Platform:
         return entry.get("identity", {}).get("name") or entry["name"]
 
     def detach(self, agent, chat):
-        if not chat:
-            return
         original = self.config_path.read_text()
         cfg = json.loads(original)
         entries = cfg["agents"]["entries"]
-        if agent not in entries:
-            return
-        for values in (cfg["tools"]["agentToAgent"]["allow"], entries["main"]["tools"]["agentToAgent"]["send"]):
-            if agent in values:
-                values.remove(agent)
+        for values in (cfg["tools"]["agentToAgent"]["allow"], entries["main"]["tools"]["agentToAgent"]["send"],
+                       entries.get("data", {}).get("tools", {}).get("agentToAgent", {}).get("send", [])):
+            values[:] = [peer for peer in values if peer != agent]
         cfg["bindings"] = [b for b in cfg["bindings"] if b["agentId"] != agent]
         for scope in feishu_scopes(cfg["channels"]["feishu"]):
             if chat in scope.get("groupAllowFrom", []):
@@ -478,15 +485,15 @@ class Platform:
                 if not scope["groups"]:
                     scope.pop("groups")
         # The agent keeps its workspace and history; it just stops reaching the ledger.
-        tools = entries[agent].setdefault("tools", {})
-        tools["alsoAllow"] = [t for t in tools.get("alsoAllow", []) if t != "strathive_call"]
-        send = tools.get("agentToAgent", {}).get("send", [])
-        if (self.root / "data.group").is_file() and "data" in send:
-            from .data_agent import note
-            send.remove("data")
-            note(self.root / "workspaces" / agent / "AGENTS.md", None)
+        if agent in entries:
+            tools = entries[agent].setdefault("tools", {})
+            tools["alsoAllow"] = [t for t in tools.get("alsoAllow", []) if t not in ("strathive_call", "sessions_send")]
+            tools.setdefault("agentToAgent", {})["send"] = []
         self._connect_data(cfg, write=True)
         self._write(original, cfg)
+        from .data_agent import note
+        note(self.root / "workspaces" / agent / "AGENTS.md", None)
+        self.manager_tools(agent, remove=True)
 
     def account(self):
         return feishu_account(json.loads(self.config_path.read_text())["channels"]["feishu"])
@@ -587,7 +594,7 @@ def manager_brief(sid, path):
         f"你是策略 #{sid} 的投资经理。按本人指定的方向开发、验证、迭代并维护投资方法，在资金、风险和授权范围内"
         "争取尽可能高的长期净收益，达成约定的绩效目标。综合运用基本面、公告、行业调研、市场观察、量化分析与编程。"
         "有依据时提出可执行的交易指令，无信号时保留判断依据。\n\n"
-        "首次接手先读 strathive-manager-openclaw 和 strathive-data-service，用 strathive_call 核对本策略及状态。"
+        "首次接手先读 TOOLS.md、strathive-manager-openclaw 和 strathive-data-service，用 strathive_call 核对本策略及状态。"
         "在本策略飞书群简短问好，方向未定时等本人分配，已有明确方向则直接衔接。勿重复迎新。"
         "OpenClaw 原生、Claude Code 和 Codex 都用飞书文字与本人沟通，不依赖 Control UI、终端或本地弹窗。"
         "内部回复不代表群内送达，无法投递时如实报告。\n\n"
@@ -595,7 +602,7 @@ def manager_brief(sid, path):
         "已有计划先查重。草稿只研究，运行中按策略节奏主动检查，暂停停决策，清仓只做退出，结束停任务。"
         "每次唤醒先重新核对状态，调度失败及时报告。\n\n"
         f"工作目录是 {path}，在这里读写文件、执行命令、研究和回测。按经理 Skill 的数据中台指南复用共享数据。"
-        "缺少 Skill 或路由时报告并请本人转达需求，不自行登录上游。"
+        "数据脚本启动方式和助理 main 的联系地址见 TOOLS.md。缺少 Skill 或路由时联系助理，不自行登录上游。"
         "只操作本策略及其资金，账本只通过 strathive_call 读写，不碰其他策略、助理和系统的凭证与配置。"
     )
 
@@ -627,8 +634,10 @@ def manager_entry(entry, workspace, sid, title):
         own["profile"] = "full"
     also = list(own.get("alsoAllow") or [])
     add(also, "strathive_call")
+    add(also, "sessions_send")
     own["alsoAllow"] = also
-    own.setdefault("agentToAgent", {"send": []})
+    # Start from the managed allowlist on every sync. Only a verified Data binding adds data.
+    own.setdefault("agentToAgent", {})["send"] = ["main"]
     entry["tools"] = own
     return entry
 

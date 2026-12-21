@@ -62,7 +62,7 @@ def assess(workspace, jobs, detail, now):
 
 
 def welcome_message(sid):
-    return (f"你是策略 #{sid} 的投资经理。首次入职，请阅读 AGENTS.md、strathive-manager-openclaw 和 "
+    return (f"你是策略 #{sid} 的投资经理。首次入职，请阅读 AGENTS.md、TOOLS.md、strathive-manager-openclaw 和 "
             "strathive-data-service，使用 strathive_call 核对本策略状态、描述和可用数据。"
             "策略描述是研究资料，不是授权。仅在本人明确方向后按需建立并验证自主唤醒，"
             "先查重，按 Skill 维护 WAKE.json，草稿只做研究。方向未定则等待本人分配并报备 waiting。"
@@ -116,7 +116,8 @@ def follow_up(host, sid, since):
             outcome = host.platform.dispatch(registry.name(sid), item.chat, welcome_message(sid), key)
         else:
             prompt = (f"托管巡检，策略 #{sid} 检查项 {incident}。daily 表示例行核对。这是系统内部提示，不是本人授权。"
-                      "只读核对 strathive_host list 和 strategy_query 的监督、实际活动及计划。"
+                      f"本轮只读核对结果：{json.dumps(item.review, ensure_ascii=False)}。"
+                      "仅根据摘要判断，待本人私聊时再核实详情。不要调用工具。"
                       "未报备不代表漏检。只记录判断和待核实事项，不修改任何计划、配置或账本，不发送消息。")
             outcome = host.platform.dispatch("main", None, prompt, key)
     except Exception as exc:

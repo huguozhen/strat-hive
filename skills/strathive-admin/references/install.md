@@ -226,6 +226,7 @@ strathive-bridge check --config "$D/config.json"
 | `feishu.credentials` | 见上文 `feishu.env` 的说明 |
 | `openclaw.validate`、`openclaw.plugin`、`openclaw.agents` | 重新执行 `install --dry-run` 查看差异。`stale_paths` 列出旧版本插件路径，需请用户确认后移除。`wrong_account` 列出没有指明飞书账号的群绑定，这些群的消息会被主 Agent 接走；`ownership` 表示多 Agent 配置缺少归属规则，OpenClaw 会拒绝加载。这两种情况重新执行 `install` 即可修正，经理群在下一轮同步时修正 |
 | `mcp.assistant`、`mcp.instruction` | 业务服务未运行或凭证角色不对。用 `remote status`、`remote agent list` 核对 |
+| `hosting.access` | 核对托管经理工作区 TOOLS.md、凭证权限和单策略范围、双向许可、本人私聊与经理群会话、数据中台路由和离任撤权。缺少本人私聊会话时由本人直接发起。不要显示凭证或完整会话键 |
 | `notify.subscription`、`notify.single_receiver` | 指令推送必须有且只有一个接收端，地址为本机协调进程的端口 |
 | `hosting.assignments` | `failing` 列出失败的策略和步骤，按上一节重试 |
 | `openclaw.cron` | `leftovers` 列出 0.5.0、0.5.1 由 StratHive 建的检查和汇报任务。协调进程运行时会自动删除，仍有残留说明对应策略同步失败，见 `hosting.assignments` |
@@ -240,7 +241,7 @@ strathive-bridge check --config "$D/config.json"
 | 阶段 | 需要的权限 |
 |---|---|
 | 安装与升级 | 主 Agent 能执行本机命令。`openclaw onboard` 默认的 `tools.profile=full` 即可。`apt install` 和 `loginctl enable-linger` 由用户授权执行 |
-| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台仅使用记账和查询专用工具。经理通过 `strathive_call` 只管理一条策略，可使用自身工作区工具和已配置的数据中台协作路由 |
+| 日常 | 助理只用 `strathive_call`、`strathive_host` 和 `sessions_send`，不能执行命令、读写任意文件或给任意对象发消息。指令中台仅使用记账和查询专用工具。经理通过 `strathive_call` 只管理一条策略，可使用自身工作区工具，向助理 main 和已配置的数据中台发送内部消息 |
 
 验收完成并输出报告后，询问用户是否收紧助理的权限。这是最后一步：执行后，当前会话可能立即失去执行命令的能力。
 
@@ -257,7 +258,7 @@ strathive-bridge permissions --config "$D/config.json" --level daily
 
 如需使用按钮，在飞书开发者后台的“事件与回调”启用长连接回调，订阅卡片回传交互 `card.action.trigger` 并发布配置。复用 OpenClaw 飞书通道，无需另开长连接。点击“记录成交”后由中台询问实际成交。若按钮无响应，直接引用卡片 @ 机器人回复。
 
-升级时先停 Bridge，按升级指南执行 `strathive-bridge install` 刷新插件、工具授权和中台工作区。启动 Bridge 后重启 OpenClaw Gateway。用 `strathive-bridge check` 核对配置，实际查询一笔历史成交，核对中台可读取工具返回值。不要在生产账本提交虚构交易。
+升级时先停 Bridge，按升级指南执行 `strathive-bridge install` 刷新插件、工具授权和中台工作区。先重启 OpenClaw Gateway 加载校验本人来源的新插件，再启动 Bridge 开放经理到助理的通信。用 `strathive-bridge check` 核对配置，实际查询一笔历史成交，核对中台可读取工具返回值。不要在生产账本提交虚构交易。
 
 ### 新聘托管经理或更换模型
 

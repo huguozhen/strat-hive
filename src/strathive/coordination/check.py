@@ -9,8 +9,10 @@ import sys
 from urllib.parse import urlsplit
 
 from strathive import schedule
-from strathive.core.rules import require
+from strathive.core.rules import LedgerError, require
 from strathive.remote import access, notify
+from . import manager_data
+from .data_agent import group_key, routes
 from .hosting import Registry
 from .platform import desk_tools, feishu_account, feishu_credentials, openclaw_command
 
@@ -59,8 +61,10 @@ def run(cfg, root, platform):
     report.guard("mcp.instruction", lambda: _role(cfg, "instruction_token", DESK, ASSISTANT))
     report.guard("notify.subscription", lambda: _subscription(cfg, remote))
     report.guard("notify.single_receiver", lambda: _single_receiver(cfg, remote))
-    registry = Registry(root / "hosting.db", cfg["instance"]) if (root / "hosting.db").exists() else None
+    registry = (Registry(root / "hosting.db", cfg["instance"], readonly=True)
+                if (root / "hosting.db").exists() else None)
     report.guard("hosting.assignments", lambda: _assignments(registry))
+    report.guard("hosting.access", lambda: _manager_access(platform, registry, oc, remote))
     report.guard("openclaw.cron", lambda: _cron(platform, registry, oc))
     report.guard("coordinator.single", lambda: _single(root))
     report.guard("coordinator.service", lambda: _unit(UNIT), warn=True)
@@ -193,6 +197,66 @@ def _assignments(registry):
         "registered": len(items), "managed": sum(i.mode == "managed" for i in items),
         "external": sum(i.mode == "external" for i in items), "failing": failing,
         "shared_groups": len(chats) - len(set(chats))}
+
+
+def _manager_access(platform, registry, oc, remote):
+    items = registry.all() if registry else []
+    if not items:
+        return True, "no strategies registered"
+    entries = oc["agents"]["entries"]
+    bound = routes(oc)
+    policy = oc["tools"]["agentToAgent"]
+    main = entries["main"]["tools"]
+    marker = platform.root / "data.group"
+    data = marker.is_file() and marker.read_text().strip() == bound.get("data")
+    failures = {}
+
+    def send(agent):
+        return set(entries.get(agent, {}).get("tools", {}).get("agentToAgent", {}).get("send", []))
+
+    sessions = None
+    for item in items:
+        sid = item.strategy
+        agent = registry.name(sid)
+        workspace = platform.root / "workspaces" / agent
+        if item.mode != "managed" or item.step in ("archived", "transferring"):
+            if (agent in policy["allow"] or agent in send("main") or agent in send("data")
+                    or send(agent) or agent in bound):
+                failures[sid] = ["stale_route"]
+            continue
+        issues = []
+        if sessions is None:
+            rows = platform.cli("sessions", "--all-agents", "--limit", "all")["sessions"]
+            sessions = {row["key"] for row in rows}
+        if (not policy["enabled"] or oc["tools"]["sessions"]["visibility"] != "self"
+                or not {"main", agent} <= set(policy["allow"]) or agent not in send("main")
+                or "sessions_send" not in main.get("alsoAllow", [])
+                or "sessions_send" not in entries.get(agent, {}).get("tools", {}).get("alsoAllow", [])
+                or send(agent) != ({"main", "data"} if data else {"main"})
+                or not item.chat or bound.get(agent) != item.chat):
+            issues.append("communication")
+        if ((marker.exists() or "data" in bound) != data or
+                data and ("data" not in policy["allow"] or agent not in send("data")
+                          or "sessions_send" not in entries["data"]["tools"].get("alsoAllow", [])
+                          or group_key("data", bound["data"]) not in sessions)):
+            issues.append("data_route")
+        if (f"agent:main:feishu:direct:{platform.feishu.owner}" not in sessions
+                or group_key(agent, item.chat) not in sessions):
+            issues.append("session")
+        try:
+            manager_data.token_for(remote, platform.token_file(agent), agent, sid)
+        except (OSError, ValueError, LedgerError):
+            issues.append("credential")
+        try:
+            expected = manager_data.instructions(platform.cfg, platform.root, platform.feishu.owner, agent)
+            current, updated = manager_data.tools_text(workspace / "TOOLS.md", expected)
+            if current != updated or entries.get(agent, {}).get("workspace") != str(workspace):
+                issues.append("workspace")
+        except (OSError, ValueError, LedgerError):
+            issues.append("workspace")
+        if issues:
+            failures[sid] = issues
+    return not failures, {"failing": failures}
 
 
 def _cron(platform, registry, oc):

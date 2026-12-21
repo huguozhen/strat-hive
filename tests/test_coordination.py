@@ -58,6 +58,11 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
             ).json()
 
         dm = dict(agent="main", session="agent:main:feishu:direct:owner")
+        for sender in (None, "stranger", "sh-delegated"):
+            untrusted = dict(dm, sender=sender)
+            assert call(**untrusted, op="register", strategy=sid, mode="managed")["error"] == "forbidden"
+            assert call(**untrusted, op="call", tool="strategy_cash_flow", args={})["error"] == "forbidden"
+        dm["sender"] = "owner"
         registered = call(**dm, op="register", strategy=sid, mode="managed",
                           model="demo/model", display_name="网格经理")["result"]
         assert registered["step"] == "ready" and registered["display_name"] == "网格经理"

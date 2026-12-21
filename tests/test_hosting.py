@@ -8,7 +8,7 @@ from strathive.core.rules import LedgerError
 from strathive.remote import access
 from strathive.remote.business import Business
 from test_ledger import ledger
-from test_remote import KEY, agent
+from test_remote import KEY, agent, service
 from test_strategy_management import setup_strategy
 
 
@@ -80,12 +80,12 @@ def host(ledger, tmp_path, monkeypatch):
             allowFrom=["owner"], groupSenderAllowFrom=["owner"], requireMention=True, groupAllowFrom=[],
             dmPolicy="allowlist", groupPolicy="allowlist")})))
     platform = TestPlatformAdapter(dict(openclaw_config=str(path), skills="skills", port=8644,
-                                        desk="oc_desk", issue_credentials=True), tmp_path, FakeFeishu())
+                                        desk="oc_desk", mcp="http://127.0.0.1:9876/mcp", issue_credentials=True), tmp_path, FakeFeishu())
     platform.jobs, platform.sessions, platform.offline, platform.added = {}, {}, False, 0
     platform.turns = []
     platform.install()
     assistant = Business(ledger, agent(*access.ROLES["assistant"], all_objects=True), KEY)
-    return Coordinator(Registry(tmp_path / "host.db", "test"), assistant.call, platform)
+    return Coordinator(Registry(tmp_path / "hosting.db", "test"), assistant.call, platform)
 
 
 def test_recover_group_without_duplicate_and_reconcile_lifecycle(host, ledger, tmp_path):
@@ -95,7 +95,7 @@ def test_recover_group_without_duplicate_and_reconcile_lifecycle(host, ledger, t
     result = host.register(sid, "managed")
     assert result["step"] == "session" and result["error"] == "TimeoutError"
     p.offline = False
-    host = Coordinator(Registry(tmp_path / "host.db", "test"), host.call, p)
+    host = Coordinator(Registry(tmp_path / "hosting.db", "test"), host.call, p)
     assert host.sync(sid)["step"] == "ready"
     assert host.route(sid) in p.sessions
     assert len(p.feishu.groups) == 1 and p.added == 0  # StratHive schedules nothing itself
@@ -311,7 +311,7 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     cfg = json.loads(p.config_path.read_text())
     assert agent in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
     assert "保留七条规范" in data_notes.read_text() and agent in data_notes.read_text()
-    assert "data" in cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
+    assert cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"] == ["main", "data"]
     brief = p.root / "workspaces" / agent / "AGENTS.md"
     assert data_agent.BEGIN in brief.read_text()
     before = brief.read_text()
@@ -429,6 +429,7 @@ def test_welcome_ambiguous_and_review_dedup(host, ledger, monkeypatch):
     follow_up(host, sid, 0)
     follow_up(host, sid, 0)
     assert len(p.turns) == 1 and p.turns[0]["agentId"] == "main" and not p.turns[0]["deliver"]
+    assert "不要调用工具" in p.turns[0]["message"] and "last_activity" in p.turns[0]["message"]
     retry_welcome(host, sid)
     follow_up(host, sid, 0)
     assert host.registry.get(sid).welcome == "sent"
@@ -477,3 +478,126 @@ def test_existing_manager_skill_migration(host, ledger):
     assert not p.turns and not legacy.exists()
     assert next((p.root / "backups").glob("*-manager-*/SKILL.md")).read_text() == "原有自定义内容"
     assert (path / "skills/strathive-manager-openclaw/SKILL.md").exists()
+
+
+def test_managed_access_backfill_and_retirement(host, ledger, tmp_path):
+    from strathive.coordination import check, manager_data
+    from strathive.coordination.supervision import follow_up
+
+    sid = ledger.create_strategy("存量")["id"]
+    p = host.platform
+    agent = host.registry.name(sid)
+    workspace = p.root / "workspaces" / agent
+    real = tmp_path / "research"
+    real.mkdir()
+    workspace.parent.mkdir(exist_ok=True)
+    workspace.symlink_to(real, target_is_directory=True)
+    assert host.register(sid, "managed")["step"] == "ready"
+    follow_up(host, sid, 0)
+    original = host.registry.get(sid)
+    token = p.token_file(agent).read_text().strip()
+    cfg = json.loads(p.config_path.read_text())
+    tools = cfg["agents"]["entries"][agent]["tools"]
+    assert tools["agentToAgent"]["send"] == ["main"]
+    assert "sessions_send" in tools["alsoAllow"]
+    # Simulate a pre-upgrade manager with an unrelated allowance and private notes.
+    tools["agentToAgent"]["send"] = ["data", "instruction", "sh-aaaaaaaaaaaa-4", "*"]
+    tools["alsoAllow"].remove("sessions_send")
+    tools["alsoAllow"].append("custom_tool")
+    p.config_path.write_text(json.dumps(cfg))
+    notes = real / "TOOLS.md"
+    notes.write_text("我自己的工具说明\n")
+    wake = real / "WAKE.json"
+    wake.write_text('{"mode":"waiting"}')
+    direct = "agent:main:feishu:direct:owner"
+    p.sessions[direct] = {"key": direct}
+
+    def audit():
+        return check._manager_access(p, host.registry, json.loads(p.config_path.read_text()), access.load())
+
+    assert audit()[1]["failing"][sid] == ["communication", "workspace"]
+    assert host.sync(sid)["step"] == "ready"
+    assert audit()[0]
+    assert workspace.is_symlink() and notes.read_text().endswith("我自己的工具说明\n")
+    assert "http://127.0.0.1:9876" in notes.read_text() and "/mcp" not in notes.read_text()
+    assert direct in notes.read_text() and token not in notes.read_text()
+    entry = json.loads(p.config_path.read_text())["agents"]["entries"][agent]
+    assert entry["tools"]["agentToAgent"]["send"] == ["main"]
+    assert "custom_tool" in entry["tools"]["alsoAllow"]
+    stamps = [file.stat().st_mtime_ns for file in (notes, p.config_path, wake)]
+    assert host.sync(sid)["step"] == "ready"
+    follow_up(host, sid, 0)
+    assert stamps == [file.stat().st_mtime_ns for file in (notes, p.config_path, wake)]
+    assert len(p.turns) == len(p.feishu.groups) == 1 and host.registry.get(sid).chat == original.chat
+    assert p.token_file(agent).read_text().strip() == token
+    p.sessions.pop(direct)
+    assert audit()[1]["failing"][sid] == ["session"]
+    notes.write_text(notes.read_text() + "追加的笔记")
+    assert host.register(sid, "external", transfer=True)["step"] == "ready"
+    assert audit()[0] and direct not in notes.read_text() and manager_data.BEGIN not in notes.read_text()
+    assert notes.read_text().endswith("我自己的工具说明\n追加的笔记")
+    cfg = json.loads(p.config_path.read_text())
+    assert not cfg["agents"]["entries"][agent]["tools"]["agentToAgent"]["send"]
+    cfg["agents"]["entries"]["main"]["tools"]["agentToAgent"]["send"].append(agent)
+    p.config_path.write_text(json.dumps(cfg))
+    assert audit()[1]["failing"][sid] == ["stale_route"]
+
+
+def test_manager_data_launcher_uses_live_identity(host, service, tmp_path):
+    import shlex
+    import subprocess
+    from strathive.coordination import check
+    from strathive.coordination.platform import atomic
+
+    ledger, url = service
+    p = host.platform
+    sid = ledger.create_strategy("脚本")["id"]
+    config = tmp_path / "custom config.json"
+    config.write_text(json.dumps(dict(mcp=url, instance=host.registry.instance)))
+    p.cfg.update(mcp=url, config_path=config)
+    assert host.register(sid, "managed")["step"] == "ready"
+    agent = host.registry.name(sid)
+    workspace = p.root / "workspaces" / agent
+    note = (workspace / "TOOLS.md").read_text()
+    command = shlex.split(note.split("```sh\n")[1].splitlines()[0])
+    script = workspace / "research.py"
+    script.write_text("""
+import os, sys, urllib.request
+assert sys.argv[1:] == ['option with spaces']
+url = os.environ['STRATHIVE_URL'] + '/api/v2/tools'
+auth = 'Bearer ' + os.environ['STRATHIVE_TOKEN']
+request = urllib.request.Request(url, headers={'Authorization': auth})
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as reply:
+    assert b'history_bars' in reply.read()
+print('ok')
+""")
+
+    def run(ok=True, cwd=workspace):
+        result = subprocess.run([*command, "option with spaces"], cwd=cwd, capture_output=True, text=True, timeout=15)
+        assert (result.returncode == 0) == ok, result.stderr
+        assert result.stdout == ("ok\n" if ok else "")
+        assert p.token_file(agent).read_text().strip() not in result.stderr + result.stdout + note
+
+    run()
+    other = ledger.create_strategy("不同工作区")["id"]
+    assert host.register(other, "managed")["step"] == "ready"
+    other_dir = p.root / "workspaces" / host.registry.name(other)
+    (other_dir / "research.py").write_text(script.read_text())
+    run(False, other_dir)
+    token_file = p.token_file(agent)
+    old = token_file.read_text()
+    access.grant(access.load(), agent, [], strategies=[sid], roles=["strategy"], rotate=True,
+                 deliver=lambda new: atomic(token_file, new))
+    assert token_file.read_text() != old
+    run()
+    token_file.chmod(0o644)
+    run(False)
+    report = check._manager_access(p, host.registry, json.loads(p.config_path.read_text()), access.load())
+    assert "credential" in report[1]["failing"][sid]
+    token_file.chmod(0o600)
+    valid = token_file.read_text()
+    atomic(token_file, access.grant(access.load(), "other", [], strategies=[sid + 1], roles=["strategy"]))
+    run(False)
+    atomic(token_file, valid)
+    assert host.register(sid, "external", transfer=True)["step"] == "ready"
+    run(False)
