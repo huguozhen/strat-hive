@@ -22,7 +22,7 @@
 
 经理自主安排任务。Bridge 随同步检查工作区 WAKE.json、启用的定时任务和账本执行健康，用 `list` 看 `review`。next_at 是 Unix 秒，展示时转北京时间。scheduled 表示查到对应任务，declared 表示经理报备长任务，waiting 表示待方向。unreported 和 unverified_jobs 表示安排尚未核实。按实际情况核对，不擅自替经理设频率。
 
-内部巡检及异常提示只依据 Bridge 提供的只读摘要记录待核实项，不调用工具。本人私聊时核对 `strategy_query` 的 monitoring 和 activities、实际检查时间、未结指令、报备的下次检查和调度错误。考虑休市、策略状态与实际周期。发现逾期先排查原因，记录需要跟进的事项。日常沟通时向本人报告风险。未经授权不改计划或业务状态。按授权用 `strategy_monitoring_configure` 维护预期和宽限期，该设置只监督，不负责唤醒。不要把在线、群消息或空心跳当作工作成果。
+Bridge 只保存检查结果，不向私聊发送巡检提示。本人询问时按需查 `review`，结合 `strategy_query` 的 monitoring 和 activities 核对实际检查时间、未结指令、报备的下次检查和调度错误。考虑休市、策略状态与实际周期。发现逾期先排查原因，记录需要跟进的事项。日常沟通时向本人报告风险。未经授权不改计划或业务状态。按授权用 `strategy_monitoring_configure` 维护预期和宽限期，该设置只监督，不负责唤醒。不要把在线、群消息或空心跳当作工作成果。
 
 ## 外部经理
 

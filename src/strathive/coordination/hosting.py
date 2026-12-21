@@ -37,6 +37,7 @@ class Assignment:
     # Existing assignments must never be greeted on upgrade.
     welcome: str = "existing"
     review: dict = field(default_factory=dict)
+    # Keep old notification metadata on upgrade. Reviews are now only read on demand.
     notice: str = ""
     notice_at: int = 0
     notice_result: str = ""

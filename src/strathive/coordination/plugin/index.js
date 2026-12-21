@@ -51,22 +51,6 @@ export default {
       (!ctx.inputProvenance || ctx.inputProvenance.kind === "external_user");
     const assistant = ctx => ctx.agentId === "main" && ctx.sessionKey === direct && ownerTurn(ctx);
 
-    // An internal follow-up can share the owner's DM. Keep native tools (including exec
-    // in admin mode) out of unattributed turns as well as the two Bridge tools below.
-    api.on("before_tool_call", (event, ctx) => {
-      // OpenClaw's send list grants an agent, not a particular session on that agent.
-      if (manager.test(ctx.agentId) && event.toolName === "sessions_send") {
-        const {sessionKey, agentId} = event.params;
-        if ((agentId === "main" || /^agent:main:/i.test(sessionKey)) && sessionKey !== direct) {
-          return {block:true, blockReason:"请使用 TOOLS.md 指定的助理会话。"};
-        }
-      }
-      if (ctx.agentId === "main" && ctx.sessionKey === direct &&
-          !fromOwner(ctx.requester?.senderId, ctx.requester?.channel)) {
-        return {block:true, blockReason:"内部协作只能答复来源方，操作请由本人在飞书私聊发起。"};
-      }
-    });
-
     async function post(payload, timeout=90000) {
       const secret = readFileSync(join(directory, "bridge.token"), "utf8").trim();
       const res = await fetch("http://127.0.0.1:" + port + "/bridge", {

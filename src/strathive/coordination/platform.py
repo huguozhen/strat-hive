@@ -520,19 +520,13 @@ class Platform:
             require(created.get("key") == key, "failed to initialize session")
 
     def dispatch(self, agent, chat, message, key):
-        if chat:
-            self.feishu.verify(chat)
-            session = f"agent:{agent}:feishu:group:{chat}"
-        else:
-            session = f"agent:main:feishu:direct:{self.feishu.owner}"
-        params = dict(agentId=agent, sessionKey=session, message=message, deliver=bool(chat),
-                      idempotencyKey=key, createSessionIfMissing=False)
-        if chat:
-            params.update(replyTo="chat:" + chat, replyChannel="feishu", replyAccountId=self.account())
+        require(chat and agent.startswith("sh-"), "manager group required")
+        self.feishu.verify(chat)
+        params = dict(agentId=agent, sessionKey=f"agent:{agent}:feishu:group:{chat}", message=message,
+                      deliver=True, idempotencyKey=key, createSessionIfMissing=False,
+                      replyTo="chat:" + chat, replyChannel="feishu", replyAccountId=self.account())
         result = self.cli("gateway", "call", "agent", "--expect-final", "--timeout", "240000",
                           "--params", json.dumps(params, ensure_ascii=False))
-        if not chat:
-            return "completed" if result.get("status") == "ok" else "unknown"
         receipt = (result.get("result") or result).get("deliveryStatus") or {}
         if receipt.get("status") == "sent" and receipt.get("succeeded") is True:
             return "sent"

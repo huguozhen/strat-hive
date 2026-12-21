@@ -183,7 +183,7 @@ Bridge 将 `strathive-manager-openclaw` 复制到托管工作区。使用独立 
 
 `register` 支持 `runtime`、`model`、`thinking` 和 `display_name`。经理专属设置写入该经理的 models 和 thinkingDefault。检查群会话是否覆盖默认值。Bridge 首次登记核对两项 Skill，优先复用共享消费 Skill。未安装时可从配置 data_skill 指定的完整目录或本实例 Data 工作区仓库复制。升级前备份工作区，旧版托管经理 Skill 自动移到 Bridge 的 backups。仅首次新聘的托管经理自动发送欢迎消息。
 
-用 `list` 检查投递与唤醒情况。`step=ready` 表示登记就绪，欢迎消息以 `welcome=sent` 为准。若为 `unknown`，先核实原任务已结束且群里没有收到消息，再由助理调用 `retry_welcome`。策略运行或清仓期间，查看 `review`、`notice`、`notice_result`，核对经理的下次唤醒安排和实际执行记录。
+用 `list` 检查投递与唤醒情况。`step=ready` 表示登记就绪，欢迎消息以 `welcome=sent` 为准。若为 `unknown`，先核实原任务已结束且群里没有收到消息，再由助理调用 `retry_welcome`。查看 `review` 核对经理的下次唤醒安排和实际执行记录。Bridge 自动更新检查结果，不触发助理对话。
 
 协调进程只维护经理条目中的工作目录、业务工具和默认显示名，以及 `AGENTS.md` 中 `strathive:begin` 到 `strathive:end` 之间的内容。用户为某个经理单独设置的模型、运行时（例如 `claude-cli`）、身份和自定义名称都会保留。
 

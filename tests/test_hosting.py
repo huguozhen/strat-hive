@@ -414,7 +414,7 @@ def test_welcome_once_with_verified_session_and_skills(host, ledger, monkeypatch
         retry_welcome(host, sid)
 
 
-def test_welcome_ambiguous_and_review_dedup(host, ledger, monkeypatch):
+def test_welcome_ambiguous_stays_silent_until_explicit_retry(host, ledger, monkeypatch):
     from strathive.coordination.supervision import follow_up, retry_welcome
     _, _, sid = setup_strategy(ledger)
     p = host.platform
@@ -428,14 +428,37 @@ def test_welcome_ambiguous_and_review_dedup(host, ledger, monkeypatch):
     assert host.registry.get(sid).welcome == "unknown"
     follow_up(host, sid, 0)
     follow_up(host, sid, 0)
-    assert len(p.turns) == 1 and p.turns[0]["agentId"] == "main" and not p.turns[0]["deliver"]
-    assert "不要调用工具" in p.turns[0]["message"] and "last_activity" in p.turns[0]["message"]
+    assert not p.turns
     retry_welcome(host, sid)
     follow_up(host, sid, 0)
     assert host.registry.get(sid).welcome == "sent"
     host.register(sid, "external", transfer=True)
     follow_up(host, sid, 0)
-    assert len(p.turns) == 2
+    assert len(p.turns) == 1 and p.turns[0]["deliver"]
+
+
+def test_existing_manager_review_updates_without_agent_turns(host, ledger):
+    from strathive.coordination.supervision import follow_up
+
+    _, _, sid = setup_strategy(ledger)
+    p = host.platform
+    assert host.register(sid, "managed")["step"] == "ready"
+    item = host.registry.get(sid)
+    item.welcome = "existing"
+    # Prior versions persisted the last AI notification. An old timestamp must not trigger a new one.
+    item.notice, item.notice_at, item.notice_result = "daily", 1, "completed"
+    host.registry.save(item)
+    plan = p.root / "workspaces" / host.registry.name(sid) / "WAKE.json"
+    for value, expected in [(None, "unreported"), ({"mode": "waiting"}, "waiting"),
+                            ({"mode": "task", "next_at": "2099-01-01T12:00:00+08:00"}, "declared")]:
+        if value:
+            plan.write_text(json.dumps(value))
+        result = host.sync(sid)
+        assert result["step"] == "ready" and result["review"]["wake"] == expected
+        assert result["review"]["issues"] == ([] if expected == "declared" else [expected])
+        follow_up(host, sid, 0)
+        assert not p.turns
+    assert host.registry.get(sid).notice_at == 1
 
 
 def test_watchdog_plan_and_actual_execution(tmp_path):

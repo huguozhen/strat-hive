@@ -1,8 +1,7 @@
-"""Read-only wake checks and durable, single-owner follow-ups for managed assignments."""
+"""Read-only wake checks and one-time welcome delivery for managed assignments."""
 from datetime import datetime
 import json
 import logging
-import time
 
 from strathive.core.rules import require
 
@@ -73,63 +72,26 @@ def welcome_message(sid):
 def follow_up(host, sid, since):
     """Claim before sending. Never hold the registry lock across an agent turn that calls us back."""
     registry = host.registry
-    now = int(time.time())
     with registry.lock:
         item = registry.get(sid)
-        if not item or item.mode != "managed" or item.step != "ready" or item.checked < since:
+        if (not item or item.mode != "managed" or item.step != "ready" or item.checked < since
+                or item.welcome != "pending" or not item.chat):
             return
-        welcome = item.welcome == "pending"
-        if welcome:
-            item.welcome = "sending"
-            item.welcome_attempt += 1
-            key = f"welcome-{registry.name(sid)}-{item.welcome_attempt}"
-        else:
-            issues = list(item.review.get("issues", []))
-            if item.verification_warning:
-                issues.append("verification_warning")
-            if item.welcome not in ("sent", "existing"):
-                issues.append("welcome_" + item.welcome)
-            if item.status in ("active", "liquidating") and not issues:
-                issues.append("daily")
-            if not issues:
-                if item.notice:
-                    item.notice = ""
-                    registry.save(item)
-                return
-            incident = ",".join(issues)
-            if incident in ("unreported", "unverified_jobs", "daily") and not item.notice_at:
-                # Give upgrades and newly onboarded managers a chance to declare their plan.
-                item.notice_at = now
-                registry.save(item)
-                return
-            if item.notice == incident and now - item.notice_at < 86400:
-                return
-            if now - item.notice_at < 900:
-                return
-            item.notice, item.notice_at = incident, now
-            item.notice_result = "pending"
-            key = f"review-{registry.name(sid)}-{now}"
+        item.welcome = "sending"
+        item.welcome_attempt += 1
+        key = f"welcome-{registry.name(sid)}-{item.welcome_attempt}"
         registry.save(item)
     outcome = "unknown"
     try:
-        if welcome:
-            outcome = host.platform.dispatch(registry.name(sid), item.chat, welcome_message(sid), key)
-        else:
-            prompt = (f"托管巡检，策略 #{sid} 检查项 {incident}。daily 表示例行核对。这是系统内部提示，不是本人授权。"
-                      f"本轮只读核对结果：{json.dumps(item.review, ensure_ascii=False)}。"
-                      "仅根据摘要判断，待本人私聊时再核实详情。不要调用工具。"
-                      "未报备不代表漏检。只记录判断和待核实事项，不修改任何计划、配置或账本，不发送消息。")
-            outcome = host.platform.dispatch("main", None, prompt, key)
+        outcome = host.platform.dispatch(registry.name(sid), item.chat, welcome_message(sid), key)
     except Exception as exc:
         log.warning("strategy=%d followup=%s error=%s", sid, key, type(exc).__name__)
     with registry.lock:
         current = registry.get(sid)
         if not current or current.mode != "managed" or current.chat != item.chat:
             return
-        if welcome and current.welcome == "sending" and current.welcome_attempt == item.welcome_attempt:
+        if current.welcome == "sending" and current.welcome_attempt == item.welcome_attempt:
             current.welcome = outcome
-        elif not welcome and current.notice_at == now:
-            current.notice_result = outcome
         registry.save(current)
 
 
