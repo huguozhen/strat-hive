@@ -143,8 +143,8 @@ def order(d, notice="", intents=None):
     reason = brief_reason(d.get("reason") or "")
     if reason:
         elements.extend([hr, dict(tag="div", text=text("依据　" + reason))])
-    if d.get("execution_ref"):
-        elements.append(md("核对码 " + d["execution_ref"]))
+    # Feishu's quoted-message summary includes the subtitle but can omit the entire body.
+    reference = "　·　核对码 " + d["execution_ref"] if d.get("execution_ref") else ""
     if active:
         if intents:
             elements.append(
@@ -157,7 +157,7 @@ def order(d, notice="", intents=None):
 
     return card(
         ("【紧急】" if active and terms.get("urgent") else "") + f"指令 #{d['instruction_id']} · {direction(d['side'])}　{d['security_name']} · {d['code']}",
-        f"{d['strategy_name']}　/　第 {d['revision']} 版　/　{status}",
+        f"{d['strategy_name']}　/　第 {d['revision']} 版　/　{status}{reference}",
         theme,
         elements,
     )

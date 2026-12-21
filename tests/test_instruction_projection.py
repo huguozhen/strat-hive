@@ -315,3 +315,21 @@ def test_relink_refreshes_both_and_does_not_reopen_completed(flow, desk, ledger)
     assert result["status"] == "corrected"
     assert "待复核" in str(desk.sent[1]) and "已完成" in str(desk.sent[2])
     assert len(desk.sent)==3
+
+
+def test_quoted_header_contains_current_ref_and_repaints_once(flow, desk, ledger):
+    c, ident = flow
+    ref = ledger.instructions(ident)["execution_ref"]
+    assert ref in desk.sent[-1]["header"]["subtitle"]["content"]
+    with c.store.db() as db:
+        data = json.loads(c.store.get(ident)["data"])
+        data.pop("layout")
+        db.execute("UPDATE main_card SET due=NULL,data=? WHERE ident=?", (json.dumps(data), ident))
+    c = CardFlow(desk.service, c.feishu)
+    assert c.store.due() == [ident]
+    c.process(ident)
+    assert CardFlow(desk.service, c.feishu).store.due() == []
+    assert len(desk.sent) == 2
+    fill(desk, ident, 200)
+    subtitle = desk.sent[-1]["header"]["subtitle"]["content"]
+    assert ledger.instructions(ident)["execution_ref"] in subtitle and ref not in subtitle
