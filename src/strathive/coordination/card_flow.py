@@ -13,7 +13,7 @@ from strathive.core.events import brief_reason
 from strathive.core.execution import ORDER_FIELDS
 from strathive.remote.instruction_inbox import NotSent
 from . import cards
-from .projection import Projection
+from .projection import CARD_LAYOUT, Projection
 
 log = logging.getLogger(__name__)
 FIELDS = ("strategy_id", "strategy_name", "security_name", "code", "side", "status", "filled_quantity",
@@ -27,7 +27,7 @@ DEVIATIONS = {"price_below_minimum":"低于限价", "price_above_maximum":"高�
 def snapshot(item, prior):
     revision = item["revision_record"]
     data = {k: item[k] for k in FIELDS}
-    data.update(terms=revision["terms"], revision=revision["number"], instruction_id=item["id"],
+    data.update(layout=CARD_LAYOUT, terms=revision["terms"], revision=revision["number"], instruction_id=item["id"],
                 reason=revision["reason"], deviations=sorted({DEVIATIONS.get(d, d) for f in item["fills"]
                                                               for d in f["deviations"]}))
     if prior and prior["revision"] != data["revision"]:

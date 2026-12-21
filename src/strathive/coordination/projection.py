@@ -7,6 +7,8 @@ import sqlite3
 
 from .desk import _key
 
+CARD_LAYOUT = 2
+
 
 class Projection:
     def __init__(self, desk):
@@ -32,6 +34,11 @@ class Projection:
             """)
             db.execute("BEGIN IMMEDIATE")
             self._backfill(db)
+            # Repaint existing cards in place on layout upgrades, including terminal cards.
+            for ident, data in db.execute("SELECT ident,data FROM main_card WHERE scope=? AND state='ready'",
+                                          (self.scope,)).fetchall():
+                if data and json.loads(data).get("layout", 1) < CARD_LAYOUT:
+                    self.mark(db, ident)
 
     @contextmanager
     def db(self):
