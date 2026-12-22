@@ -30,7 +30,7 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 
 ## 记录判断与成交
 
-- 每次写入都生成新的 `request_id` 并保留；超时或断线后用同一编号和完全相同的参数重试。`request_conflict` 表示编号被不同参数用过，`revision_conflict` 表示对象已变化，需要重新读取。
+- 每笔新操作生成并保留独立的 `request_id`。超时或断线先查回执。确认未生效且授权、时效仍有效，才可用同一编号和完全相同的参数重试。拒绝不重试，结果不明先报告。`request_conflict` 表示编号被不同参数用过，`revision_conflict` 表示对象已变化，需要重新读取。
 - 无信号或判断依据用 `strategy_activity_add` 记录，`evidence` 里写明所用行情的 `as_of`、来源和覆盖。策略 Agent 用 `instruction_submit` 提交需要用户执行的交易，提交即生效，服务会通知用户；结果用 `event_feed` 读取。
 
 ## 剧本：盘中观察与收盘复盘

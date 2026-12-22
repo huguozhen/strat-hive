@@ -500,7 +500,16 @@ def test_existing_manager_skill_migration(host, ledger):
     follow_up(host, sid, 0)
     assert not p.turns and not legacy.exists()
     assert next((p.root / "backups").glob("*-manager-*/SKILL.md")).read_text() == "原有自定义内容"
-    assert (path / "skills/strathive-manager-openclaw/SKILL.md").exists()
+    managed = path / "skills/strathive-manager-openclaw"
+    (managed / "SKILL.md").write_text("旧版")
+    (managed / "scripts/check_wake.py").unlink()
+    (path / "tick.sh").write_text("自管调度")
+    assert host.sync(sid)["welcome"] == "existing"
+    assert "final=false" in (managed / "SKILL.md").read_text()
+    assert (managed / "scripts/check_wake.py").is_file()
+    assert (managed / "references/wake.md").is_file()
+    assert (path / "tick.sh").read_text() == "自管调度"
+    assert not p.turns
 
 
 def test_managed_access_backfill_and_retirement(host, ledger, tmp_path):
