@@ -17,8 +17,8 @@
 
 ## Agent 授权
 
-`strathive remote agent grants` 列出授权组、包含的工具和角色预设。默认助理兼运维，安装两套 Skill，业务凭证和运维授权分别管理。分离时撤销助理的运维工具和访问路径。
-- 助理用 `--role assistant --all-objects` 管理账户和策略生命周期。
+`strathive remote agent grants` 列出授权组、包含的工具和角色预设。默认管家兼运维，安装两套 Skill，业务凭证和运维授权分别管理。分离时撤销管家的运维工具和访问路径。
+- 管家用 `--role assistant --all-objects` 管理账户和策略生命周期。
 - 指令中台用 `--role instruction --all-objects` 处理回单和用户答复。
 - 投资经理用 `--role strategy --strategy ID`，一份凭证只授一条策略。外部平台同样适用。
 - 旧 steward 和 strategy_record 凭证退役。切换时核对订阅游标、未结指令和旧任务，撤销旧权限再启用新入口。行情脚本可用单项授权。

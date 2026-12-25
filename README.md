@@ -78,7 +78,7 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 只提供行情、不涉及账本的部署，用 `--no-ledger` 启动，不需要账本文件。一个服务进程可以同时监听多个地址，所有地址共用同一账本、行情缓存和采集。服务是账本唯一的业务写入者：运行期间，`db init` 和安装向导会拒绝执行，`db backup` 仍可使用。常驻运行时，用 `remote service register` 注册 systemd 用户服务，参数与 `serve` 相同，再用 `remote service enable` 启用；停止时，进行中的调用会先完成。`remote status` 查看运行中服务的地址、各 Agent 的调用次数、最近错误和行情会话状态。没有图形登录时，用 `loginctl enable-linger` 让用户服务开机运行。
 
-默认助理安装 `strathive-assistant` 和 `strathive-admin`，业务身份使用 assistant。运维可独立移走。指令中台使用 instruction 和 `strathive-instruction`，投资经理使用 strategy 及与部署方式匹配的经理 Skill，每个凭证只管理一个策略。旧 steward 须拆分换发。OpenClaw 协作由安装包中的 `strathive-bridge` 配置和检查，步骤见[安装指南](skills/strathive-admin/references/install.md)，设计见 [F006](docs/F006-agent-collaboration/README.md)。
+管家默认安装 `strathive-assistant` 和 `strathive-admin`，业务身份使用 assistant。运维可独立移走。指令中台使用 instruction 和 `strathive-instruction`，投资经理使用 strategy 及与部署方式匹配的经理 Skill，每个凭证只管理一个策略。旧 steward 须拆分换发。OpenClaw 协作由安装包中的 `strathive-bridge` 配置和检查，步骤见[安装指南](skills/strathive-admin/references/install.md)，设计见 [F006](docs/F006-agent-collaboration/README.md)。
 
 脚本可用 `market_read` 在普通 HTTP 下查询 `history_directory`（指定日期的历史在市范围与成交状态）、`history_minutes`（登记覆盖、缺失区间和来源）及 `market_close_review`（指定日期与代码的收盘复核记录）。这些接口仅对 HTTP 开放。历史目录按已有资料还原，缺少当时名称、风险或跟踪证据时保留未知。历史回查退市标的使用带市场的代码，不能用历史目录下单。
 
@@ -110,15 +110,21 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 本期只提供 HTTP 传输。只支持 stdio 的客户端暂不能接入。
 
-可以先让助理在测试账本上体验：
+可以先让管家在测试账本上体验：
 
 > 使用 $strathive-assistant，建立一个只有 10,000 元现金的券商账户，股票佣金费率 0.03%，建账截止时间为 2026-11-01 09:00。创建一个人工策略，并在 2026-11-02 09:00 启动该策略，分配 2,000 元期初现金。
 
 业务写入都带 `request_id`，超时后用相同编号和参数重试，会返回原结果，且只入账一次。作废成交和改动账目的更正，要先调用对应的 `*_preview`，再携带返回的 `preview_id` 应用。参数结构随 `tools/list` 发布；期初持仓、券商快照等原来以文件提交的内容，现在作为结构化参数提交，券商 CSV 可以原文放进 `csv_text`。工作流见 [MCP 用法](skills/strathive-manager/references/mcp.md) 和 [结构化参数](skills/strathive-manager/references/inputs.md)。
 
+## 用户决策和投资助理
+
+可以在管家私聊新建由用户决策的策略，或为已有人工策略、开账生成的存量承接策略增聘投资助理。每条策略使用独立的群、工作区和权限。用户决定方法和交易，投资助理负责研究、纪律核验、按次授权代交、提醒和周期复盘。直接成交仍可独立录入。已有自主经理不自动转换。
+
+详见[使用与验收](docs/F007-investment-assistant/05-operations.md)、[投资助理 Skill](skills/strathive-advisor/SKILL.md)和[策略盯盘](docs/F007-investment-assistant/03-market-watch.md)。托管经理和投资助理都可用自己的程序独立安排内部唤醒和本群直发，盯盘事件不会替用户确认交易。
+
 ## 运行中的策略
 
-- 助理按本人决定调用 `strategy_cash_flow`，在同一账户的未分配现金与策略间调拨。仅运行中和暂停中的策略可调。调资流水在 `strategy_query` 的 `assets.cash_flows` 查看。账户总现金不变，真实账户入金、出金仍用 `account_cash_flow`。
+- 管家根据用户的决定调用 `strategy_cash_flow`，在同一账户的未分配现金与策略间调拨。仅运行中和暂停中的策略可调。调资流水在 `strategy_query` 的 `assets.cash_flows` 查看。账户总现金不变，真实账户入金、出金仍用 `account_cash_flow`。
 - 投资经理通过 `strategy_fee_query` 查看绑定账户的股票和 ETF 费率，也可传证券、方向、数量和价格试算。最低佣金和通用税费沿用 Core 估算规则，券商实际费用以回单为准。
 - `strategy_performance` 以期末资产减期初资产再扣除中途净流入计算盈亏。发生调资时，每次调资前估值、调资后重设下一段基数，按各段增长倍数连乘计算时间加权收益率。10 万涨到 11 万，追加 5 万后再涨至 17.6 万，累计盈利 2.6 万，收益率 21%。缺少中间估值时仍可计算金额盈亏，收益率留空。抽空后重新投入按段展示。计量方法参考 [CFA Institute GIPS 手册](https://www.gipsstandards.org/standards/gips-standards-for-firms/gips-standards-handbook-for-firms/)。
 - 托管投资经理可以指定模型、预期运行时和显示名，见[安装指南](skills/strathive-admin/references/install.md#新聘托管经理或更换模型)。已有经理继续使用原 ID 和会话。

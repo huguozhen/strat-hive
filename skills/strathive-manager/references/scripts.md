@@ -5,7 +5,7 @@
 ## 规则
 
 - 地址是 MCP 地址去掉 `/mcp`，改为 `/api/v2/tools/<工具名>`，用 POST 发送 JSON 参数，带 `Authorization: Bearer <令牌>`。`GET /api/v2/tools` 列出当前令牌在 HTTP 上可用的工具及其参数结构。
-- HTTP 开放行情、观察清单、账本只读查询、事件流，以及策略的指令决定：`strategy_activity_add`、`instruction_submit`、`instruction_revise`、`instruction_note`，和用于撤回的 `instruction_transition(action="cancel")`。指令中台通过 MCP 记录成交和拒绝，助理通过 MCP 管理策略生命周期。
+- HTTP 开放行情、观察清单、账本只读查询、事件流，以及策略的指令决定：`strategy_activity_add`、`instruction_submit`、`instruction_revise`、`instruction_note`，和用于撤回的 `instruction_transition(action="cancel")`。指令中台通过 MCP 记录成交和拒绝，管家通过 MCP 管理策略生命周期。
 - 脚本使用所属策略的令牌（`--role strategy` 签发），从环境变量读取（如 `STRATHIVE_TOKEN`），不写进脚本或日志。
 - 先用 `market_watch_set` 登记要监控的证券，服务端会保持这些证券的盘口和分钟最新；未登记的证券每次过期都会回源，较慢，也会加重上游负担。清单默认当日收盘到期，可设 `expires_at`（最长 7 天），到期前续期，并带上 `expected_revision`。
 - 盘口约 3 秒一帧，轮询间隔取 3 秒左右即可，更快没有收益。每个 Agent 每分钟最多调用 600 次（运维可调整），MCP 与 HTTP 合计，超出返回 `rate_limited`。

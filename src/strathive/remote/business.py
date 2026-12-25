@@ -7,7 +7,7 @@ from typing import Literal
 
 from strathive.adapters.files import broker_text
 from strathive.application import Application
-from strathive.core import trader_watch
+from strathive.core import ownership, trader_watch
 from strathive.core.instructions import OPEN
 from strathive.core.execution import today_open, check_execution
 from strathive.core.liquidation import exit_mark, handoff_chain
@@ -15,6 +15,8 @@ from strathive.core.requests import recoverable_write
 from strathive.core.rules import require
 
 from .access import Principal, TOOLS
+from .ownership import OwnerTools
+from .advisory import AdvisoryTools
 from .market import MARKET_TOOLS, Market, MarketTools
 from .schemas import (Amount, BrokerPosition, FillFact, Fees, Handoff, InstructionReason, InstructionTerms, MonitoringPolicy,
                       OpeningPosition, ReviewContent, StrategyDefinition, TradeChanges, arguments)
@@ -36,7 +38,7 @@ class TransactionStore:
         return nullcontext(self.tx)
 
 
-class Business(MarketTools):
+class Business(OwnerTools, MarketTools, AdvisoryTools):
     def __init__(self, app, principal: Principal, preview_key: bytes, market: Market | None = None, *,
                  ledger: bool = True):
         self.app = app
@@ -48,6 +50,9 @@ class Business(MarketTools):
     def call(self, tool, arguments):
         """Single entry for every adapter: check the action grant, then execute the use case."""
         values = self.check(tool, arguments)
+        if self.ledger and self.principal.grants & {"strategy_decide", "strategy_edit", "strategy_assist"}:
+            with self.app.store.transaction() as tx:
+                ownership.check_credentials(tx, self.principal)
         if tool in MARKET_TOOLS and hasattr(self.market, 'call'):
             if tool == 'market_watch_set' and values.get('strategy_id') is not None:
                 require(self.ledger, 'omit strategy_id', 'ledger_unavailable')
@@ -74,6 +79,10 @@ class Business(MarketTools):
     def _write(self, operation, request_id, inputs, apply, prepare=None):
         require(isinstance(request_id, str) and 0 < len(request_id.strip()) <= 128, "invalid request ID")
         def commit(tx, **kwargs):
+            ownership.check_credentials(tx, self.principal)
+            if operation == "strategy.activity.add" and inputs["kind"] in {"decision", "pre_trade_review"}:
+                require(ownership.decision_owner(tx, inputs["strategy_id"]) != "user",
+                        "use the verified user entry", "forbidden")
             app = self._scoped(tx, references)
             return dict(actor=self.principal.name, request_id=request_id, operation=operation, result=apply(app, tx, **context))
         # Keep caller and request visible in the durable ledger receipt.
@@ -147,7 +156,10 @@ class Business(MarketTools):
         keys = ["id", "name", "description", "status", "revision", "purpose", "started_at", "closed_at"]
         if self._account_view(strategy):
             keys.append("account_id")
-        return {**{k: strategy[k] for k in keys}, "version": (strategy["version"] or {}).get("number")}
+        with self.app.store.transaction() as tx:
+            return {**{k: strategy[k] for k in keys}, "version": (strategy["version"] or {}).get("number"),
+                    "decision_owner": ownership.decision_owner(tx, strategy["id"]),
+                    "advisor": ownership.incumbent(tx, strategy["id"])}
 
     def _monitoring_view(self, strategy, status):
         """Reconciliation and unassigned broker fills are account-wide; strategy-only agents see their own issues."""
@@ -171,8 +183,11 @@ class Business(MarketTools):
                      instruction_revision_id: int | None = None, external_source: str | None = None,
                      external_trade_id: str | None = None,
                      expected_instruction_revision: int | None = None, finish_reason: str | None = None,
-                     warn_on_duplicate: bool = False, seen: str | None = None):
-        """Record a fill. With warn_on_duplicate, an exact match returns a warning without posting."""
+                     warn_on_duplicate: bool | None = None, seen: str | None = None,
+                     intent_id: int | None = None, intent_revision: int | None = None):
+        """Record a fill. Exact matches warn by default. Only retry with
+        a fresh request and warn_on_duplicate=false for a verified separate fill. Optional intent
+        links identify a prior check and never count as instruction execution."""
         self._strategy(strategy_id)
         args = dict(strategy_id=strategy_id, security=security, side=side, count=quantity, price=price, effective_at=effective_at,
                     overrides=overrides, reason=reason, note=note, instruction_id=instruction_id,
@@ -181,6 +196,11 @@ class Business(MarketTools):
         if warn_on_duplicate:
             args["warn_on_duplicate"] = True
         inputs = dict(args)
+        if intent_id is not None or intent_revision is not None:
+            inputs.update(intent_id=intent_id, intent_revision=intent_revision)
+        # Keep the fingerprint of a pre-upgrade request without this option.
+        if warn_on_duplicate is None:
+            args["warn_on_duplicate"] = True
         if seen is not None:
             inputs["seen"] = seen
         if expected_instruction_revision is not None:
@@ -206,6 +226,9 @@ class Business(MarketTools):
             result = app.record_trade(**args)
             if result.get("status") == "warning":
                 return result
+            if "intent_id" in inputs:
+                from strathive.core.advisory import associate_receipt
+                associate_receipt(app, tx, result, self.principal.name, request_id, intent_id, intent_revision)
             if finish_reason is not None:
                 require(result.get("instruction_id") == instruction_id, "receipt belongs to another instruction")
                 current = app.instructions(instruction_id)
@@ -353,19 +376,33 @@ class Business(MarketTools):
         self.principal.account(account_id)
         return self._command('move', request_id, account_id=account_id, kind=kind, amount=amount, effective_at=effective_at)
 
-    def strategy_create(self, title: str, request_id: str, description: str = ''):
-        """File a draft only. The assistant leaves methods to its agent. Assign cash with strategy_start."""
+    def _draft(self, method, request_id, decision_owner, **fields):
+        if decision_owner is None:  # Keep the fingerprints of legacy callers stable.
+            return self._command(method, request_id, **fields)
+
+        def create(app, tx):
+            row = getattr(app, method)(**fields)
+            ownership.record(tx, row["id"], app.now(), self.principal.name,
+                             "decision_owner", "新建策略决策归属", owner=decision_owner)
+            return dict(row, decision_owner=decision_owner)
+
+        return self._write(method, request_id, dict(fields, decision_owner=decision_owner), create)
+
+    def strategy_create(self, title: str, request_id: str, description: str = '',
+                        decision_owner: Literal['manager', 'user'] | None = None):
+        """Create a draft. Use user for user decisions or manager for autonomous management."""
         self._global()
-        return self._command('create_strategy', request_id, title=title, description=description)
+        return self._draft('create_strategy', request_id, decision_owner, title=title, description=description)
 
     def strategy_fork(self, source_strategy_id: int, title: str, request_id: str,
-                      from_version: int | None = None, from_revision: int | None = None, description: str = ''):
-        """Copy one method snapshot into an independent draft. No assets, history or grants transfer."""
+                      from_version: int | None = None, from_revision: int | None = None, description: str = '',
+                      decision_owner: Literal['manager', 'user'] | None = None):
+        """Copy a method only. Choose decision ownership independently for the draft."""
         self._global()
         self.principal.allow("strategy_query")
         self._strategy(source_strategy_id)
-        return self._command('fork_strategy', request_id, source_strategy_id=source_strategy_id, title=title,
-                             from_version=from_version, from_revision=from_revision, description=description)
+        return self._draft('fork_strategy', request_id, decision_owner, source_strategy_id=source_strategy_id,
+                           title=title, description=description, from_version=from_version, from_revision=from_revision)
 
     def strategy_update(self, strategy_id: int, expected_revision: int, request_id: str,
                         title: str | None = None, description: str | None = None,
@@ -437,7 +474,7 @@ class Business(MarketTools):
                              expected_revision=expected_policy_revision)
 
     def trader_watch_request(self, strategy_id: int, start: str, end: str, reason: str, request_id: str):
-        """登记盯盘申请。至少提前 1 小时，建议不超过 20 分钟。另向本人发送编号、时段和理由，待本人确认。"""
+        """登记盯盘申请。至少提前 1 小时，建议不超过 20 分钟。另向用户发送编号、时段和理由，等待确认。"""
         self._strategy(strategy_id)
         return self._write("trader_watch_request", request_id, dict(strategy_id=strategy_id, start=start, end=end, reason=reason),
                            lambda app, tx: trader_watch.request(tx, strategy_id, app.now(), self.principal.name, start, end, reason))
@@ -449,7 +486,7 @@ class Business(MarketTools):
             return trader_watch.query(tx, strategy_id, watch_id, self.app.now())
 
     def trader_watch_decide(self, strategy_id: int, watch_id: int, decision: Literal["confirm", "decline"], request_id: str):
-        """仅按本人对指定盯盘申请的明确答复，确认或拒绝。预约不授权交易。"""
+        """仅按用户对指定盯盘申请的明确答复，确认或拒绝。预约不授权交易。"""
         self._strategy(strategy_id)
         return self._write("trader_watch_decide", request_id, dict(strategy_id=strategy_id, watch_id=watch_id, decision=decision),
                            lambda app, tx: trader_watch.decide(tx, strategy_id, app.now(), self.principal.name, watch_id, decision))

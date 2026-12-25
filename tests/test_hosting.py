@@ -34,7 +34,8 @@ class TestPlatformAdapter(Platform):
 
     def cli(self, *args):
         if args[0] == "skills":
-            return {"skills": [{"name": name} for name in ("strathive-manager-openclaw", "strathive-data-service")]}
+            return {"skills": [{"name": name} for name in
+                    ("strathive-manager-openclaw", "strathive-advisor", "strathive-data-service")]}
         if args[:3] == ("gateway", "call", "sessions.list"):
             params = json.loads(args[-1])
             entry = json.loads(self.config_path.read_text())["agents"]["entries"][params["agentId"]]
@@ -62,6 +63,9 @@ class TestPlatformAdapter(Platform):
             return {"jobs": list(self.jobs.values())}
         if args[1] == "rm":
             return self.jobs.pop(args[-1])
+        if args[1] == "disable":
+            self.jobs[args[-1]]["enabled"] = False
+            return self.jobs[args[-1]]
         assert args[1] == "add"
         self.added += 1
         job = dict(id=str(self.added), name=args[args.index("--name")+1],
@@ -85,7 +89,12 @@ def host(ledger, tmp_path, monkeypatch):
     platform.turns = []
     platform.install()
     assistant = Business(ledger, agent(*access.ROLES["assistant"], all_objects=True), KEY)
-    return Coordinator(Registry(tmp_path / "hosting.db", "test"), assistant.call, platform)
+    owner = Business(ledger, agent("owner_bridge", name="test-owner", all_objects=True), KEY)
+
+    def call(tool, args):
+        return (owner if tool == "owner_assignment" else assistant).call(tool, args)
+
+    return Coordinator(Registry(tmp_path / "hosting.db", "test"), call, platform)
 
 
 def test_recover_group_without_duplicate_and_reconcile_lifecycle(host, ledger, tmp_path):

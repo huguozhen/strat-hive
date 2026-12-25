@@ -20,12 +20,15 @@ GRANTS = {
                               "history_bars", "reference_quote", "market_calendar", "market_close",
                               "history_export", "history_export_status", "market_bars"}),
     "market_watch": frozenset({"market_watch_set", "market_watch_status"}),
-    "strategy_read": frozenset({"strategy_query", "trader_watch_query", "strategy_fee_query", "trade_query", "instruction_query", "valuation_query",
+    "strategy_assist": frozenset({"advisory_note", "advisory_check", "advisory_review_save"}),
+    "owner_bridge": frozenset({"owner_preview", "owner_confirm", "owner_assignment", "owner_message"}),
+    "strategy_read": frozenset({"advisory_query", "strategy_query", "trader_watch_query", "strategy_fee_query", "trade_query", "instruction_query", "valuation_query",
                            "strategy_performance", "review_query", "event_feed"}),
     # Strategy agents decide: propose, revise and withdraw instructions. They never record fills.
     "strategy_decide": frozenset({"trader_watch_request", "strategy_activity_add", "instruction_submit", "instruction_revise", "instruction_note",
                              "instruction_transition"}),
-    "strategy_manage": frozenset({"trader_watch_decide", "strategy_activity_add", "strategy_set_state", "review_save"}),
+    "strategy_manage": frozenset({"trader_watch_decide", "strategy_activity_add", "strategy_set_state", "review_save",
+                                  "advisory_check"}),
     "instruction_read": frozenset({"instruction_query", "event_feed", "trade_query", "pending_fill_query"}),
     "instruction_record": frozenset({"trade_record", "instruction_note", "instruction_transition",
                                     "pending_fill_receive", "pending_fill_resolve"}),
@@ -47,6 +50,7 @@ ROLES = {
     "assistant": ("market_read", "strategy_read", "strategy_manage", "account_read", "account_write",
                   "market_watch", "deployment"),
     "instruction": ("instruction_read", "instruction_record", "trade_change"),
+    "advisor": ("market_read", "market_watch", "strategy_read", "strategy_assist"),
     "strategy": ("market_read", "market_watch", "strategy_read", "strategy_decide", "strategy_edit"),
 }
 # Tools also served as plain HTTP (POST /api/v2/tools/<name>) for scripts: market data, watch lists, ledger reads
@@ -143,6 +147,12 @@ def preview_key(config):
 
 
 def _validate_scope(grants, strategies, accounts, all_objects, code):
+    if "owner_bridge" in grants:
+        require(grants == {"owner_bridge"} and all_objects and not strategies and not accounts,
+                "dedicated owner bridge credential required", code)
+    if "strategy_assist" in grants:
+        require(len(strategies) == 1 and not accounts and not all_objects and grants <= set(ROLES["advisor"]),
+                "an advisor needs a single strategy and only advisor grants", code)
     if "history_route" in grants:
         require(grants <= {"history_route", "market_read"} and not (strategies or accounts or all_objects),
                 "use separate history routing credentials", code)

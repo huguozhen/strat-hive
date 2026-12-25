@@ -130,3 +130,34 @@ test("daily summary and broker feedback stay on the instruction desk", () => {
     assert.equal(tools.instruction_feedback({...ctx,...change}),null);
   }
 });
+
+test("advisor role and user provenance survive the plugin, internal sessions do not assert a sender", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "strathive-"));
+  t.after(() => rmSync(directory, {recursive:true, force:true}));
+  writeFileSync(join(directory, "bridge.token"), "test");
+  const tools = {}, calls = [];
+  plugin.register({pluginConfig:{directory,port:8644,owner:"ou_owner",chat:"desk"},
+    registerTool(factory,{name}){tools[name] = factory}});
+  t.mock.method(globalThis, "fetch", async (_, opts) => {
+    calls.push(JSON.parse(opts.body));
+    return {json:async()=>({result:"ok"})};
+  });
+  const base = {requesterSenderId:"ou_owner",messageChannel:"feishu",inputProvenance:{kind:"external_user"}};
+  const main = {...base,agentId:"main",sessionKey:"agent:main:feishu:direct:ou_owner"};
+  const agentId = "sh-aaaaaaaaaaaa-7";
+  const ctx = {...base,agentId,sessionKey:"agent:"+agentId+":feishu:group:oc_7"};
+  await tools.strathive_host(main).execute("r",{op:"register",strategy:7,role:"advisor",mode:"managed"});
+  assert.equal(calls.pop().role,"advisor");
+  await tools.strathive_host(main).execute("d",{op:"dismiss",strategy:7,expected_agent:agentId});
+  assert.equal(calls.pop().expected_agent,agentId);
+  const command = {tool:"owner_confirm",args:JSON.stringify({code:"123"})};
+  await tools.strathive_call(ctx).execute("auth",command);
+  assert.equal(calls.pop().sender,"ou_owner");
+  for(const change of [{inputProvenance:{kind:"internal_system"}},{requesterSenderId:"other"}]){
+    await tools.strathive_call({...ctx,...change}).execute("denied",command);
+    assert.equal(calls.pop().sender,undefined);
+  }
+  assert.equal(tools.strathive_host(ctx),null);
+  assert.equal(tools.trade_record({...main,agentId:"instruction",sessionKey:"agent:instruction:feishu:group:desk"})
+    .parameters.properties.intent_revision.type,"integer");
+});

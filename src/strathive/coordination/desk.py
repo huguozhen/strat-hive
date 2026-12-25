@@ -147,7 +147,7 @@ class Desk:
             result = dict(
                 data,
                 effective_at=args["effective_at"],
-                message="已有相同成交，本笔尚未写入。结合上下文核对，若确实另有一笔，只重提本笔，保留成交时间并传 distinct_fill=true。拿不准才问本人。",
+                message="已有相同成交，本笔尚未写入。结合上下文核对，若确实另有一笔，只重提本笔，保留成交时间并传 distinct_fill=true。仍不确定时再询问用户。",
             )
         else:
             result = self._receipt(name, args, data)
@@ -215,8 +215,8 @@ class Desk:
             self._seen(item, args)
             if action != "stop":
                 args["order_status"] = action
-                args.setdefault("reason", {"working":"本人报告挂单", "cancelling":"本人报告撤单中",
-                                            "cleared":"本人确认无在途委托"}[action])
+                args.setdefault("reason", {"working":"用户报告挂单", "cancelling":"用户报告正在撤单",
+                                            "cleared":"用户确认无在途委托"}[action])
                 return "instruction_note", args
             filled = item["filled_quantity"]
             args["action"] = (
@@ -224,12 +224,12 @@ class Desk:
                 if not filled
                 else ("complete" if filled >= item["revision_record"]["terms"]["quantity_min"] else "cancel")
             )
-            args.setdefault("reason", "本人决定不再执行")
+            args.setdefault("reason", "用户决定不再执行")
             return "instruction_transition", args
         if tool in ("pending_fill_receive", "pending_fill_resolve"):
             return tool, args
         require(tool in ("trade_correct", "trade_void"), "未知操作。", "forbidden")
-        args.setdefault("reason", "本人要求更正" if tool == "trade_correct" else "本人要求作废")
+        args.setdefault("reason", "用户要求更正" if tool == "trade_correct" else "用户要求作废")
         # The ledger compares this snapshot inside its transaction to detect concurrent edits.
         preview = self.call(tool + "_preview", args)
         args["preview_id"] = preview["preview_id"]

@@ -25,9 +25,11 @@ from strathive.remote.feishu import FeishuSender
 from strathive.remote.instruction_inbox import InstructionInbox
 
 from .desk import Desk
+from . import advisor_reviews, ownership
 from .supervision import follow_up, retry_welcome
 from .card_flow import CardFlow
 from .hosting import Coordinator, Registry
+from .watch import Watch
 
 log = logging.getLogger(__name__)
 
@@ -66,9 +68,16 @@ class Bridge:
                                       chat=cfg["desk"], owner=cfg["owner"], send=FeishuSender(platform.feishu.token))
         self.desk = Desk(self.inbox, mcp_client(self.url, cfg["instruction_token"]),
                          lookup=lambda tool, fields: self.host.call(tool, fields))
-        self.host = Coordinator(Registry(root / "hosting.db", cfg["instance"]),
-                                mcp_client(self.url, cfg["assistant_token"]), platform)
+        delegated = mcp_client(self.url, ownership.token_path(platform))
+        assistant = mcp_client(self.url, cfg["assistant_token"])
+        self.confirmations = ownership.Confirmations(platform, delegated)
+
+        def operator(tool, args):
+            return (delegated if tool == "owner_assignment" else assistant)(tool, args)
+
+        self.host = Coordinator(Registry(root / "hosting.db", cfg["instance"]), operator, platform)
         self.cards = CardFlow(self.desk, platform.feishu, background=True)
+        self.watch = Watch(self.host, lambda *args: self.inbox.send(*args))
         self.wake = threading.Event()
         self.stop = threading.Event()
 
@@ -97,7 +106,7 @@ class Bridge:
             for item in self.host.registry.all():
                 if self.stop.is_set():
                     return
-                if item.step != "archived":
+                if item.step not in {"archived", "dismissed"}:
                     try:
                         result = self.host.sync(item.strategy)
                         if result["error"]:
@@ -105,6 +114,26 @@ class Bridge:
                     except Exception as exc:
                         log.error("strategy=%d sync failed: %s", item.strategy, type(exc).__name__)
             self.wake.wait(60)
+
+    def _owner_tool(self, payload, item=None):
+        require(payload.get("sender") == self.platform.cfg["owner"], "owner message required", "forbidden")
+        agent, session = payload["agent"], payload["session"]
+        if item:
+            require(item.role == "advisor" and item.active and session == self.host.route(item.strategy),
+                    "assigned advisor group required", "forbidden")
+        elif payload["tool"] == "owner_prepare" and payload["args"].get("action") == "claim":
+            affected = self.host.registry.get(payload["args"]["strategy_id"])
+            require(not affected or affected.step == "dismissed", "existing management assignment", "ledger_conflict")
+        return self.confirmations.invoke(agent, session, payload["tool"], payload["args"], item)
+
+    @staticmethod
+    def _catalog(call, args, trusted):
+        if trusted and args.get("name") in ownership.TOOLS:
+            return {args["name"]: ownership.catalog(args["name"])}
+        result = call("tools/list", args)
+        if trusted and not args:
+            return sorted([*result, *ownership.TOOLS])
+        return result
 
     def handle(self, payload):
         cfg = self.platform.cfg
@@ -127,9 +156,12 @@ class Bridge:
                 return retry_welcome(self.host, payload["strategy"])
             if op == "mention":
                 return self.host.set_mention(payload["strategy"], payload.get("require_mention"))
+            if op == "dismiss":
+                return self.host.dismiss(payload["strategy"], expected_agent=payload.get("expected_agent"))
             if op == "register":
                 # A remote request cannot switch an existing manager or select an arbitrary chat.
                 result = self.host.register(payload["strategy"], payload["mode"], model=payload.get("model"),
+                                            role=payload.get("role", "manager"),
                                             runtime=payload.get("runtime"), thinking=payload.get("thinking"),
                                             display_name=payload.get("display_name"))
                 if result["error"]:
@@ -137,11 +169,18 @@ class Bridge:
                 return result
             require(op == "call", "unknown operation")
             tool, args = payload["tool"], payload["args"]
-            require(tool == "tools/list" or tool in access.Principal("assistant", frozenset(access.ROLES["assistant"])).tools,
+            if tool == "tools/list":
+                return self._catalog(self.host.call, args, True)
+            if tool in ownership.TOOLS:
+                with self.host.registry.lock:
+                    return self._owner_tool(payload)
+            require(tool in access.Principal("assistant", frozenset(access.ROLES["assistant"])).tools,
                     "assistant grant required", "forbidden")
             if tool == "strategy_start":
                 item = self.host.registry.get(args["strategy_id"])
-                require(item and item.step == "ready", "finish onboarding before starting")
+                if not item or item.step != "ready":
+                    identity = self.host.call("strategy_query", {"strategy_id": args["strategy_id"]})["identity"]
+                    require(identity["decision_owner"] == "user", "finish onboarding before starting")
             result = self.host.call(tool, args)
             if tool in {"strategy_start", "strategy_set_state", "strategy_close", "strategy_liquidate"}:
                 self.wake.set()
@@ -149,21 +188,40 @@ class Bridge:
         match = re.fullmatch(r"sh-[a-f0-9]{12}-([1-9][0-9]{0,17})", agent)
         require(match and self.host.registry.name(int(match[1])) == agent, "unknown manager", "forbidden")
         item = self.host.registry.get(int(match[1]))
-        require(op == "call" and item and item.mode == "managed" and item.step == "ready",
+        require(op == "call" and item and item.mode == "managed" and item.step == "ready"
+                and agent == self.host.registry.name(item.strategy, item),
                 "no active assignment", "forbidden")
         tool = payload["tool"]
-        require(tool == "tools/list" or tool in access.Principal(agent, frozenset(access.ROLES["strategy"])).tools,
+        role = "advisor" if item.role == "advisor" else "strategy"
+        if tool in ownership.TOOLS:
+            return self._owner_tool(payload, item)
+        schedule = role == "advisor" and tool == advisor_reviews.TOOL
+        require(tool == "tools/list" or schedule or tool in access.Principal(agent, frozenset(access.ROLES[role])).tools,
                 "manager grant required", "forbidden")
         # Its group, and any session it runs for itself, such as checks it scheduled.
         prefix = f"agent:{agent}:"
         require(session == self.host.route(item.strategy) or (session.startswith(prefix) and session[len(prefix):].strip()),
                 "wrong session", "forbidden")
-        return mcp_client(self.url, self.platform.token_file(agent))(tool, payload["args"])
+        call = mcp_client(self.url, self.platform.token_file(agent))
+        trusted = role == "advisor" and session == self.host.route(item.strategy) and payload.get("sender") == cfg["owner"]
+        if schedule:
+            return advisor_reviews.invoke(self, item, agent, call, payload["args"], trusted)
+        if tool == "tools/list":
+            if role == "advisor" and payload["args"].get("name") == advisor_reviews.TOOL:
+                return {advisor_reviews.TOOL: advisor_reviews.catalog()}
+            result = self._catalog(call, payload["args"], trusted)
+            return sorted([*result, advisor_reviews.TOOL]) if role == "advisor" and not payload["args"] else result
+        return call(tool, payload["args"])
 
 
 def create_app(bridge):
     @asynccontextmanager
     async def lifespan(app):
+        bridge.watch.recover()
+        watchers = [threading.Thread(target=bridge.watch.run, args=(kind, bridge.stop), daemon=True)
+                    for kind in bridge.watch.signals]
+        for watcher in watchers:
+            watcher.start()
         thread = threading.Thread(target=bridge.reconcile, daemon=True)
         worker = threading.Thread(target=bridge.follow_ups, daemon=True)
         cards = threading.Thread(target=bridge.cards.run, args=(bridge.stop,), daemon=True)
@@ -175,6 +233,10 @@ def create_app(bridge):
         finally:
             bridge.stop.set()
             bridge.wake.set()
+            for signal in bridge.watch.signals.values():
+                signal.set()
+            for watcher in watchers:
+                await run_in_threadpool(watcher.join, 5)
             await run_in_threadpool(thread.join, 60)
             await run_in_threadpool(worker.join, 5)
             await run_in_threadpool(cards.join, 40)
@@ -190,6 +252,10 @@ def create_app(bridge):
                 return Response(status_code=413)
             body.extend(chunk)
         try:
+            if request.url.path == "/watch":
+                result = await run_in_threadpool(bridge.watch.handle, request.headers.get("authorization", ""),
+                                                 json.loads(body))
+                return JSONResponse({"result": result})
             if not internal:
                 status = await run_in_threadpool(bridge.inbox.receive, bytes(body), dict(request.headers))
                 return Response(status_code=status)
@@ -197,12 +263,14 @@ def create_app(bridge):
             result = await run_in_threadpool(bridge.handle, data)
             return JSONResponse({"result": result})
         except LedgerError as exc:
-            return JSONResponse({"error": exc.code, "message": str(exc)}, status_code=400)
+            status = 403 if request.url.path == "/watch" and exc.code == "forbidden" else 400
+            return JSONResponse({"error": exc.code, "message": str(exc)}, status_code=status)
         except (KeyError, TypeError, ValueError):
             return JSONResponse({"error": "invalid_input"}, status_code=400)
         except Exception as exc:
             log.error("coordination request failed: %s", type(exc).__name__)
             return JSONResponse({"error": "unavailable"}, status_code=503)
 
-    return Starlette(routes=[Route(path, post, methods=["POST"]) for path in ("/webhooks/strathive", "/bridge")],
+    return Starlette(routes=[Route(path, post, methods=["POST"])
+                             for path in ("/webhooks/strathive", "/bridge", "/watch")],
                      lifespan=lifespan)

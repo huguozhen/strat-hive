@@ -91,7 +91,7 @@ def test_deviation_records_actual_even_if_card_update_fails(flow, desk, ledger):
 def test_text_fill_and_finish_are_atomic(flow, desk, ledger):
     _, ident = flow
     sent, service = desk.sent, desk.service
-    args = dict(instruction_id=ident, quantity=1500, price="3.48", finish_reason="本人结束剩余")
+    args = dict(instruction_id=ident, quantity=1500, price="3.48", finish_reason="用户要求结束剩余")
     assert service.execute("combined", "trade_record", args)["status"] == "recorded"
     assert ledger.instructions(ident)["status"] == "completed"
     assert "已完成" in str(sent[-1])

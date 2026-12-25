@@ -43,7 +43,7 @@ def install(root, output):
     remote = typer.Typer(help="运行业务 MCP 服务并管理 Agent 访问令牌。", no_args_is_help=True)
     agent = typer.Typer(help="签发、调整和撤销 Agent 授权。", no_args_is_help=True)
     service = typer.Typer(help="把 MCP 服务注册为 systemd 用户服务。", no_args_is_help=True)
-    notify = typer.Typer(help="把需要用户处理的指令事件推送给管家 Agent（webhook）。", no_args_is_help=True)
+    notify = typer.Typer(help="通过 webhook 将需要用户处理的指令事件推送给指令中台。", no_args_is_help=True)
     root.add_typer(remote, name="remote")
     remote.add_typer(agent, name="agent")
     remote.add_typer(service, name="service")
@@ -52,7 +52,7 @@ def install(root, output):
     @notify.command("add", help="添加或替换推送订阅。--secret-file 不存在时生成 whsec_ 密钥写入该文件（权限 600），"
                                 "把同一密钥配置到接收方；服务运行中改动在下一轮生效。")
     def notify_add(name: str = typer.Argument(..., help="订阅名称。"),
-                   agent_name: str = typer.Option(..., "--agent", help="接收推送的管家 Agent 名称；它自己的操作不会推回给它，"
+                   agent_name: str = typer.Option(..., "--agent", help="接收推送的 Agent 名称，通常为指令中台。不会推送该 Agent 自己的操作，"
                                                                       "推送范围按它的授权过滤。"),
                    url: str = typer.Option(..., "--url", help="接收地址，只允许本机或内网，例如 http://127.0.0.1:8644/webhooks/strathive。"),
                    secret_file: Path = typer.Option(..., "--secret-file", help="签名密钥文件。"),
@@ -157,7 +157,7 @@ def install(root, output):
     @agent.command("grant", help="创建 Agent 或替换其授权；签发令牌（新 Agent 或 --rotate）时写入 --token-file，不在终端显示。")
     def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
               grants: list[str] = typer.Option([], "--grant", help="授权组，可重复。"),
-              role: list[str] = typer.Option([], "--role", help="角色预设：assistant（助理）、instruction（指令中台）或 strategy（单策略投资经理）。"),
+              role: list[str] = typer.Option([], "--role", help="可选的角色预设有 assistant（管家）、instruction（指令中台）、strategy（单策略投资经理）和 advisor（用户决策策略的投资助理）。"),
               account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
               strategy: list[int] = typer.Option([], "--strategy", help="可访问的策略 ID，可重复。"),
               all_objects: bool = typer.Option(False, help="授权本部署全部账户和策略。"),
