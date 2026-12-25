@@ -38,4 +38,4 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 1. 开盘前：`strategy_query` 确认策略状态与版本；`market_watch_set` 登记计划跟踪的证券。
 2. 盘中每轮：批量 `market_snapshot`（同一轮的证券放在一次请求里），在分钟边界后用 `intraday_bars` 取最近已收 K 线。数据为 `stale`、缺分钟或来源报错时记为"数据不足"，不据此下结论。
 3. 有判断就记录：`strategy_activity_add`（无信号或观察）或 `instruction_submit`（计划），附行情时点。之后用 `event_feed` 读取成交、完结、不做或到期。
-4. 收盘后用 `strategy_performance` 查看收益并向助理提交复盘材料。
+4. 收盘后用 `strategy_performance` 查看收益并向管家提交复盘材料。

@@ -174,6 +174,11 @@ def receipt(trade, *, corrected=False):
     ]
     if trade.get("reason"):
         elements.append(md("**理由**　" + plain(trade["reason"])[:80]))
+    if trade.get("intent_link"):
+        linked = trade["intent_link"]
+        elements.append(md(f"关联复核 D{linked['intent_id']} 第 {linked['revision']} 版"))
+    if trade.get("warning"):
+        elements.append(md("**请核对**　" + plain(trade["warning"])))
     return card(
         f"成交 #{trade['id']} · {status} · {direction(trade['side'])} {trade['security_name']}",
         f"{trade['symbol']}　/　策略 {trade['strategy_id']}",

@@ -57,10 +57,10 @@ position,,SH.600000,100,10.25
 
 ## 策略调资
 
-对 active 或 paused 策略，助理用 strategy_cash_flow 提交以下参数，allocate 从同账户未分配余额追加，release 抽回现金。金额为正数，最多两位小数。按服务当前时间生效，核对券商挂单和待认领成交后操作，不能自动卖出或绕过未结买单。示例中的修订号取自 strategy_query 的 identity.revision。
+对 active 或 paused 策略，管家用 strategy_cash_flow 提交以下参数，allocate 从同账户未分配余额追加，release 抽回现金。金额为正数，最多两位小数。按服务当前时间生效，核对券商挂单和待认领成交后操作，不能自动卖出或绕过未结买单。示例中的修订号取自 strategy_query 的 identity.revision。
 
 ```json
-{"strategy_id":5,"kind":"allocate","amount":"2000.00","expected_revision":3,"reason":"本人追加预算","request_id":"fund-5-01"}
+{"strategy_id":5,"kind":"allocate","amount":"2000.00","expected_revision":3,"reason":"用户追加预算","request_id":"fund-5-01"}
 ```
 
 缺价时先查回执的 flow.missing。记账已成功就不要重提，可用 valuation_complete 尝试补价。

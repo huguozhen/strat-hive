@@ -119,8 +119,8 @@ def show_agent_setup():
                f"如果 GitHub 目录暂时无法访问，请使用本机安装包附带的目录 /usr/share/strathive/skills/{admin}\n"
                "请保留完整目录结构，包括 SKILL.md 和 references。安装后确认你能发现这个 Skill，"
                "运行 `strathive --help` 验证命令可用，并告诉我如何调用它。")
-    typer.echo("助理默认安装 strathive-assistant 和 strathive-admin，指令中台独立安装 strathive-instruction。"
-               f"配置 OpenClaw 助理、指令中台和投资经理时，按 {admin} 的安装指南 references/install.md 操作。")
+    typer.echo("管家默认安装 strathive-assistant 和 strathive-admin，指令中台独立安装 strathive-instruction。"
+               f"配置 OpenClaw 管家、指令中台和投资经理时，按 {admin} 的安装指南 references/install.md 操作。")
     typer.echo("\n策略 Agent 不需要 StratHive 命令，通过业务 MCP 服务读写账本和行情，可在本机或同一局域网的其他机器上。"
                "请让运维 Agent 启动服务并为策略 Agent 签发令牌，再为策略 Agent 安装 "
                f"{strategy} Skill：{SKILL_REPO}/tree/{tag}/skills/{strategy}"

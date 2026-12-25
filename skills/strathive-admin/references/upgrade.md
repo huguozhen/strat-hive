@@ -1,5 +1,7 @@
 # 升级旧版并接管现有策略
 
+正在使用格式 1001 的实例若仅增加用户决策、投资助理和策略盯盘，直接按[用户决策与投资助理升级](#用户决策与投资助理升级)办理，不执行旧库转换。
+
 适用于已装 StratHive 0.4.x 或更早版本的机器。目标版本使用单策略账本（格式 1001），新版不会直接打开旧账本，也不会改动它。升级时先在副本上转换出一个新账本文件，核对无误后再切换过去。原账本保持原样，留作审计和回退。
 
 先读[安装、升级与 OpenClaw 协作](install.md)开头的规则，用其中第 1 步确认这是一次升级。第 1 至 3 步用旧版命令完成。之后按[安装指南](install.md)第 2 步校验并安装新版，再从本文第 4 步继续。
@@ -154,7 +156,7 @@ strathive remote agent migration-plan --report "$W/convert.json" > "$W/grant-pla
 
 向用户逐条说明 `reissue` 中的建议，并取得决定：
 
-- 旧 `steward` 拆分为助理（assistant）和指令中台（instruction）两份凭证。
+- 旧 `steward` 拆分为管家（assistant）和指令中台（instruction）两份凭证。
 - 旧的策略凭证按映射换成新策略编号，每份凭证只管一条策略。覆盖多条策略的旧凭证要拆开。
 - `decision_needed` 为 `true` 的条目，必须由用户决定交给谁，或者直接撤销。
 
@@ -192,7 +194,7 @@ strathive remote status
 
 ## 9. OpenClaw 与旧任务
 
-按[安装指南](install.md)第 4 步配置助理、指令中台和投资经理。升级时还要处理以下事项：
+按[安装指南](install.md)第 4 步配置管家、指令中台和投资经理。升级时还要处理以下事项：
 
 - 盘点中与 StratHive 相关的旧 OpenClaw 定时任务、crontab 条目和旧接收脚本，逐一请用户决定删除或保留，并确保同一策略只有一个调度来源。`strathive-bridge check` 的 `openclaw.cron` 会列出残留任务。
 - 删除各 Agent 工作区中的旧通用 Skill `strathive`，改用按角色拆分的 Skill。查找方法：`find ~ -maxdepth 6 -type d -path '*skills/strathive'`。删除前请用户确认。
@@ -209,7 +211,7 @@ strathive remote status
 | 资产 | `inspect-before.json` 与 `inspect-after.json` | 各账户现金、持仓一致 |
 | 策略归属 | `convert.json` 的 `mapping` | 每条旧运行都有新策略，名称和状态一致 |
 | 历史记录 | `inspect` 的 `records` 与 `last_event_id` | 成交、指令和事件数不少于旧账，事件高水位不变 |
-| 权限 | `remote agent list`、`check` 的 `mcp.*` | 无旧角色。助理不能记成交，中台不能管生命周期 |
+| 权限 | `remote agent list`、`check` 的 `mcp.*` | 无旧角色。管家不能记成交，中台不能管生命周期 |
 | 服务 | `remote status`、`check` | 业务服务和协调进程各运行一个 |
 | 通知 | `notify list`、`notify test`、`check` 的 `notify.*` | 只有一个接收端，测试消息已到达指令中台群 |
 | 定时任务 | `schedule status all`、`check` 的 `openclaw.cron` | 没有旧版遗留的任务，同一策略没有两个调度来源 |
@@ -270,15 +272,25 @@ strathive remote service enable
 4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。停写期间使用新版执行 `strathive db init`，核对 revision 为 1001。格式 1000 会在原文件旁另存 migration_backup 后升级，保留这个备份。
 5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload`。保持 Bridge 停止，避免安装时锁冲突。
 6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。从 0.5.0 或 0.5.1 升级时，这一步还会补上 `agents.ownership` 和群绑定的飞书账号，经理群在协调进程下一轮同步时修正。已托管的经理在下一轮同步时恢复完整能力，StratHive 原先替它们建的检查和汇报任务会被删除。请提醒用户：需要定时检查或汇报的，直接告诉对应经理自己安排。
-7. 核对 agents.entries.instruction 的 model、runtime、identity。若旧版清掉了设置，检查预演的 desk_backup 路径和字段，确认属于同一工作区且确需恢复，再给第 6 步命令加 `--restore-desk --dry-run` 预览。确认后仅去掉 `--dry-run` 执行。恢复只补缺失字段。没有合适备份时请本人核定模型并手动配置。先执行 `openclaw gateway restart` 加载新插件，再执行 `systemctl --user enable --now strathive-bridge`，待经理工作区同步后，实测中台对话和经理自建会话，核对当天 market_calendar 的来源和覆盖；数据不足请报告未知。
+7. 核对 agents.entries.instruction 的 model、runtime、identity。若旧版清掉了设置，检查预演的 desk_backup 路径和字段，确认属于同一工作区且确需恢复，再给第 6 步命令加 `--restore-desk --dry-run` 预览。确认后仅去掉 `--dry-run` 执行。恢复只补缺失字段。没有合适备份时请用户核定模型并手动配置。先执行 `openclaw gateway restart` 加载新插件，再执行 `systemctl --user enable --now strathive-bridge`，待经理工作区同步后，实测中台对话和经理自建会话，核对当天 market_calendar 的来源和覆盖；数据不足请报告未知。
 8. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。
 
 旧版不能读取 1001。若尚无新写入，停服保留现场，用旧版和升级前备份恢复到新路径，核对资产和服务单元后切换。有新写入时先停写备份，核对调资、成交、指令、补价和投递记录，在新版上修复。禁止直接回填格式号或覆盖账本。
 
 
+## 用户决策与投资助理升级
+
+本次在原有策略活动中保存决策归属、任职与用户确认记录。格式 1001 保持不变。既有策略默认保留原行为，不按名称、成交方式或监督模式修改归属。升级程序不会自动聘请助理或为业务策略开通盯盘。
+
+1. **盘点。** 确认实际运行代码、OpenClaw profile、Bridge 配置路径、Remote 授权、现有策略群、未结指令、在途委托、通知位置和定时计划。检查当前会话、工具调用、关联父任务和待投递结果，等待交易与业务空闲窗口。记录已有告警。不要在业务群发送测试通知。
+2. **备份和演练。** 将账本、Remote 配置、Bridge 私有目录、OpenClaw 配置、插件、系统 Skill、各 Agent 工作区加载副本及个性化文件保存在权限 700 的回退目录。若已存在 `hosting.db`、`desk.db`、`owner.db` 和 `watch.db`，分别做 SQLite 一致副本。检查完整性，隔离副本演练启动和读取，使用模拟飞书及行情，不能沿用真实投递或上游连接。
+3. **切换。** 在已授权窗口内暂停可能写入的任务，停 Bridge、再停 Remote，复核切换前最后的账本事实、主卡映射与游标。替换实际运行代码、插件和 Skill，保留模型、任职、群、个性化内容和已有凭证。按[安装指南](install.md#投资助理)配置独立用户确认授权。先查看 `strathive-bridge install --config "$D/config.json" --dry-run` 的变更，确认安装范围后执行正式安装。避免覆盖中台工作区自行维护的内容。启动 Remote，核实健康和业务工具。重载 Gateway，核实插件、飞书连接和消息读取权限，再启动 Bridge。独立 Data 无需重装或重启。
+4. **验收。** 使用 `strathive-bridge check --config "$D/config.json"` 和 `status` 检查 `mcp.owner`、`hosting.access`、各角色及调度。确认原策略编号、开始时间、状态、资产和指令均未变化，原投递与游标未回拨。下一轮同步后检查工作区 Skill 与 `TOOLS.md`。文件写入、会话实际加载、真实消息送达分别登记。新增角色只在隔离库验证或用户明确增聘后核实，外部平台单独安装。恢复先前暂停的计划前核查失效期和重复风险。
+5. **回退。** 先停新增写入及对外投递并保全切换后状态。确认没有新决策、任职、指令、成交、活动、确认或消息投递且格式兼容时，撤销本次新增的独立授权，按清单恢复旧程序、插件、配置和角色文件，核实授权与通知位置后再启动。旧程序无法执行用户决策和任职限制。出现新增事实、待核回执或情况不明时，保留两侧副本，逐项核对后优先在新版修复。不要用旧库覆盖新事实、将用户策略交给旧经理、重播确认或重发盯盘事件。
+
 ### 托管经理接入与权限升级
 
-仅升级接入能力时，无需迁移账本。先检查在途任务，在授权窗口备份配置、插件、程序、登记库、Skill 和实际工作区文件。保留工作区符号链接。停 Bridge 后按安装指南更新插件、系统和助理 Skill，先重载 Gateway 再启动 Bridge。禁止让旧插件处理经理发给助理的新路由。
+仅升级接入能力时，无需迁移账本。先检查在途任务，在授权窗口备份配置、插件、程序、登记库、Skill 和实际工作区文件。保留工作区符号链接。停 Bridge 后按安装指南更新插件、系统和管家 Skill，先重载 Gateway 再启动 Bridge。禁止让旧插件处理经理发给管家的新路由。
 
 Bridge 逐个同步已有托管经理，维护 TOOLS.md 受管区块和经理 Skill，修正发送名单为 main 和已绑定的 data。原 ID、群、模型、个人笔记、调度与迎新状态保持不变。核对 `hosting.access` 和第二轮同步，不重新登记或签发。按 TOOLS.md 在实际工作区用可信脚本只读查工具目录。外部经理由所属平台维护。回退时停 Bridge，先撤回新路由，恢复受管文件、插件和程序，重载 Gateway 后再启动 Bridge。保留新增业务和投递记录。
 

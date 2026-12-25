@@ -43,7 +43,7 @@
 
 - 条件单用 `terms.trigger_condition` 写明人工设置的触发条件，例如“最新成交价回落至 4.45 元或以下”。实际设置和撤单由交易员在券商 App 中完成。
 - 紧急指令用 `terms.urgent=true`，仅用于重大异动，必须有理由。飞书在原通知送达后，仅对当前有效且可执行的最新版本尝试应用内加急。未来才生效的条件单不会延迟补发加急。修订需完整重填条款，仍需加急才再次标记。
-- 用 `trader_watch_request(strategy_id, start, end, reason, request_id)` 登记盯盘申请。至少提前 1 小时，将编号、时段和理由同时发给本人或交易员，登记本身不会发消息。请本人在助理私聊里明确确认或拒绝该编号，助理用 `trader_watch_decide` 记录。经理不能代批。查询 `trader_watch_query(strategy_id, watch_id)`，只有 confirmed 才可安排；依赖盯盘的指令必须传 `terms.watch_id`，有效期须完全落在已确认时段内。未提供预约工具时沿约定渠道取得本人明确确认并留存记录。
+- 用 `trader_watch_request(strategy_id, start, end, reason, request_id)` 登记盯盘申请。至少提前 1 小时，将编号、时段和理由同时发给用户或交易员，登记本身不会发消息。请用户私聊管家，按编号明确确认或拒绝。管家用 `trader_watch_decide` 记录。经理不能代批。查询 `trader_watch_query(strategy_id, watch_id)`，只有 confirmed 才可安排；依赖盯盘的指令必须传 `terms.watch_id`，有效期须完全落在已确认时段内。未提供预约工具时沿约定渠道取得用户明确确认并留存记录。
 
 指令提交即生效，状态依次为 `pending`（待执行）、`executing`（已有成交）、`completed`（完结）；也可能结束于 `rejected`（用户不做）、`cancelled`（撤回）或 `expired`（到期）。策略暂停期间指令暂停执行，恢复后自动恢复有效，期间的成交会标为越权偏离。
 
@@ -102,10 +102,10 @@ position,,SH.600000,100,10.25
 
 ## 策略调资
 
-对 active 或 paused 策略，助理用 strategy_cash_flow 提交以下参数，allocate 从同账户未分配余额追加，release 抽回现金。金额为正数，最多两位小数。按服务当前时间生效，核对券商挂单和待认领成交后操作，不能自动卖出或绕过未结买单。示例中的修订号取自 strategy_query 的 identity.revision。
+对 active 或 paused 策略，管家用 strategy_cash_flow 提交以下参数，allocate 从同账户未分配余额追加，release 抽回现金。金额为正数，最多两位小数。按服务当前时间生效，核对券商挂单和待认领成交后操作，不能自动卖出或绕过未结买单。示例中的修订号取自 strategy_query 的 identity.revision。
 
 ```json
-{"strategy_id":5,"kind":"allocate","amount":"2000.00","expected_revision":3,"reason":"本人追加预算","request_id":"fund-5-01"}
+{"strategy_id":5,"kind":"allocate","amount":"2000.00","expected_revision":3,"reason":"用户追加预算","request_id":"fund-5-01"}
 ```
 
 缺价时先查回执的 flow.missing。记账已成功就不要重提，可用 valuation_complete 尝试补价。

@@ -41,10 +41,10 @@ def plan(config, report):
         if grants & STEWARD:
             item["proposals"] = [{"agent": name, "role": "assistant", "all_objects": True},
                                  {"agent": name + "-desk", "role": "instruction", "all_objects": True}]
-            item["notes"].append("旧 steward 拆为助理与指令中台两份凭证，由用户确认各自交给哪个 Agent。")
+            item["notes"].append("旧 steward 拆为管家与指令中台两份凭证，由用户确认各自交给哪个 Agent。")
             item["decision_needed"] = True
             if not entry.get("all_objects"):
-                item["notes"].append("旧授权限定了对象，新助理与指令中台按全部对象授权，须用户确认。")
+                item["notes"].append("旧授权限定了对象，管家和指令中台的新凭证将覆盖全部对象，须经用户确认。")
             desk[name] = name + "-desk"
         elif grants & STRATEGY:
             targets = {runs[r] for r in entry.get("runs", ()) if r in runs}

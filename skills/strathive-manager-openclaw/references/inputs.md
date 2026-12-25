@@ -27,7 +27,7 @@
 
 - 条件单用 `terms.trigger_condition` 写明人工设置的触发条件，例如“最新成交价回落至 4.45 元或以下”。实际设置和撤单由交易员在券商 App 中完成。
 - 紧急指令用 `terms.urgent=true`，仅用于重大异动，必须有理由。飞书在原通知送达后，仅对当前有效且可执行的最新版本尝试应用内加急。未来才生效的条件单不会延迟补发加急。修订需完整重填条款，仍需加急才再次标记。
-- 用 `trader_watch_request(strategy_id, start, end, reason, request_id)` 登记盯盘申请。至少提前 1 小时，将编号、时段和理由同时发给本人或交易员，登记本身不会发消息。请本人在助理私聊里明确确认或拒绝该编号，助理用 `trader_watch_decide` 记录。经理不能代批。查询 `trader_watch_query(strategy_id, watch_id)`，只有 confirmed 才可安排；依赖盯盘的指令必须传 `terms.watch_id`，有效期须完全落在已确认时段内。未提供预约工具时沿约定渠道取得本人明确确认并留存记录。
+- 用 `trader_watch_request(strategy_id, start, end, reason, request_id)` 登记盯盘申请。至少提前 1 小时，将编号、时段和理由同时发给用户或交易员，登记本身不会发消息。请用户私聊管家，按编号明确确认或拒绝。管家用 `trader_watch_decide` 记录。经理不能代批。查询 `trader_watch_query(strategy_id, watch_id)`，只有 confirmed 才可安排；依赖盯盘的指令必须传 `terms.watch_id`，有效期须完全落在已确认时段内。未提供预约工具时沿约定渠道取得用户明确确认并留存记录。
 
 指令提交即生效，状态依次为 `pending`（待执行）、`executing`（已有成交）、`completed`（完结）；也可能结束于 `rejected`（用户不做）、`cancelled`（撤回）或 `expired`（到期）。策略暂停期间指令暂停执行，恢复后自动恢复有效，期间的成交会标为越权偏离。
 

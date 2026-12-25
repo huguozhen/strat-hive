@@ -14,7 +14,7 @@ from strathive.remote import access, notify
 from . import manager_data
 from .data_agent import group_key, routes
 from .hosting import Registry
-from .platform import desk_tools, feishu_account, feishu_credentials, openclaw_command
+from .platform import desk_tools, feishu_account, feishu_credentials, openclaw_command, verify_owner_token
 
 UNIT = "strathive-bridge"
 ASSISTANT = {"strategy_create", "strategy_start", "account_open"}
@@ -65,6 +65,13 @@ def run(cfg, root, platform):
     report.guard("notify.single_receiver", lambda: _single_receiver(cfg, remote))
     registry = (Registry(root / "hosting.db", cfg["instance"], readonly=True)
                 if (root / "hosting.db").exists() else None)
+    from .ownership import token_path
+    owner_path = token_path(platform)
+    if owner_path.exists():
+        report.guard("mcp.owner", lambda: _owner(cfg, owner_path, remote))
+    else:
+        # Missing credentials also fail hosting.access if a live appointment requires them.
+        report.add("mcp.owner", False, "未配置用户确认凭证，无法启用投资助理。", warn=True)
     report.guard("hosting.assignments", lambda: _assignments(registry))
     report.guard("hosting.access", lambda: _manager_access(platform, registry, oc, remote))
     report.guard("openclaw.cron", lambda: _cron(platform, registry, oc))
@@ -169,6 +176,13 @@ def _role(cfg, key, present, absent):
     return present <= names and not absent & names, {"tools": len(names)}
 
 
+def _owner(cfg, path, remote):
+    from .service import mcp_client
+    verify_owner_token(path, remote)
+    names = set(mcp_client(cfg["mcp"], path)("tools/list", {}))
+    return names == access.GRANTS["owner_bridge"], {"tools": len(names)}
+
+
 def _subscription(cfg, remote):
     entry = notify.subscriptions(remote).get(cfg["subscription"])
     if not entry:
@@ -193,11 +207,12 @@ def _assignments(registry):
     if registry is None:
         return True, "no strategies registered"
     items = registry.all()
-    chats = [i.chat for i in items if i.chat and i.step != "archived"]
+    chats = [i.chat for i in items if i.chat and i.step not in ("archived", "dismissed")]
     failing = {i.strategy: f"{i.step}: {i.error}" for i in items if i.error}
     return len(chats) == len(set(chats)) and not failing, {
         "registered": len(items), "managed": sum(i.mode == "managed" for i in items),
         "external": sum(i.mode == "external" for i in items), "failing": failing,
+        "active_advisors": sum(i.role == "advisor" and i.active for i in items),
         "shared_groups": len(chats) - len(set(chats))}
 
 
@@ -219,14 +234,22 @@ def _manager_access(platform, registry, oc, remote):
     sessions = None
     for item in items:
         sid = item.strategy
-        agent = registry.name(sid)
+        agent = registry.name(sid, item)
         workspace = platform.root / "workspaces" / agent
-        if item.mode != "managed" or item.step in ("archived", "transferring"):
+        for prior in item.previous:
+            old = prior["agent"]
+            if (old in policy["allow"] or old in send("main") or old in send("data") or send(old)
+                    or old in bound or old in remote.get("agents", {}) or platform.token_file(old).exists()):
+                failures[sid] = ["stale_advisor"]
+        if item.mode != "managed" or item.step in ("archived", "transferring", "dismissed", "dismissing"):
             if (agent in policy["allow"] or agent in send("main") or agent in send("data")
                     or send(agent) or agent in bound):
                 failures[sid] = ["stale_route"]
+            if (item.role == "advisor" and (item.active or agent in remote.get("agents", {})
+                                            or platform.token_file(agent).exists())):
+                failures.setdefault(sid, []).append("stale_advisor")
             continue
-        issues = []
+        issues = failures.get(sid, [])
         if sessions is None:
             rows = platform.cli("sessions", "--all-agents", "--limit", "all")["sessions"]
             sessions = {row["key"] for row in rows}
@@ -246,7 +269,13 @@ def _manager_access(platform, registry, oc, remote):
                 or group_key(agent, item.chat) not in sessions):
             issues.append("session")
         try:
-            manager_data.token_for(remote, platform.token_file(agent), agent, sid)
+            manager_data.token_for(remote, platform.token_file(agent), agent, sid, item.role)
+            if item.role == "advisor":
+                platform.check_advisor(agent, sid, remote)
+                if (not item.active or entries.get(agent, {}).get("skills") !=
+                        ["strathive-advisor", "strathive-data-service"]
+                        or not (workspace / "skills/strathive-advisor/SKILL.md").is_file()):
+                    issues.append("advisor_role")
         except (OSError, ValueError, LedgerError):
             issues.append("credential")
         try:
@@ -265,6 +294,13 @@ def _cron(platform, registry, oc):
     """StratHive no longer schedules anything: a job named strathive.* is left over from 0.5.0 or 0.5.1."""
     jobs = platform.cli("cron", "list", "--all")["jobs"]
     leftovers = [j["name"] for j in jobs if str(j.get("name", "")).startswith("strathive.")]
+    if registry:
+        retired = set()
+        for item in registry.all():
+            retired.update(previous["agent"] for previous in item.previous)
+            if item.role == "advisor" and item.step in ("dismissed", "archived"):
+                retired.add(registry.name(item.strategy, item))
+        leftovers.extend(j["id"] for j in jobs if j.get("agentId") in retired and j.get("enabled"))
     return not leftovers, {"leftovers": leftovers} if leftovers else "none"
 
 

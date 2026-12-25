@@ -71,6 +71,7 @@ def every_http_tool(clock, account, strategy):
         ("strategy_fee_query", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100, "price": "3"}),
         ("strategy_performance", {"strategy_id": strategy, "offline": True}),
         ("review_query", {"strategy_id": strategy}),
+        ("advisory_query", {"strategy_id": strategy}),
         ("account_query", {"account_id": account}),
         ("pending_fill_query", {"account_id": account}),
         ("reconciliation_query", {"account_id": account}),

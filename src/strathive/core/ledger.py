@@ -435,6 +435,16 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
             result["instruction_deviations"] = next((f["deviations"] for f in evidence if f["trade_id"] == trade["id"]), [])
         if trade["side"] == "buy" and state_at(tx, tx.get("strategy", trade["strategy_id"]), event["effective_at"]) == "liquidating":
             result["warning"] = "清仓期间实际增仓，已入账，请核对委托和待退出数量。"
+        if result.get("instruction_id") is None:
+            orders = tx.find("instruction", strategy_id=trade["strategy_id"], symbol=trade["symbol"],
+                             side=trade["side"], status=sorted(OPEN | {"suspended"}))
+            matches = [o["id"] for o in orders
+                       if self._instruction_view(tx, o, self.now())["status"] != "expired"]
+            if matches:
+                result["unlinked_instruction_ids"] = matches
+                refs = "、".join(f"#{i}" for i in matches)
+                result["warning"] = (result.get("warning", "") +
+                    f"有同策略同方向未结指令 {refs}。本笔已入账，未冲减指令。请先核对关联、余量和券商挂单，避免重复执行。")
         return result
 
     def edit_trade(self, trade_id, changes, *, correction_reason="", request_id=None):

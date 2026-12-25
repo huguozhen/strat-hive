@@ -56,7 +56,7 @@ def preflight(platform, command, agent, title, model, runtime, thinking=None):
     status = model_status(command, platform.config_path, cfg, agent)
     resolved = status.get("resolvedDefault") or status.get("defaultModel")
     require(resolved and (not model or model in (resolved, status.get("defaultModel"))),
-            "请配置并确认经理使用的 provider/model。", "model_unresolved")
+            "请配置并确认策略 Agent 使用的 provider/model。", "model_unresolved")
     provider, _, name = resolved.partition("/")
     auth = status.get("auth", {})
     routes = [r for r in auth.get("runtimeAuthRoutes", []) if r["provider"] == provider]
@@ -82,12 +82,12 @@ def preflight(platform, command, agent, title, model, runtime, thinking=None):
               if i.get("provider") == provider and i.get("model") in (name, resolved)}
     require(not issues - {"indeterminate"}, "请检查模型与运行时的兼容性。", "model_route")
     require("indeterminate" not in issues and (not route or route.get("status") != "indeterminate"),
-            "无法确认经理认证状态，请在服务账号下核对 models status --agent 和运行时登录。", "auth_unconfirmed")
+            "无法确认策略 Agent 认证状态，请在服务账号下核对 models status --agent 和运行时登录。", "auth_unconfirmed")
     if route:
         usable = route.get("status") == "usable"
     else:
         usable = provider not in auth.get("missingProvidersInUse", []) and any(
             p.get("provider") == provider and p.get("effective", {}).get("kind") not in (None, "missing")
             for p in auth.get("providers", []))
-    require(usable, "请在服务账号下检查该经理的 models status 并完成模型认证。", "auth_required")
+    require(usable, "请在服务账号下检查该策略 Agent 的 models status 并完成模型认证。", "auth_required")
     return resolved, actual
