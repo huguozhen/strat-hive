@@ -139,6 +139,8 @@ class Bridge:
         cfg = self.platform.cfg
         op = payload["op"]
         session = payload["session"]
+        if op == "owner_inbound":
+            return self.confirmations.remember(payload)
         if op == "desk":
             require(session == f"agent:instruction:feishu:group:{cfg['desk']}", "wrong group", "forbidden")
             require(payload["agent"] == "instruction" and payload.get("sender") == cfg["owner"],
