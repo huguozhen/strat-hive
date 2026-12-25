@@ -70,8 +70,8 @@ def _facts(app, tx, sid, agent, action, data):
     if action == "claim":
         require(agent == "main" and owner == "legacy" and not advisor, "not an unassigned legacy strategy", "forbidden")
         _check_conflicts(sid)
-        facts["open_instructions"] = [i["id"] for i in app.instructions(strategy_id=sid)
-                                      if i["status"] in {"pending", "executing", "suspended"}]
+        from strathive.core.advisory import open_orders
+        facts["open_instructions"] = open_orders(app, tx, tx.find("instruction", strategy_id=sid), app.now())
         return facts
     require(owner == "user", "strategy is not user-managed", "forbidden")
     if action in ("submit", "revise", "cancel"):
@@ -94,8 +94,16 @@ def _facts(app, tx, sid, agent, action, data):
     if action in ("submit", "revise", "respond") and data.get("decision", "accept") in ("accept", "exception"):
         from strathive.core.advisory import checked
         intent = checked(tx, sid, data["intent_id"], data["revision"], app.now())
-        facts["intent"] = {k: intent[k] for k in ("symbol", "side", "quantity", "price", "checks")}
+        facts["intent"] = {k: intent[k] for k in ("symbol", "side", "quantity", "price", "checks", "ledger_as_of")}
     if action in ("submit", "revise"):
+        from strathive.core.advisory import open_orders
+        outstanding = open_orders(app, tx, tx.find("instruction", strategy_id=sid), app.now())
+        facts["open_instructions"] = outstanding
+        for other in outstanding:
+            broker = other["broker"] or {}
+            require(not (other["symbol"] == intent["symbol"] and other["check_orders"]
+                         and broker.get("status") in ("working", "cancelling")),
+                    f"请先核实指令 #{other['id']} 的券商在途委托", "ledger_conflict")
         terms = instruction_terms(data["terms"])
         require(terms["valid_until"] > app.now(), "instruction expired")
         require(not intent["valid_until"] or terms["valid_until"] <= intent["valid_until"],

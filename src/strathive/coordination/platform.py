@@ -604,11 +604,26 @@ class Platform:
         # non-channel session and suppress both reply delivery and the message tool.
         params = dict(agentId=agent, sessionKey=f"agent:{agent}:watch:internal", message=message,
                       deliver=False, disableMessageTool=True, idempotencyKey=key, createSessionIfMissing=True)
-        result = self.cli("gateway", "call", "agent", "--expect-final", "--timeout", "240000",
-                          "--params", json.dumps(params, ensure_ascii=False))
+        try:
+            result = self.cli("gateway", "call", "agent", "--expect-final", "--timeout", "240000",
+                              "--params", json.dumps(params, ensure_ascii=False))
+        except subprocess.CalledProcessError as exc:
+            # A startup rejection precedes admission. Other failures can be
+            # ambiguous, including a timeout after the model has started.
+            from strathive.remote.instruction_inbox import NotSent
+            error = json.loads(exc.stdout or "{}").get("error") or {}
+            if error.get("type") == "gateway_request_error" and (
+                    error.get("code") == "INVALID_REQUEST" or
+                    error.get("message") == "agent unavailable during gateway startup"):
+                raise NotSent("watch turn not accepted") from None
+            raise
         final = result.get("result") or {}
-        require(result.get("status") == "ok" and not (final.get("meta") or {}).get("aborted")
-                and not (final.get("deliveryStatus") or {}).get("succeeded"),
+        meta = final.get("meta") or {}
+        delivery = final.get("deliveryStatus") or {}
+        require(result.get("status") == "ok" and result.get("runId") == key and final
+                and not meta.get("aborted") and not meta.get("error") and not meta.get("yielded")
+                and not final.get("sourceReplyDelivered") and final.get("sourceReplyDeliveryState") != "delivered"
+                and not delivery.get("succeeded") and delivery.get("status") != "sent",
                 "internal turn outcome unconfirmed", "watch_uncertain")
         texts = [p["text"] for p in (final.get("payloads") or []) if isinstance(p.get("text"), str)]
         return {"run_id": result.get("runId"), "summary": "\n".join(texts)[:2000]}

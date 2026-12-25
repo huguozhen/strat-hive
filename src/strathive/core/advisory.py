@@ -88,17 +88,20 @@ def _basis(tx, strategy):
     sid = strategy["id"]
     account = tx.get("account", strategy["account_id"]) if strategy["account_id"] else None
     assets = account["current"]["strategies"][str(sid)] if account else None
-    orders = tx.find("instruction", strategy_id=sid, status=sorted(OPEN | {"suspended"}))
+    # A terminal instruction can still have a live broker order. The trader's
+    # subsequent clearing report bumps its revision and invalidates this basis.
+    orders = tx.find("instruction", strategy_id=sid)
     rates = [account["commission_rate"], account["etf_commission_rate"]] if account else []
     digest = method_digest([strategy["revision"], strategy["status"], assets, rates, orders])
     return assets, orders, digest
 
 
-def _orders(app, tx, orders, now):
+def open_orders(app, tx, orders, now):
     result = []
     for order in orders:
         view = app._instruction_view(tx, order, now)
-        if view["status"] == "expired" and not view["check_orders"]:
+        live = (view["broker"] or {}).get("status") in ("working", "cancelling")
+        if view["status"] not in OPEN | {"suspended"} and not live:
             continue
         result.append({k: view[k] for k in ("id", "symbol", "side", "status", "remaining_quantity",
                                           "broker", "check_orders", "execution_ref")})
@@ -117,7 +120,7 @@ def estimate(app, tx, strategy, now, symbol, side, count, price, invalidation, p
         checks = {"method": "invalid_configuration"}
     assets, orders, digest = _basis(tx, strategy)
     result = dict(checks=checks, rules=rules, basis=digest, ledger_as_of=now,
-                  open_instructions=_orders(app, tx, orders, now), broker_capacity="unverified")
+                  open_instructions=open_orders(app, tx, orders, now), broker_capacity="unverified")
     if not assets:
         checks["assets"] = "not_applicable"
         return result

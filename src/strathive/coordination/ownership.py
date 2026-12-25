@@ -50,7 +50,8 @@ def proposal_text(ticket, code):
     rows = [f"【用户确认 · {TITLES[action]}】", f"策略 #{ticket['strategy_id']} {_json(facts['name'])}"]
     if action == "claim":
         rows.append("沿用原资产与历史，不自动启停。请先核对原授权、待认领成交和券商在途。")
-        rows.append("未结指令 " + _json(facts["open_instructions"]))
+    if facts.get("open_instructions"):
+        rows.append("相关未结和在途 " + _json(facts["open_instructions"]))
     if "previous_method" in facts:
         rows.append("原方法 " + _json(facts["previous_method"]))
     if "intent" in facts:
@@ -58,7 +59,7 @@ def proposal_text(ticket, code):
         side = "买入" if intent["side"] == "buy" else "卖出"
         rows.append(f"D{data['intent_id']} 第 {data['revision']} 版 · {side} {intent['symbol']} "
                     f"{intent['quantity']} 股/份，试算价 {intent['price']}")
-        rows.append("复核 " + _json(intent["checks"]))
+        rows.append("复核（北京时间 " + _time(intent["ledger_as_of"]) + "）" + _json(intent["checks"]))
     if "trade" in facts:
         rows.append("实际成交 " + _json(facts["trade"]))
     if "current_order" in facts:
@@ -166,6 +167,8 @@ class Confirmations:
             return json.loads(row["result"])
         if not row["sent"]:
             text = proposal_text(json.loads(row["preview"])["ticket"], row["code"])
+            if chat:
+                self.platform.feishu.verify(chat)
             sent = self.platform.feishu.request(
                 "POST", "im/v1/messages", params={"receive_id_type": "chat_id" if chat else "open_id"},
                 json={"receive_id": chat or self.platform.cfg["owner"], "msg_type": "text",

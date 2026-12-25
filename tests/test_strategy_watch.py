@@ -55,7 +55,7 @@ def live(host, ledger, monkeypatch):
         assert payload["disableMessageTool"] and "sessionEffects" not in payload
         assert payload["sessionKey"] == f"agent:{host.registry.name(sid)}:watch:internal"
         turns.append(payload)
-        return {"runId": "internal", "status": "ok", "result": {"payloads": [{"text": "结果"}]}}
+        return {"runId": payload["idempotencyKey"], "status": "ok", "result": {"payloads": [{"text": "结果"}]}}
 
     def sender(*args):
         sent.append(args)
@@ -85,7 +85,7 @@ def test_independent_routes_concurrency_references_and_replay(live, host):
             assert not watch.process(kind)
         result = call(**event)
         if "wake" in actions:
-            assert result["actions"]["wake"]["receipt"] == dict(run_id="internal", summary="结果")
+            assert result["actions"]["wake"]["receipt"] == dict(run_id=turns[-1]["idempotencyKey"], summary="结果")
         if "notify" in actions:
             assert result["actions"]["notify"]["state"] == "sent"
             assert call(action="status", message_id=result["actions"]["notify"]["receipt"]) == result
@@ -165,6 +165,32 @@ def test_blocked_internal_turn_does_not_hold_notification_or_auto_retry(live, ho
         assert wait.result(timeout=5)
     assert watch.handle(key, event)["actions"]["wake"]["state"] == "unknown"
     assert not watch.process("wake") and not watch.process("notify") and len(sent) == 1
+
+
+def test_gateway_rejects_before_admission_vs_uncertain_delivery(live, host, monkeypatch):
+    watch, sid, _, _ = live
+    key = auth(host, sid)
+
+    def rejected(*args):
+        error = {"type": "gateway_request_error", "code": "UNAVAILABLE",
+                 "message": "agent unavailable during gateway startup"}
+        raise subprocess.CalledProcessError(1, "openclaw", output=json.dumps({"error": error}))
+
+    monkeypatch.setattr(host.platform, "cli", rejected)
+    event = dict(EVENT, strategy_id=sid, wake="核查")
+    watch.handle(key, event)
+    assert watch.process("wake")
+    assert watch.handle(key, event)["actions"]["wake"]["state"] == "failed"
+    for idx, payload in enumerate([{"sourceReplyDeliveryState": "delivered"},
+                                   {"deliveryStatus": {"succeeded": True}}, {"meta": {"aborted": True}}]):
+        def cli(*args):
+            return dict(runId=json.loads(args[-1])["idempotencyKey"], status="ok", result=payload)
+
+        monkeypatch.setattr(host.platform, "cli", cli)
+        event["event_id"] = f"unconfirmed-{idx}"
+        watch.handle(key, event)
+        assert watch.process("wake")
+        assert watch.handle(key, event)["actions"]["wake"]["state"] == "unknown"
 
 
 def test_mute_expiry_and_lifecycle_fence(live, host, ledger):

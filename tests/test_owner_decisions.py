@@ -250,3 +250,31 @@ def test_retirement_fences_an_unfinished_appointment(user_flow):
     off = dict(strategy_id=sid, agent=advisor.principal.name, active=False, request_id="off")
     assert owner.call("owner_assignment", off)["advisor"] is None
     assert code(lambda: owner.call("owner_assignment", dict(off, active=True, request_id="late"))) == "forbidden"
+
+
+def test_terminal_instruction_still_has_broker_exposure(user_flow, ledger):
+    clock, sid, owner, advisor = user_flow
+    hire(user_flow)
+    who = advisor.principal.name
+    desk = Business(ledger, agent(*access.ROLES["instruction"], all_objects=True, name="desk"), KEY)
+    advisor.call("advisory_check", check(sid))
+    first = confirm(owner, clock, preview(owner, sid, "submit", order_data(clock), who), 2)["result"]
+    def broker(status):
+        order = ledger.instructions(first["id"])
+        return desk.call("instruction_note", dict(instruction_id=order["id"], expected_revision=order["revision"],
+                         reason=status, order_status=status, seen=order["execution_ref"],
+                         outstanding=100 if status == "working" else 0, request_id=status))
+    broker("working")
+    stop = preview(owner, sid, "cancel", dict(instruction_id=first["id"], reason="stop"), who)
+    confirm(owner, clock, stop, 3)
+    review = advisor.call("advisory_check", check(sid, "after-cancel"))
+    assert review["checks"]["cash"] == "unknown"
+    assert review["open_instructions"][0]["check_orders"]
+    fresh = dict(order_data(clock), intent_id=2)
+    assert code(lambda: preview(owner, sid, "submit", fresh, who)) == "ledger_conflict"
+    posted = desk.call("trade_record", dict(strategy_id=sid, security="600000", side="buy",
+                       quantity=20, price="10", effective_at=clock.advance(), request_id="actual"))
+    assert posted["unlinked_instruction_ids"] == [first["id"]]
+    broker("cleared")
+    assert code(lambda: preview(owner, sid, "submit", fresh, who)) == "revision_conflict"
+    assert not advisor.call("advisory_check", check(sid, "after-clear"))["open_instructions"]
