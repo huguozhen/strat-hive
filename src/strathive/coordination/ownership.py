@@ -1,12 +1,14 @@
 """Verify a human message against the exact proposal sent by Bridge, outside the model turn."""
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
 
 from strathive.core.rules import require, SHANGHAI
@@ -36,6 +38,10 @@ def install_owner(platform):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(", ", ": "))
+
+
+def _digest(text):
+    return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
 
 
 def _time(value):
@@ -97,7 +103,7 @@ def catalog(name):
                 "properties": {"strategy_id": {"type": "integer"}, "request_id": {"type": "string"},
                                "action": {"enum": list(ACTIONS)}, "data": {"type": "object"}},
                 "action_inputs": {k: _model(fn).model_json_schema() for k, fn in ACTIONS.items()}}
-    return {"description": "核验用户原始飞书消息并办理，严禁拼装授权。可省略 message_id 检索近期原文。",
+    return {"description": "核验用户原始飞书消息并办理，严禁拼装授权。优先传用户回复的 message_id，缺少时尝试定位本会话入站记录。",
             "type": "object", "required": ["code"],
             "properties": {"code": {"type": "string"}, "message_id": {"type": "string"}}}
 
@@ -107,6 +113,7 @@ class Confirmations:
         self.platform, self.call = platform, call
         self.path = platform.root / "owner.db"
         self.lock = threading.Lock()
+        self.inbound = {}
         with closing(self._db()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS proposal (
                 code TEXT PRIMARY KEY, reference TEXT UNIQUE NOT NULL, context TEXT NOT NULL,
@@ -118,14 +125,35 @@ class Confirmations:
         db.row_factory = sqlite3.Row
         return db
 
+    def remember(self, payload):
+        """Transport hook only. No model arguments or message bodies enter this cache."""
+        session, mid = payload["session"], payload["message_id"]
+        owner = self.platform.cfg["owner"]
+        require(payload.get("sender") == owner and (
+            session == f"agent:main:feishu:direct:{owner}" or
+            re.fullmatch(r"agent:sh-[a-f0-9]{12}-[1-9]\d*:feishu:group:[^:]+", session)),
+            "wrong inbound context", "forbidden")
+        at, parent, digest = payload["at"], payload["parent"], payload["digest"]
+        require(re.fullmatch(r"om_[A-Za-z0-9_]{1,120}", mid) and type(at) is int
+                and isinstance(parent, str) and re.fullmatch(r"[0-9a-f]{64}", digest), "invalid inbound")
+        with self.lock:
+            self._expire()
+            if len(self.inbound) < 128:
+                self.inbound.setdefault((session, mid), (at, parent, digest, time.monotonic()))
+
+    def _expire(self):
+        cutoff = time.monotonic() - 600
+        self.inbound = {k: v for k, v in self.inbound.items() if v[3] > cutoff}
+
     def invoke(self, agent, session, tool, args, item=None):
         context = method_digest([self.platform.cfg["instance"], self.platform.cfg["owner"], agent, session])
         require(isinstance(args, dict), "object required")
         with self.lock, closing(self._db()) as db:
+            self._expire()
             if tool == "owner_message":
                 require(item and set(args) == {"message_id"} and args["message_id"],
                         "advisor group and original Feishu message ID required", "forbidden")
-                for msg, text, proof in self._messages(item.chat, args["message_id"]):
+                for msg, text, proof in self._messages(session, item.chat, args["message_id"]):
                     require(not msg.get("parent_id"), "引用回复请使用确认单。")
                     return self.call(tool, dict(strategy_id=item.strategy, agent=agent, text=text, **proof))
                 require(False, "用户原话无法核实，请使用待确认摘要。", "forbidden")
@@ -145,7 +173,7 @@ class Confirmations:
             if row["proof"]:
                 proof = json.loads(row["proof"])
             else:
-                proof = self._verify(row, args.get("message_id"))
+                proof = self._verify(session, row, args.get("message_id"))
                 db.execute("UPDATE proposal SET proof=? WHERE code=?", (_json(proof), row["code"]))
             result = self.call("owner_confirm", {**json.loads(row["preview"]), **proof})
             db.execute("UPDATE proposal SET result=? WHERE code=?", (_json(result), row["code"]))
@@ -179,7 +207,7 @@ class Confirmations:
                        (sent["chat_id"], sent["message_id"], row["code"]))
         return dict(status="awaiting_user", code=row["code"], message="已发待确认摘要，尚未执行。")
 
-    def _messages(self, chat, message_id):
+    def _messages(self, session, chat, message_id):
         request = self.platform.feishu.request
         if message_id:
             require(isinstance(message_id, str) and re.fullmatch("om_[A-Za-z0-9_-]{1,120}", message_id),
@@ -194,7 +222,7 @@ class Confirmations:
         for msg in messages:
             sender = msg.get("sender", {})
             if (sender.get("id") != owner or sender.get("sender_type") != "user" or msg.get("deleted")
-                    or msg.get("updated") or msg.get("chat_id") != chat or msg.get("msg_type") != "text"
+                    or msg.get("chat_id") != chat or msg.get("msg_type") != "text"
                     or not msg.get("message_id") or message_id and message_id != msg["message_id"]):
                 continue
             text = json.loads(msg["body"]["content"]).get("text", "").strip()
@@ -202,16 +230,30 @@ class Confirmations:
                 key = mention.get("key")
                 if key and text.startswith(key):
                     text = text[len(key):].strip()
+            original = self.inbound.get((session, msg["message_id"]))
+            if original:
+                at, parent, digest, _ = original
+                if (at != int(msg["create_time"]) or parent != (msg.get("parent_id") or "")
+                        or digest != _digest(text)):
+                    continue
+            elif msg.get("updated"):
+                continue
             sent_at = datetime.fromtimestamp(int(msg["create_time"]) / 1000, timezone.utc)
             yield msg, text, dict(message_ref=method_digest([owner, chat, msg["message_id"]]),
                                   confirmed_at=sent_at.isoformat())
 
-    def _verify(self, row, message_id):
+    def _verify(self, session, row, message_id):
         action = json.loads(row["preview"])["ticket"]["action"]
         replies = {"确认", "确认办理"}
         if action == "submit":
             replies.update({"按这版发到中台", "就按这版发到中台"})
-        for msg, text, proof in self._messages(row["chat"], message_id):
+        if not message_id:
+            expected = {_digest("确认" + sep + row["code"]) for sep in ("", " ")}
+            matches = [mid for (source, mid), (_, parent, digest, _) in self.inbound.items()
+                       if source == session and (parent == row["sent"] or digest in expected)]
+            if len(matches) == 1:
+                message_id = matches[0]
+        for msg, text, proof in self._messages(session, row["chat"], message_id):
             if re.fullmatch(r"确认\s*" + row["code"], text, re.I):
                 return proof
             if msg.get("parent_id") == row["sent"] and text in replies:

@@ -161,3 +161,32 @@ test("advisor role and user provenance survive the plugin, internal sessions do 
   assert.equal(tools.trade_record({...main,agentId:"instruction",sessionKey:"agent:instruction:feishu:group:desk"})
     .parameters.properties.intent_revision.type,"integer");
 });
+
+test("only Feishu inbound metadata can attest an owner reply", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "strathive-"));
+  t.after(() => rmSync(directory, {recursive:true, force:true}));
+  writeFileSync(join(directory, "bridge.token"), "test");
+  const calls = [], hooks = {};
+  plugin.register({pluginConfig:{directory,port:8644,owner:"ou_owner",chat:"desk"},
+    registerTool(){}, on(name,fn){hooks[name]=fn}});
+  t.mock.method(globalThis, "fetch", async (_, opts) => {
+    calls.push(JSON.parse(opts.body));
+    return {json:async()=>({result:null})};
+  });
+  const ctx = {channelId:"feishu"};
+  const event = {sessionKey:"agent:sh-aaaaaaaaaaaa-7:feishu:group:oc_chat",
+    senderId:"ou_owner",content:"确认  F123456789",messageId:"om_reply",timestamp:123,replyToId:"om_ticket"};
+  for (const change of [{senderId:"ou_other"},{sessionKey:"agent:instruction:feishu:group:desk"},
+      {sessionKey:"agent:sh-aaaaaaaaaaaa-7:cron:daily"},{messageId:"fake"},{content:"普通讨论"}]) {
+    await hooks.message_received({...event,...change},ctx);
+  }
+  await hooks.message_received(event,{channelId:"other"});
+  assert.equal(calls.length,0);
+  await hooks.message_received(event,ctx);
+  await hooks.message_received({...event,content:'<at user_id="ou_bot">bot</at> 确认 F123456789'},ctx);
+  assert.deepEqual(calls[0],calls[1]);
+  const {createHash} = await import("node:crypto");
+  assert.deepEqual(calls.pop(), {op:"owner_inbound",session:event.sessionKey,sender:"ou_owner",
+    message_id:"om_reply",parent:"om_ticket",at:123,
+    digest:createHash("sha256").update("确认 F123456789").digest("hex")});
+});

@@ -278,3 +278,48 @@ def test_terminal_instruction_still_has_broker_exposure(user_flow, ledger):
     broker("cleared")
     assert code(lambda: preview(owner, sid, "submit", fresh, who)) == "revision_conflict"
     assert not advisor.call("advisory_check", check(sid, "after-clear"))["open_instructions"]
+
+
+def test_updated_mention_requires_original_transport_evidence(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from strathive.coordination import ownership
+
+    session = "agent:sh-aaaaaaaaaaaa-1:feishu:group:oc_1"
+    msg = dict(sender={"id": "owner", "sender_type": "user"}, chat_id="oc_1", msg_type="text",
+               updated=True, message_id="om_reply", create_time="1000", mentions=[
+                   dict(key="@_user_1", id="bot", name="bot")],
+               body=dict(content=json.dumps({"text": "@_user_1 确认 ABC"})))
+    clock = [1]
+    monkeypatch.setattr(ownership, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def request(method, path, **kwargs):
+        assert method == "GET" and path == "im/v1/messages/om_reply"
+        return {"items": [msg]}
+
+    platform = SimpleNamespace(cfg={"owner": "owner"}, root=tmp_path, feishu=SimpleNamespace(request=request))
+    verify = ownership.Confirmations(platform, None)
+    row = dict(chat="oc_1", code="ABC", sent="om_ticket", preview=json.dumps({"ticket": {"action": "claim"}}))
+    inbound = dict(op="owner_inbound", session=session, sender="owner", message_id="om_reply", at=1000,
+                   digest=sha256("确认 ABC".encode()).hexdigest(), parent="")
+    bridge = SimpleNamespace(platform=platform, confirmations=verify)
+    check = lambda: verify._verify(session, row, "om_reply")
+    assert code(check) == "forbidden"
+    assert code(lambda: Bridge.handle(bridge, dict(inbound, sender="other"))) == "forbidden"
+    Bridge.handle(bridge, dict(inbound, session=session + "2"))
+    assert code(check) == "forbidden"
+    Bridge.handle(bridge, inbound)
+    assert verify._verify(session, row, None) == check()
+    for changes in [dict(parent_id="om_other"), dict(create_time="999"), dict(deleted=True),
+                    dict(chat_id="oc_2"), dict(sender={"id": "other", "sender_type": "user"})]:
+        with monkeypatch.context() as mp:
+            for key, value in changes.items():
+                mp.setitem(msg, key, value)
+            assert code(check) == "forbidden"
+    msg["body"]["content"] = json.dumps({"text": "@_user_1 确认 XYZ"})
+    row["code"] = "XYZ"
+    Bridge.handle(bridge, dict(inbound, digest=sha256("确认 XYZ".encode()).hexdigest()))
+    assert code(check) == "forbidden"  # a duplicate ingress cannot overwrite the first text
+    clock[0] += 601
+    verify._expire()
+    assert not verify.inbound and code(check) == "forbidden"

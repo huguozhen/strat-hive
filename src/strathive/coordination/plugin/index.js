@@ -1,4 +1,4 @@
-import {randomUUID} from "node:crypto";
+import {createHash, randomUUID} from "node:crypto";
 import {readFileSync} from "node:fs";
 import {join} from "node:path";
 
@@ -61,6 +61,23 @@ export default {
       });
       return res.json();
     }
+
+    // Some Feishu @ messages already carry the updated flag on first read.
+    // Bind the first inbound text to its transport ID before a model sees it.
+    api.on?.("message_received", async (event, ctx) => {
+      const session = event.sessionKey ?? ctx.sessionKey;
+      const sender = event.senderId ?? ctx.senderId;
+      const message_id = event.messageId ?? ctx.messageId;
+      if (ctx.channelId !== "feishu" || !fromOwner(sender, ctx.channelId) ||
+          !(session === direct || /^agent:sh-[a-f0-9]{12}-\d+:feishu:group:[^:]+$/.test(session)) ||
+          !/^om_[A-Za-z0-9_]{1,120}$/.test(message_id) || !Number.isSafeInteger(event.timestamp)) return;
+      const text = event.content?.trim().replace(/^(?:<at user_id="[^"]+">[^<>]*<\/at>|@_user_\d+)\s*/u, "")
+        .replace(/\s+/gu, " ");
+      if (!text || !/^(?:确认|按这版发到中台|就按这版发到中台|D\d+[.第])/u.test(text)) return;
+      const digest = createHash("sha256").update(text).digest("hex");
+      await post({op:"owner_inbound",session,sender:owner,message_id,digest,at:event.timestamp,
+        parent:event.replyToIdFull ?? event.replyToId ?? ctx.replyToIdFull ?? ctx.replyToId ?? ""},5000);
+    });
 
     for (const [name, description, parameters] of deskTools) {
       api.registerTool(ctx => {
