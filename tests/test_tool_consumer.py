@@ -96,6 +96,35 @@ def test_catalog_session_pagination_and_search(hub):
         assert "Authorization" not in headers
 
 
+def test_find_follows_live_metadata_without_running_research(hub):
+    _, seen, replies = hub
+    tool = {"name": "one", "description": "词条 A", "inputSchema": {"type": "object"}}
+    skill = {"name": "two", "uri": "skill://two/SKILL.md", "description": "词条 B"}
+    replies.extend([
+        {"result": {"structuredContent": {"skills": [skill]}}},
+        {"result": {"tools": [{"name": "other"}], "nextCursor": "next"}},
+        {"result": {"tools": [tool]}},
+        {"result": {"structuredContent": {"skills": []}}},
+        {"result": {"tools": []}},
+    ])
+    assert run("find", " 词条 ") == {
+        "tools": [{"name": "one", "description": "词条 A"}], "skills": [skill],
+    }
+    assert run("find", "词条") == {"tools": [], "skills": []}
+    assert [msg["params"]["name"] for msg, _ in seen
+            if msg != "DELETE" and msg["method"] == "tools/call"] == ["mcphub_list_skills"] * 2
+
+
+def test_find_distinguishes_partial_results_from_empty_catalogs(hub):
+    _, _, replies = hub
+    skills = {"result": {"structuredContent": {"skills": [{"name": "Example"}]}}}
+    tools = {"result": {"tools": [{"name": "Example"}]}}
+    replies.extend([skills, 504, 503, tools, 503, 504])
+    assert run("find", "example") == {"skills": [{"name": "Example"}], "unavailable": ["tools"]}
+    assert run("find", "example") == {"tools": [{"name": "Example"}], "unavailable": ["skills"]}
+    assert "两个目录" in run("find", "example", fail=True)
+
+
 def test_skill_directory_and_files(hub):
     _, seen, replies = hub
     uri = "skill://example/SKILL.md"
@@ -147,6 +176,6 @@ def test_consumer_bundles():
         if role != "data-agent":
             assert "(references/tools.md)" in (bundle / "SKILL.md").read_text()
         guide = (bundle / "references/tools.md").read_text()
-        assert "/mcp/strathive" in guide and "{request}" not in guide
+        assert "tools.py find" in guide and "{request}" not in guide
         assert ("sessions_send" in guide) == (role not in ("manager", "data-agent"))
         assert ("请用户把脱敏需求单转交" in guide) == (role == "manager")

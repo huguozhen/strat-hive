@@ -53,8 +53,9 @@ def messages(response):
 
 
 class Client:
-    def __init__(self, url=None):
+    def __init__(self, url=None, *, timeout=60):
         self.url = endpoint(url)
+        self.timeout = timeout
         self.http = build_opener(ProxyHandler({}), NoRedirect())
         self.headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
         self.sequence = 0
@@ -86,7 +87,7 @@ class Client:
             self.sequence += 1
             payload["id"] = self.sequence
         request = Request(self.url, data=json.dumps(payload).encode(), headers=self.headers)
-        with self.http.open(request, timeout=60) as response:
+        with self.http.open(request, timeout=self.timeout) as response:
             if method == "initialize" and response.headers.get("Mcp-Session-Id"):
                 self.headers["Mcp-Session-Id"] = response.headers["Mcp-Session-Id"]
             if notify:
@@ -134,11 +135,31 @@ class Client:
             seen.add(cursor)
             params = {"cursor": cursor}
 
+    def find(self, query):
+        """Search both live catalogs without invoking a research tool or loading a Skill."""
+        matches, unavailable = {}, []
+        for kind in ("skills", "tools"):
+            try:
+                items = self.catalog(kind, query.strip())[kind]
+            except (OSError, HTTPException, RuntimeError, json.JSONDecodeError):
+                unavailable.append(kind)
+                continue
+            matches[kind] = [
+                {key: item[key] for key in ("name", "description", "uri") if key in item}
+                for item in items
+            ]
+        if not matches:
+            raise RuntimeError("两个目录均未读取成功，请核对入口、权限或稍后重试")
+        if unavailable:
+            matches["unavailable"] = unavailable
+        return matches
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", help="临时指定 /mcp/strathive 入口")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("find", help="按实时名称和描述同时查工具与 Skill").add_argument("query")
     for name, purpose in (("list", "查工具和入参"), ("skills", "查 Skill")):
         commands.add_parser(name, help=purpose).add_argument("query", nargs="?", default="")
     commands.add_parser("skill", help="读 Skill 和附件索引").add_argument("skill")
@@ -150,7 +171,9 @@ def main():
     call.add_argument("name")
     call.add_argument("arguments", nargs="?", default="{}", help="JSON 对象，- 从标准输入读取")
     args = parser.parse_args()
-    with Client(args.url) as client:
+    with Client(args.url, timeout=12 if args.command == "find" else 60) as client:
+        if args.command == "find":
+            return client.find(args.query)
         if args.command == "call":
             params = json.load(sys.stdin) if args.arguments == "-" else json.loads(args.arguments)
             return client.call(args.name, params)

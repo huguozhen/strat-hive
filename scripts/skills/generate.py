@@ -60,7 +60,9 @@ for bundle in (external, internal):
     channel = "OpenClaw 托管" if managed else "外部平台"
     onboarding = """## 入职与沟通
 
-先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)核对数据产品。按[共享工具指南](references/tools.md)发现和使用 MCP、Skill，缺口或用户指定接入交数据中台，跟进验收。
+先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)核对数据产品。
+
+投研优先查[共享工具中台](references/tools.md)。按研究问题检索当前可见的 Skill 和 MCP 名称、说明，再按需读正文或查参数。不合用时，可自行搜索、评估并在现有授权内临时使用外部 Skill 或 MCP。长期或公共需求可向数据中台提出。
 
 """ + ("""你是长期驻留的独立经理，可按需派生临时研究助手，自己承担决策责任。OpenClaw 原生、Codex 和 Claude Code 均在本策略飞书群与用户沟通。用可直接回复的文字说明问题、选项和风险，避免 Control UI、终端交互、IDE 弹窗和本地路径。
 
