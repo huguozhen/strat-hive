@@ -79,6 +79,7 @@ def test_one_service_on_loopback_and_lan_addresses(tmp_path):
 
         status = json.loads(strathive("remote", "status").stdout)["data"]
         assert status["running"] and status["reachable"] and status["listen"] == listen
+        assert status["performance_stage"] == "archive"
         assert status["agents"]["ops"]["calls"] == 2 and "admin_secret" not in status
         assert "market" in status and status["ledger"] == str(db.resolve())
         assert httpx.get(f"http://{listen[0]}/admin/status").status_code == 403
@@ -93,8 +94,9 @@ def test_one_service_on_loopback_and_lan_addresses(tmp_path):
     assert runtime.current() is None
     assert json.loads(strathive("remote", "status").stdout)["data"] == {"running": False}
 
-    service = start(db, listen[:1])
+    service = start(db, listen[:1], "--performance-stage", "review")
     try:
+        assert json.loads(strathive("remote", "status").stdout)["data"]["performance_stage"] == "review"
         # A write whose answer was lost before the stop is retried after the restart: one account, same receipt.
         assert call(f"http://{listen[0]}/mcp", token, "account_open", opening)["id"] == account["id"]
         assert len(call(f"http://{listen[0]}/mcp", token, "account_query", {})) == 1
@@ -153,6 +155,8 @@ def test_service_unit_is_registered_with_its_listen_options(tmp_path, monkeypatc
     assert (f'ExecStart="/usr/bin/strathive" --db "{db.resolve()}" remote serve "--listen" "127.0.0.1:8765"'
             ' "--listen" "192.168.1.20:8765" "--allow-network" "192.168.1.0/24"\n') in unit
     assert "Restart=on-failure" in unit and "Environment=" in unit.split("[Install]")[0]
+    run("register", "--listen", "127.0.0.1:8765", "--performance-stage", "delivery")
+    assert '"--performance-stage" "delivery"' in (schedule.unit_directory() / "strathive-remote.service").read_text()
     assert run("enable")["enabled"] and ("enable", "--now", "strathive-remote.service") in calls
     assert not run("disable")["enabled"] and ("disable", "--now", "strathive-remote.service") in calls
 

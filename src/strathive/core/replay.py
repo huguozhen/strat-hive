@@ -7,6 +7,11 @@ from decimal import Decimal, localcontext
 from .rules import Balance, money_text, position_values, require, to_cents, timestamp
 
 
+def cycle_id(sid, symbol, origin):
+    """Stable position identity from the opening ledger fact, including handoffs."""
+    return f"{sid}/{symbol}/{origin}"
+
+
 @dataclass
 class StrategyAssets:
     """运行当前资产与单独计量的期初投入、期末归还。"""
@@ -15,6 +20,7 @@ class StrategyAssets:
     initial_cash: int
     opening_value: Decimal = Decimal(0)
     opening_unpriced: list = field(default_factory=list)
+    opening_invalidated: list = field(default_factory=list)
     closing: dict | None = None
     legacy_funding: bool = False
     flows: list = field(default_factory=list)
@@ -22,15 +28,24 @@ class StrategyAssets:
     cycles: dict = field(default_factory=dict)
     last_change: dict = field(default_factory=dict)
 
+    def usable_mark(self, symbol, mark, at):
+        """A close carried over to a handoff or cash flow must still describe this holding."""
+        if not mark or mark.get("valuation_rule") not in {"cash_flow_close_v1", "boundary_close_v1"}:
+            return mark  # Explicit transfer valuations are supplied for the actual boundary.
+        day = mark.get("session_date")
+        close_at = timestamp(day + "T15:00:00+08:00") if day else None
+        if close_at and self.last_change.get(symbol, "") <= close_at <= at:
+            return mark
+
     def fund(self, event, delta, strategies):
         # Revalue at the event's exact place in replay, including earlier same-timestamp fills.
         details = event["details"]
         positions = self.balance.positions
         # A late fill or corporate action may invalidate a carried close on replay.
-        marks = {k: v for k, v in details["prices"].items() if k in positions and
-                 (v.get("valuation_rule") != "cash_flow_close_v1" or
-                  self.last_change.get(k, "") <= v["close_at"])}
+        marks = {k: v for k, v in details["prices"].items()
+                 if k in positions and self.usable_mark(k, v, event["effective_at"])}
         missing = sorted(positions.keys() - marks.keys())
+        invalidated = [s for s in missing if s in details["prices"]]
         value = self.balance.cash
         for symbol, mark in marks.items():
             counts = {sid: assets.balance.positions[symbol].quantity for sid, assets in strategies.items()
@@ -42,7 +57,8 @@ class StrategyAssets:
                                amount=money_text(event["amount"]), cash_delta=money_text(delta),
                                cash_after=money_text(self.balance.cash), prices=marks, missing=missing,
                                value_before=None if missing else money_text(value),
-                               value_after=None if missing else money_text(value + delta)))
+                               value_after=None if missing else money_text(value + delta),
+                               **({"invalidated_prices": invalidated} if invalidated else {})))
 
     def add_opening(self, symbol, quantity, basis, mark):
         self.balance.buy(symbol, quantity, basis)
@@ -51,13 +67,19 @@ class StrategyAssets:
         else:
             self.opening_value += Decimal(mark) * quantity
 
-    def snapshot(self):
+    def snapshot(self, *, include_legacy_flows=False):
         snapshot = self.balance.snapshot()
+        # The frozen 0007 asset projection has no legacy cash flow list. Archives
+        # use the full ordered list without changing that migration invariant.
+        flows = self.flows
+        if self.legacy_funding and not include_legacy_flows:
+            flows = [f for f in flows if not f["kind"].startswith("legacy_")]
         return {**snapshot, "available_cash": snapshot["cash"], "initial_cash": money_text(self.initial_cash),
                 "initial_capital": None if self.opening_unpriced or self.legacy_funding else
                 money_text(to_cents(self.opening_value) + self.initial_cash),
                 "opening_unpriced": sorted(self.opening_unpriced), "legacy_funding": self.legacy_funding,
-                "closing": self.closing, **({"cash_flows": self.flows} if self.flows else {})}
+                **({"opening_invalidated": self.opening_invalidated} if self.opening_invalidated else {}),
+                "closing": self.closing, **({"cash_flows": flows} if flows else {})}
 
 
 def close(event, strategies, unallocated):
@@ -70,6 +92,7 @@ def close(event, strategies, unallocated):
     successor_id = event["successor_strategy_id"]
     positions = []
     missing = []
+    invalidated = []
     outgoing_value = Decimal(0)
     if successor_id is None:
         require(not source.balance.positions, "sell or hand off all holdings before closing", "ledger_conflict")
@@ -80,7 +103,12 @@ def close(event, strategies, unallocated):
         target.balance.change_cash(starting_cash)
         target.initial_cash = starting_cash
         for symbol, position in sorted(source.balance.positions.items()):
-            mark = details["valuations"].get(symbol)
+            mark = source.usable_mark(symbol, details["valuations"].get(symbol), event["effective_at"])
+            if mark is None and symbol in details["valuations"]:
+                invalidated.append(symbol)
+                target.opening_invalidated.append(symbol)
+            if symbol in source.last_change:
+                target.last_change[symbol] = source.last_change[symbol]
             price = mark["price"] if mark else None
             target.add_opening(symbol, position.quantity, position.basis, price)
             target.cycles[symbol] = f"handoff:{event['id']}"
@@ -94,6 +122,7 @@ def close(event, strategies, unallocated):
         source.cycles.clear()
     source.closing = {"returned_cash": money_text(cash), "successor_strategy_id": successor_id,
                       "positions": positions, "unpriced": missing,
+                      **({"invalidated_prices": invalidated} if invalidated else {}),
                       "ending_value": None if missing else money_text(cash + to_cents(outgoing_value))}
 
 
@@ -103,13 +132,13 @@ def rebuild(tx, account_id):
     return tx.update("account", account_id, current=current)
 
 
-def snapshot_at(tx, account_id, as_of=None, *, event_id=None, observer=None, known_at=None):
+def snapshot_at(tx, account_id, as_of=None, *, event_id=None, observer=None, known_at=None, include_legacy_flows=False):
     """Project through (as_of, event_id). Observers see live balances at opening and after each event."""
     require(event_id is None or as_of is not None, "an event cutoff needs a timestamp")
     with localcontext() as ctx:
         ctx.prec = 50
         return _snapshot(tx, account_id, timestamp(as_of) if as_of is not None else None, event_id, observer,
-                         timestamp(known_at) if known_at is not None else None)
+                         timestamp(known_at) if known_at is not None else None, include_legacy_flows)
 
 
 def holding_at(tx, account_id, strategy_id, symbol, as_of, *, event_id=None):
@@ -157,7 +186,7 @@ def _visible(tx, account_id, as_of, event_id, known_at):
     return list(events.values()), trades
 
 
-def _snapshot(tx, account_id, as_of, event_id, observer, known_at):
+def _snapshot(tx, account_id, as_of, event_id, observer, known_at, include_legacy_flows):
     account = tx.get("account", account_id)
     if as_of is not None:
         require(as_of >= account["opened_at"], "snapshot precedes the account opening", "ledger_conflict")
@@ -205,6 +234,11 @@ def _snapshot(tx, account_id, as_of, event_id, observer, known_at):
                 strategy.initial_cash = delta
             else:
                 strategy.legacy_funding = True
+                # The cash amount is known, the valuation at that boundary is not.
+                strategy.flows.append(dict(event_id=event["id"], kind=kind, effective_at=event["effective_at"],
+                                           recorded_at=event["details"].get("recorded_at"), amount=money_text(amount),
+                                           cash_delta=money_text(delta), cash_after=money_text(strategy.balance.cash),
+                                           prices={}, missing=[], value_before=None, value_after=None))
         elif kind in {"allocate", "release"}:
             strategy = strategies[event["strategy_id"]]
             require(strategy.closing is None, "funding cannot follow the close event", "ledger_conflict")
@@ -252,4 +286,5 @@ def _snapshot(tx, account_id, as_of, event_id, observer, known_at):
         if observer:
             observer(event, trade, account_balance, unallocated, strategies)
     return {**account_balance.snapshot(), "unallocated_cash": money_text(unallocated.cash),
-               "strategies": {str(key): strategy.snapshot() for key, strategy in strategies.items()}}
+            "strategies": {str(key): strategy.snapshot(include_legacy_flows=include_legacy_flows)
+                           for key, strategy in strategies.items()}}

@@ -8,8 +8,13 @@ def latest(tx, sid, kind):
     return max(rows, key=lambda r: r["id"], default=None)
 
 
-def decision_owner(tx, strategy_id):
-    item = latest(tx, strategy_id, "decision_owner")
+def decision_owner(tx, strategy_id, *, as_of=None):
+    if as_of is None:
+        item = latest(tx, strategy_id, "decision_owner")
+    else:
+        rows = tx.range("strategy_activity", "received_at", None, as_of,
+                        strategy_id=strategy_id, kind="decision_owner")
+        item = rows[-1] if rows else None
     return item["evidence"]["owner"] if item else "legacy"
 
 

@@ -23,6 +23,8 @@ _METHOD = {
                                       require_invalidation="要求失效条件", review_items="人工复核项"),
 }
 _LITERALS = {"true": "是", "false": "否", "null": "空值", "{}": "空对象", "[]": "空列表"}
+_VERIFICATION = dict(pending="待验证", met="达到", missed="未达到", insufficient="证据不足")
+_TRACKING = dict(tracking="跟踪中", paused="暂停跟踪", stopped="停止跟踪")
 
 
 def _quote(value):
@@ -57,6 +59,16 @@ def _method_rows(name, value, indent="", path=()):
 
 def _direction(item):
     return {"buy": "买入", "sell": "卖出"}[item["side"]] + " " + item["symbol"]
+
+
+def _research_rows(research):
+    for ref in research.get("hypotheses", []):
+        require(ref.get("tracking") in _TRACKING and ref.get("result") in _VERIFICATION
+                and ref.get("due_at") and ref.get("original_due_at"), "假设版本信息不完整，请重新准备确认单")
+        yield (f"假设 H{ref['hypothesis_id']} 第 {ref['revision']} 版　"
+               f"{_TRACKING[ref['tracking']]} · 验证结果　{_VERIFICATION[ref['result']]}")
+        yield f"本版复查时间　{_time(ref['due_at'])}　原最迟复查时间　{_time(ref['original_due_at'])}"
+    yield from _method_rows("引用版本原文", research)
 
 
 def _order_rows(number, order):
@@ -121,7 +133,7 @@ def proposal_text(ticket, code):
     if data.get("adoption"):
         rows.extend(_method_rows("本次明确采纳的依据", data["adoption"]))
     if facts.get("research"):
-        rows.extend(_method_rows("引用版本原文", facts["research"]))
+        rows.extend(_research_rows(facts["research"]))
     if action == "claim":
         rows.append("沿用原资产与历史，不自动启停。请先核对原授权、待认领成交和券商在途。")
     if action == "publish":

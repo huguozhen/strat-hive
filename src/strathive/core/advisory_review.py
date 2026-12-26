@@ -2,11 +2,24 @@
 from collections import Counter, defaultdict
 
 from .advisory import CHECK, KINDS, LINK, RESPONSE, entry, user_strategy
+from .review_format import is_period
 from .rules import money, money_text, require
 
 
 def _key(row):
     return row["intent_id"], row["revision"]
+
+
+def response_at(decisions, at):
+    """Shared by the advisory and research views of an actual fill, including withdrawn intentions."""
+    prior = [r for r in decisions if r["recorded_at"] <= at and r["decision"] != "exception"]
+    last = prior[-1] if prior else None
+    acceptance = next((r for r in reversed(prior) if r["decision"] == "accept"), None)
+    accepted = bool(last and last["decision"] == "accept")
+    return dict(prior_decision=accepted, prior_response=last["decision"] if last else None,
+                prior_acceptance_id=acceptance["activity_id"] if acceptance else None,
+                outside_validity=bool(accepted and last["valid_until"] and last["valid_until"] <= at),
+                decision_after_trade=any(r["decision"] == "accept" and r["recorded_at"] > at for r in decisions))
 
 
 def _trade_evidence(trade, checks, responses, links, orders):
@@ -25,15 +38,9 @@ def _trade_evidence(trade, checks, responses, links, orders):
             trade["symbol"], trade["side"]) != (check["symbol"], check["side"]):
         return dict(row, association="needs_review")
     at = trade["effective_at"]
-    decisions = responses.get(key, [])
-    prior = [r for r in decisions if r["recorded_at"] <= at and r["decision"] != "exception"]
-    last = prior[-1] if prior else None
-    accepted = bool(last and last["decision"] == "accept")
-    expired = bool(accepted and last["valid_until"] and last["valid_until"] <= at)
     return dict(row, association="instruction" if order else "explicit", intent_id=key[0], revision=key[1],
                 linked_at=link["recorded_at"] if explicit else None, prior_check=check["recorded_at"] <= at,
-                prior_decision=accepted, outside_validity=expired, decision_after_trade=any(
-                    r["decision"] == "accept" and r["recorded_at"] > at for r in decisions))
+                **response_at(responses.get(key, []), at))
 
 
 def _execution(check, decisions, fills, end):
@@ -50,7 +57,7 @@ def _execution(check, decisions, fills, end):
                 gross=money_text(sum(money(t["gross"], "gross") for t in fills)))
 
 
-def review(app, tx, strategy_id, start, end, intent_id=None):
+def review(app, tx, strategy_id, start, end, intent_id=None, *, trades=None, include_signature=True):
     """Current corrected facts for the effective window, with the original recording times."""
     require((start is None or start <= end) and end <= app.now(), "invalid or future review period")
     rows = [entry(r) for r in tx.find("strategy_activity", strategy_id=strategy_id, kind=KINDS)]
@@ -75,8 +82,9 @@ def review(app, tx, strategy_id, start, end, intent_id=None):
     def selected(row):
         return intent_id is None or row["intent_id"] == intent_id
 
-    fills = [_trade_evidence(t, checks, responses, links, orders)
-             for t in app._trade_list(tx, strategy_id=strategy_id, start=start, end=end)]
+    if trades is None:
+        trades = app._trade_list(tx, strategy_id=strategy_id, start=start, end=end)
+    fills = [_trade_evidence(t, checks, responses, links, orders) for t in trades]
     fills = [t for t in fills if selected(t)]
     by_intent = defaultdict(list)
     for trade in fills:
@@ -99,7 +107,7 @@ def review(app, tx, strategy_id, start, end, intent_id=None):
     assignments = [dict(at=r["received_at"], **r["evidence"]) for r in
                    tx.find("strategy_activity", strategy_id=strategy_id, kind="advisor_assignment")
                    if r["received_at"] <= end]
-    signature = app._report_signature(tx, tx.get("strategy", strategy_id), end)
+    signature = app._report_signature(tx, tx.get("strategy", strategy_id), end) if include_signature else None
     return dict(strategy_id=strategy_id, start=start, as_of=end, known_at=app.now(), totals=totals, signature=signature,
                 activities=window, executions=executions, trades=fills, assignments=assignments)
 
@@ -108,7 +116,8 @@ def save(app, tx, strategy_id, start, as_of, period, content, offline, previous_
          signature, expected_signature):
     user_strategy(tx, strategy_id)
     saved = [r for r in tx.find("strategy_review", strategy_id=strategy_id, as_of=as_of)
-             if r["snapshot"].get("format_version") != 2 and "advisory" in r["snapshot"] and r["content"]["period"] == period and r["content"]["start"] == start]
+             if not is_period(r["snapshot"]) and "advisory" in r["snapshot"]
+             and r["content"]["period"] == period and r["content"]["start"] == start]
     if saved and previous_id is None:
         return dict(saved[-1], already_saved=True)
     require(expected_signature is None or signature == expected_signature,

@@ -2,10 +2,30 @@
 from calendar import monthrange
 from datetime import datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from hashlib import sha256
 import json
 
+from strathive.core.research_history import decision_overruns
 from strathive.core.rules import SHANGHAI, require, timestamp
+
+
+class PerformanceStage(StrEnum):
+    ARCHIVE = "archive"
+    REVIEW = "review"
+    DELIVERY = "delivery"
+    ASSESSMENT = "assessment"
+
+    @property
+    def delivery_enabled(self):
+        return self in (self.DELIVERY, self.ASSESSMENT)
+
+    def can_deliver(self, snapshot):
+        formal = snapshot.get("assessment", {}).get("formal", False)
+        return self.delivery_enabled and (not formal or self == self.ASSESSMENT)
+
+    def require_reviews(self):
+        require(self != self.ARCHIVE, "period reviews disabled", "unavailable")
 
 
 def digest(data):
@@ -83,6 +103,9 @@ def matches_cycle(cycle, start, end, by_date):
         left -= timedelta(microseconds=1)
     elif right.microsecond == 999999:
         right += timedelta(microseconds=1)
+    if cycle == "weekly" and by_date:
+        # Whole Monday–Friday trading week or Monday–Sunday calendar week.
+        return left.weekday() == 0 and (right - left).days in (5, 7)
     if cycle in ("weekly", "daily"):
         return right - left == timedelta(days=7 if cycle == "weekly" else 1)
     months = 3 if cycle == "quarterly" else 1
@@ -92,59 +115,126 @@ def matches_cycle(cycle, start, end, by_date):
         right.day == min(left.day, monthrange(right.year, right.month)[1]) and left.time() == right.time())
 
 
-def evaluate(tx, sid, start, end, assets, research, execution, verified, *, by_date):
-    facts = assets.get("period", {})
-    first = assets.get("opening_at")
-    last = assets.get("ending_at")
-    terms, roles = timeline(tx, sid, min(start, first or start), end)
-    # A mid-period change cannot reset the original hurdle.
-    policy = terms[0] if len(terms) == 1 and terms[0]["effective_at"] <= (first or start) else None
+def _samples(research, execution, start, end):
+    """Slice the already resolved fills. Targets still use the full pre-window history."""
+    fills = [t for t in execution["fills"] if start <= t["effective_at"] <= end]
+    ids = {t["id"] for t in fills}
+    decisions = [d for d in research["decisions"] if d["revision"] == 1 and start <= d["occurred_at"] <= end]
+    coverage = {k: len(ids.intersection(v)) for k, v in research["target_coverage"].items()}
+    overruns = decision_overruns(research["executions"], start, end)
+    return dict(trades=len(ids), targets=coverage, overruns=overruns,
+                without_instruction=sum(t["instruction_revision_id"] is None for t in fills),
+                deviations=sum(d["trade_id"] in ids for d in execution["deviations"]),
+                first_decisions=len(decisions), missing_evidence=sum(bool(d["payload"]["gaps"]) for d in decisions))
+
+
+def _evaluate_terms(tx, sid, policy, assets, samples, service, coverage):
     limits = policy["terms"] if policy else {}
-    service = services(tx, sid, start, end, roles.get("service", []))
+    facts = assets.get("period", {})
+    first, last = assets.get("opening_at"), assets.get("ending_at")
     rate = facts.get("return_rate")
     comparison = benchmark(tx, sid, limits.get("benchmark"),
                            local_day(first) if first and first == close(local_day(first)) else None,
                            local_day(last) if last and last == close(local_day(last)) else None, rate)
-    marked = verified and assets.get("status") == "complete"
     checks = {}
+
     def check(name, actual, *, minimum=False, eligible=True):
         if name not in limits:
             return
         limit = Decimal(limits[name])
         outcome = "unknown"
-        if actual is not None and marked and eligible:
+        if actual is not None and coverage == "eligible" and eligible:
             v = Decimal(actual)
             outcome = "met" if (v >= limit if minimum else v <= limit) else "missed"
         checks[name] = dict(limit=str(limit), observed=actual, status=outcome)
 
-    # The requested assessment window must match the agreed calendar cycle.
-    cycle = limits.get("cycle", "window")
-    matches = matches_cycle(cycle, start, end, by_date)
-    marked = marked and matches
     check("min_return", rate, minimum=True)
     check("min_excess_pp", comparison["excess_pp"] if comparison else None, minimum=True)
     dd = (facts.get("drawdown") or {}).get("maximum")
     check("max_drawdown", str(abs(Decimal(dd))) if dd is not None else None)
     check("max_position_weight", facts.get("max_position_weight"))
-    check("max_deviations", len(execution["deviations"]), eligible=bool(execution["trade_count"])
-          and not execution["unlinked_trade_count"])
-    totals = research["totals"]
-    check("max_decision_overruns", totals["decision_overruns"],
-          eligible=any(e["window_filled_quantity"] and e.get("target_quantity") is not None
-                       for e in research["executions"]))
-    check("max_missing_evidence", totals["missing_evidence"], eligible=bool(totals["first_decisions"]))
+    check("max_deviations", samples["deviations"], eligible=bool(samples["trades"]) and not samples["without_instruction"])
+    check("max_decision_overruns", samples["overruns"],
+          eligible=0 < samples["trades"] == samples["targets"]["assessed"])
+    check("max_missing_evidence", samples["missing_evidence"], eligible=bool(samples["first_decisions"]))
     check("min_service_rate", format(Decimal(service["met"]) / service["verified"], ".8f")
           if service["verified"] else None, minimum=True, eligible=not service["unknown"])
-    weights = limits.get("weights", {})
-    score = None
-    if weights and all(checks[name]["status"] != "unknown" for name in weights):
-        score = sum(weight for name, weight in weights.items() if checks[name]["status"] == "met")
+    return dict(service=service, benchmark=comparison, coverage=coverage, checks=checks, samples=samples)
+
+
+def _coverage(policy, strategy, start, end, by_date, assets, verified, formal):
+    if not policy:
+        return "unassigned"
+    cycle = policy["terms"].get("cycle", "window")
+    if not matches_cycle(cycle, start, end, by_date):
+        return "outside_cycle"
+    # A complete archive since launch does not mean a full agreed week/month.
+    if cycle != "window" and ((strategy["started_at"] or end) > start or
+                              (strategy["closed_at"] or end) < end or policy["effective_at"] > start):
+        return "partial_cycle"
+    if not verified or assets.get("status") != "complete":
+        return "provisional"
+    return "eligible" if formal else "descriptive"
+
+
+def _agreement_segments(tx, strategy, terms, roles, start, end, assets, research, execution, verified, formal, by_date):
+    """An agreement switches at its registered instant. Never interpolate a mid-session valuation."""
+    from . import archive
+
+    sid = strategy["id"]
+    first, last = assets.get("opening_at") or start, assets.get("ending_at") or end
+    days = assets["daily"]
+    openings = {first if not i else close(days[i-1]["date"]): d["date"] for i, d in enumerate(days)}
+    endings = {last if i == len(days)-1 else close(d["date"]): d["date"] for i, d in enumerate(days)}
+    results = []
+    # Concurrent edits at the same instant leave only the last revision in force.
+    terms = list({p["effective_at"]: p for p in terms}.values())
+    for i, policy in enumerate(terms):
+        next_at = terms[i+1]["effective_at"] if i+1 < len(terms) else None
+        left, right = max(first, policy["effective_at"]), min(last, next_at or last)
+        begin = max(start, policy["effective_at"])
+        stop = end
+        if next_at:
+            stop = (datetime.fromisoformat(next_at) - timedelta(microseconds=1)).isoformat(timespec="microseconds")
+        part = {}
+        if left < right and left in openings and right in endings:
+            part = archive.period(tx, sid, openings[left], endings[right])
+            if by_date:
+                period_start = timestamp(openings[left] + "T00:00:00+08:00")
+                coverage = _coverage(policy, strategy, period_start, right, True, part, verified, formal)
+            else:
+                coverage = _coverage(policy, strategy, begin, stop, False, part, verified, formal)
+        else:
+            coverage = "missing_change_valuation"
+        samples = _samples(research, execution, begin, stop)
+        service = services(tx, sid, begin, stop, roles.get("service", []))
+        result = _evaluate_terms(tx, sid, policy, part, samples, service, coverage)
+        # A policy can cover the opening close only, before the behavior window begins.
+        results.append(dict(revision=policy["revision"], start=begin if begin <= stop else None,
+                            end=stop if begin <= stop else None,
+                            opening_at=part.get("opening_at"), ending_at=part.get("ending_at"),
+                            profit=part.get("period", {}).get("profit"), **result))
+    return results
+
+
+def evaluate(tx, strategy, start, end, assets, research, execution, verified, *, by_date, formal):
+    sid = strategy["id"]
+    first = assets.get("opening_at") or start
+    terms, roles = timeline(tx, sid, min(start, first), end)
+    policy = terms[0] if len(terms) == 1 and terms[0]["effective_at"] <= first else None
+    service = services(tx, sid, start, end, roles.get("service", []))
+    samples = _samples(research, execution, start, end)
+    coverage = _coverage(policy, strategy, start, end, by_date, assets, verified, formal)
+    parts = []
+    if terms and not policy:
+        coverage = "changed"
+        parts = _agreement_segments(tx, strategy, terms, roles, start, end, assets, research, execution,
+                                    verified, formal, by_date)
+    result = _evaluate_terms(tx, sid, policy, assets, samples, service, coverage)
     manager = roles.get("manager", [])
-    responsible = subject_at(manager, first or start) if len(manager) == 1 else None
-    return dict(agreements=terms, roles=roles, service=service, benchmark=comparison,
-                coverage="unassigned" if not terms else "changed" if not policy else
-                "outside_cycle" if not matches else "eligible" if marked else "provisional",
-                checks=checks, weighted_score=score, evaluated_manager=responsible if marked and policy else None)
+    responsible = subject_at(manager, first) if len(manager) == 1 else None
+    return dict(agreements=terms, roles=roles, formal=formal, segments=parts, **result,
+                evaluated_manager=responsible if coverage == "eligible" else None)
 
 
 def attribution(assets):

@@ -12,6 +12,7 @@ from strathive.core.instructions import OPEN
 from strathive.core.execution import today_open, check_execution
 from strathive.core.liquidation import exit_mark, handoff_chain
 from strathive.core.requests import recoverable_write
+from strathive.core.review_format import is_period
 from strathive.core.rules import require
 
 from .access import Principal, TOOLS
@@ -39,7 +40,7 @@ class TransactionStore:
         self.catalog = store.catalog
         self.tx = tx
 
-    def transaction(self, *, write=False):
+    def transaction(self, *, write=False, deferred=False):
         return nullcontext(self.tx)
 
 
@@ -75,6 +76,7 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
     def _scoped(self, tx, references):
         app = Application(TransactionStore(self.app.store, tx), self.app.data)
         app.clock = self.app.clock
+        app.performance_stage = self.app.performance_stage
         app.actor = self.principal.name
         # Securities new to the ledger resolve through the catalog, as in the local use cases.
         app.references = references
@@ -101,7 +103,8 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
                 return previous["result"]
             context = prepare()
         references = self.app.data.references() if catalog else []
-        return recoverable_write(self.app.store, operation, commit, receipt_id, **data)["result"]
+        return recoverable_write(self.app.store, operation, commit, receipt_id,
+                                 defer_write=operation == "period.save", **data)["result"]
 
     def _strategy(self, strategy_id):
         with self.app.store.transaction() as tx:
@@ -749,7 +752,9 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
             return None
         sid = strategy["id"]
         private = can_research(self.principal, sid)
-        if row["snapshot"].get("format_version") == 2:
+        if row["content"].get("scheduled_by") and not self.app.performance_stage.can_deliver(row["snapshot"]):
+            row = dict(row, delivery_enabled=False)
+        if is_period(row["snapshot"]):
             if private:
                 return row
             return {**row, "content": {}, "snapshot": public_period(row["snapshot"])}
@@ -767,15 +772,19 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
         performance['assets'] = self._assets_view(strategy, performance.get('assets'))
         return {**row, 'snapshot': {**row['snapshot'], 'performance': performance}}
 
-    def review_query(self, strategy_id: int, review_id: int | None = None, compare_id: int | None = None):
-        """查原始报告及有效性。传同策略两稿的编号对照修订。"""
-        strategy = self._strategy(strategy_id)
-        if review_id is not None:
-            from strathive.application.periods import changes, status
-            with self.app.store.transaction() as tx:
+    def review_query(self, strategy_id: int, review_id: int | None = None, compare_id: int | None = None,
+                     limit: int | None = None, before_id: int | None = None):
+        """查原始报告及有效性。传同策略两稿的编号对照修订。传 limit 分页，按编号倒序，用 next_before_id 续查。"""
+        from strathive.application.periods import changes, status
+        with self.app.store.transaction() as tx:
+            ownership.check_credentials(tx, self.principal)
+            strategy = self.principal.strategy(tx, strategy_id)
+            cache = {}
+            if review_id is not None:
+                require(limit is None and before_id is None, "omit pagination for a single review")
                 def read(key):
                     found = tx.find("strategy_review", strategy_id=strategy_id, id=key)
-                    return self._review_view(strategy, status(self.app, tx, found[0])) if found else None
+                    return self._review_view(strategy, status(self.app, tx, found[0], cache=cache)) if found else None
                 row = read(review_id)
                 if compare_id is None:
                     return row
@@ -784,6 +793,19 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
                 old, new = row["snapshot"], other["snapshot"]
                 require(old.get("window") and old.get("window") == new.get("window"), "select two versions of one report")
                 return dict(before=row, after=other, changed_sections=changes(old, new))
-        require(compare_id is None, "specify review_id")
-        rows = [self._review_view(strategy, row) for row in self.app.reviews(strategy_id)]
-        return rows
+            require(compare_id is None, "specify review_id")
+            require(limit is not None or before_id is None, "supply limit with before_id")
+            require(limit is None or 1 <= limit <= 100, "limit must be between 1 and 100")
+            size = limit or 100
+            items = []
+            while True:
+                rows = tx.review_page(strategy_id, before_id, size + 1)
+                items.extend(self._review_view(strategy, status(self.app, tx, row, cache=cache))
+                             for row in rows[:size])
+                before_id = items[-1]["id"] if len(rows) > size else None
+                if limit is not None:
+                    return dict(items=items, next_before_id=before_id)
+                if before_id is None:
+                    # Legacy clients expect the entire list in creation order.
+                    items.reverse()
+                    return items

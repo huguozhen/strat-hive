@@ -11,11 +11,14 @@ from strathive.core.rules import LedgerError, require, timestamp, money_text, SH
 from strathive.core.requests import recoverable_write
 from strathive.market_spi import configured, MarketData
 
+from .assessment import PerformanceStage
 from .reports import ReportUseCases
 from .valuation import market_values
 
 
 class Application(ReportUseCases, Ledger):
+    performance_stage = PerformanceStage.ARCHIVE
+
     def __init__(self, store, data=None):
         super().__init__(store)
         self.data: MarketData = data or configured(catalog=store.catalog)
@@ -64,6 +67,10 @@ class Application(ReportUseCases, Ledger):
             'errors_by_symbol': {s: errors for s, errors in quote.get('errors_by_symbol', {}).items()
                                  if s in missing},
         }
+        invalidated = ((result.get("current") or {}).get("closing") or {}).get("invalidated_prices")
+        if invalidated:
+            warning.update(reason="invalidated_carried_close", invalidated_prices=invalidated,
+                           message="记账成功。上次收盘后持仓有变化，交接估值待核，相关收益暂不可用。请核对凭据，勿重复记账。")
         return {**result, 'valuation_warning': warning}
 
     def open_account(self, title, cash, rate=None, as_of=None, positions=(), allocations=(), *,
@@ -197,9 +204,11 @@ class Application(ReportUseCases, Ledger):
             opening = tx.find('opening_position', strategy_id=strategy_id)
             incoming = [e for e in tx.find('ledger_event', account_id=result['account_id'])
                         if e['kind'] == 'close' and e['successor_strategy_id'] == strategy_id]
+        invalidated = (result["current"] or {}).get("opening_invalidated", [])
         return {**result, 'opening_valuations': [
             {'symbol': p['symbol'], 'price': p['valuation_price'], 'source': p['valuation_meta']} for p in opening],
-            'incoming_valuations': [e['details']['valuations'] for e in incoming]}
+            'incoming_valuations': [{s: v for s, v in e["details"]["valuations"].items() if s not in invalidated}
+                                    for e in incoming]}
 
     def liquidation_plan(self, strategy_id):
         return self.capital_plan(strategy_id, funding=False)
@@ -274,10 +283,12 @@ class Application(ReportUseCases, Ledger):
         missing_marks = []
         for account in self.accounts():
             for key, strategy in account["current"]["strategies"].items():
-                if strategy["opening_unpriced"]:
+                # Re-fetching the same previous close cannot restore a mark invalidated by a later event.
+                if set(strategy["opening_unpriced"]).difference(strategy.get("opening_invalidated", [])):
                     pending.add(int(key))
                 missing_marks.extend(dict(strategy_id=int(key), effective_at=f["effective_at"], funding=True)
-                                     for f in strategy.get("cash_flows", []) if f["missing"])
+                                     for f in strategy.get("cash_flows", [])
+                                     if set(f["missing"]).difference(f.get("invalidated_prices", [])))
         with self.store.transaction() as tx:
             exits = [event for event in tx.find("strategy_state_event", status="liquidating")
                      if exit_mark(tx, event["strategy_id"])["missing"]]
@@ -312,7 +323,8 @@ class Application(ReportUseCases, Ledger):
         requests = [(strategy['started_at'], [p['symbol'] for p in opening if p['valuation_price'] is None])]
         for event in boundaries:
             positions = account['current']['strategies'][str(event['strategy_id'])]['closing']['positions']
-            event['missing_symbols'] = {p['symbol'] for p in positions if p['valuation'] is None}
+            event['missing_symbols'] = {p['symbol'] for p in positions if p['valuation'] is None
+                                        and p['symbol'] not in event['details']['valuations']}
             requests.append((event['effective_at'], event['missing_symbols']))
         grouped = {}
         for at, symbols in requests:
@@ -320,7 +332,11 @@ class Application(ReportUseCases, Ledger):
                 grouped.setdefault(at, set()).update(symbols)
         prices = {at: self.boundary_quote(at, symbols)['prices'] for at, symbols in grouped.items()}
         flows = account["current"]["strategies"][str(strategy_id)].get("cash_flows", [])
-        flow_prices = {f["event_id"]: self._recover_mark(f) for f in flows if f["missing"]}
+        flow_prices = {}
+        for flow in flows:
+            missing = sorted(set(flow["missing"]).difference(flow.get("invalidated_prices", [])))
+            if missing:
+                flow_prices[flow["event_id"]] = self._recover_mark(dict(flow, missing=missing))
         exit_prices = self._recover_mark(mark) if mark and mark["missing"] else {}
         return dict(strategy=strategy, account=account, opening=opening, boundaries=boundaries, prices=prices,
                     exit_mark=mark, exit_prices=exit_prices, flow_prices=flow_prices)

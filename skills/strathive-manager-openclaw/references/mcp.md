@@ -48,6 +48,6 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 {"strategy_id":7,"kind":"decision","request_id":"review-25","external_event_id":"model-25","decisions":[{"symbol":"SZ.159915","action":"buy","target_quantity":100,"reason":"满足建仓阈值","thesis":"需求有望改善","invalidation":"回款连续两季恶化","inputs":[{"key":"rank","value":2,"version":"v1","source":"model-25","available_at":"2026-11-02T09:30:00+08:00"}]}]}
 ```
 
-- 指令提交或修订可用 `decision_id`、`decision_revision` 引已有决定，或随附单个 `decision` 同时建档。目标总量、单条指令累计量和实际剩余量分开核对。通过 `decision_link` 给直录成交补关联，核对同策略、证券和方向。暂停时不新建交易决定。
-- 假设用 `hypothesis_record`。新建传 `operation=create` 和 `record` 中的 `thesis`、`invalidation`、`due_at`。可附验证条件、来源、标的和触发事件。提取旧决定用 `extract` 并传决定编号及修订。后续传假设编号和 `expected_revision`，用 `evidence` 补证，`observe` 登记事件，`verify` 验证，`track` 变更跟踪状态。原判据有实质变化时新建关联假设。
+- 指令提交或修订可用 `decision_id`、`decision_revision` 引已有决定，或随附单个 `decision` 同时建档。目标总量、单条指令累计量和实际剩余量分开核对。成交时累计超量单独保留，后续调整目标不抹去此前超量。通过 `decision_link` 给直录成交补关联，核对同策略、证券和方向。暂停时不新建交易决定。
+- 假设用 `hypothesis_record`。新建传 `operation=create` 和 `record` 中的 `thesis`、`invalidation`、`due_at`。可附验证条件、来源、标的和触发事件。提取旧决定用 `extract` 并传决定编号及修订。后续传假设编号和 `expected_revision`，用 `evidence` 补证，`observe` 登记事件，`verify` 验证，`track` 变更跟踪状态。原判据有实质变化时新建关联假设。期限或发布事件本身不能作为达成判据，事后才补充的判断须在验证样本之外列示。
 - 每次调用以当前 `tools/list` 为准。系统同期行情和事后重建不能证明当时采用。经理不代录真实成交、改考核约定或处理账本核销。

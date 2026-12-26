@@ -306,3 +306,154 @@ def test_account_activity_coverage_includes_no_private_last_event(ledger):
         assert "last_activity" in str(visible)
         assert "secret evidence" not in str(visible)
         assert "sensitive summary" not in str(visible)
+
+
+def test_target_evidence_at_each_fill_survives_later_revision_and_rechecks_corrections(ledger):
+    clock, _, sid = setup_strategy(ledger)
+    call = client(ledger, sid)
+    start = clock.at
+    args = dict(strategy_id=sid, kind="decision", decisions=[decision()], request_id="target")
+    ref = call("strategy_activity_add", args)["decisions"][0]["decision_id"]
+    order = dict(strategy_id=sid, security=SYMBOL, side="buy", terms=dict(
+        valid_from=start, valid_until=END, quantity_min=60, quantity_max=60),
+        reason="part", decision_id=ref, decision_revision=1)
+    trades = []
+    for i in range(2):
+        plan = call("instruction_submit", dict(order, request_id=f"order-{i}"))
+        trades.append(ledger.record_trade(sid, SYMBOL, "buy", 60, "4", clock.advance(), instruction_id=plan["id"]))
+
+    def summary(since=start):
+        with ledger.store.transaction() as tx:
+            return research.summary(tx, sid, timestamp(since), ledger.now())
+
+    # A later change can share the effective timestamp with the last receipt.
+    call("strategy_activity_add", dict(args, request_id="later", decisions=[
+        decision(decision_id=ref, expected_revision=1, target_quantity=120)]))
+    view = summary()
+    item, = view["executions"]
+    assert [f["quantity_over_target"] for f in item["fills"]] == [0, 20]
+    assert item["target_quantity"] == 120 and item["remaining_quantity"] == 0
+    assert item["quantity_over_target"] == 20 and view["totals"]["decision_overruns"] == 1
+    changed = clock.advance()
+    assert summary(changed)["totals"]["decision_overruns"] == 0
+
+    ledger.edit_trade(trades[1]["id"], {"quantity": 40}, correction_reason="verified")
+    assert summary()["totals"]["decision_overruns"] == 0
+    # The later increase now applies to the next fill and the cumulative total.
+    plan = call("instruction_submit", dict(order, request_id="new", decision_revision=2))
+    ledger.record_trade(sid, SYMBOL, "buy", 20, "4", clock.advance(), instruction_id=plan["id"])
+    item, = summary(changed)["executions"]
+    assert item["fills"][-1]["target_revision"] == 2
+    assert item["fills"][-1]["quantity_over_target"] == 0
+    assert [f["cumulative_quantity"] for f in item["fills"]] == [60, 100, 120]
+
+
+def test_target_coverage_distinguishes_missing_and_late(ledger):
+    clock, _, sid = setup_strategy(ledger)
+    call = client(ledger, sid)
+    start = clock.at
+    no_target = decision()
+    no_target.pop("target_quantity")
+    args = dict(strategy_id=sid, kind="decision", decisions=[decision(), no_target], request_id="original")
+    refs = call("strategy_activity_add", args)["decisions"]
+    fills = [ledger.record_trade(sid, SYMBOL, "buy", 100, "4", clock.advance()) for _ in range(3)]
+    clock.advance()
+    late = call("strategy_activity_add", dict(args, request_id="late", occurred_at=start, decisions=[decision()]))
+    for i, (trade, ref) in enumerate(zip(fills, refs + late["decisions"], strict=True)):
+        call("decision_link", dict(strategy_id=sid, decision_id=ref["decision_id"], decision_revision=1,
+                                   trade_id=trade["id"], reason="confirmed", request_id=f"link-{i}"))
+    with ledger.store.transaction() as tx:
+        view = research.summary(tx, sid, timestamp(start), ledger.now())
+    assert view["target_coverage"] == dict(assessed=[fills[0]["id"]], missing_target=[fills[1]["id"]],
+                                            invalid_decision=[fills[2]["id"]], needs_review=[])
+    assert [e["quantity_over_target"] for e in view["executions"]] == [0, None, None]
+
+
+def test_effective_user_response_shared_by_research_and_advisor(user_flow, ledger):
+    clock, sid, owner, advisor = user_flow
+    hire(user_flow)
+    by = advisor.principal.name
+    start = clock.at
+    advisor.call("advisory_check", check(sid))
+    key = dict(intent_id=1, revision=1)
+    first = dict(key, decision="accept", valid_until="2026-11-02T09:30:02+08:00")
+    confirm(owner, clock, preview(owner, sid, "respond", first, by), 2)
+    within = clock.advance()
+    expired = clock.advance()
+    clock.advance()
+    confirm(owner, clock, preview(owner, sid, "respond", dict(key, decision="withdraw"), by), 3)
+    withdrawn = clock.advance()
+    clock.advance()
+    confirm(owner, clock, preview(owner, sid, "respond", dict(key, decision="accept"), by), 4)
+    for i, when in enumerate([within, expired, withdrawn, clock.advance()], 10):
+        trade = ledger.record_trade(sid, "SH.600000", "buy", 10, "10", when)
+        confirm(owner, clock, preview(owner, sid, "link", dict(key, trade_id=trade["id"]), by), i)
+    period = advisor.call("performance_period", dict(strategy_id=sid, start=start, as_of=clock.at))
+    fills = period["research"]["executions"][0]["fills"]
+    assert [f["revision"] for f in fills] == [1, 1, 1, 3]
+    assert [f["target_status"] for f in fills] == ["missing_target", "invalid_decision",
+                                                     "invalid_decision", "missing_target"]
+    for section in (period["advisory"]["trades"], fills):
+        assert [f["prior_decision"] for f in section] == [True, True, False, True]
+        assert [f["outside_validity"] for f in section] == [False, True, False, False]
+        assert section[2]["prior_response"] == "withdraw" and section[2]["prior_acceptance_id"]
+
+
+def test_confirmed_adoption_pins_observed_deadline_and_verification(user_flow, ledger):
+    clock, sid, owner, advisor = user_flow
+    hire(user_flow)
+    by = advisor.principal.name
+
+    def record(op, **note):
+        return advisor.call("hypothesis_record", dict(strategy_id=sid, request_id=op, operation=op, record=note))
+
+    claim = record("create", thesis="improving", condition="below 40", event="release", due_at=END)
+    hid = claim["hypothesis_id"]
+    observed = clock.advance()
+    record("observe", hypothesis_id=hid, expected_revision=1, inputs=[observation(observed)])
+    clock.advance()
+    record("verify", hypothesis_id=hid, expected_revision=2, result="missed", reason="too slow",
+           inputs=[observation(observed)])
+    clock.advance()
+    record("track", hypothesis_id=hid, expected_revision=3, tracking="paused", reason="archived")
+    advisor.call("advisory_check", check(sid))
+
+    def propose(version):
+        adoption = dict(hypotheses=[dict(hypothesis_id=hid, revision=version)])
+        data = dict(intent_id=1, revision=1, decision="accept", adoption=adoption)
+        return preview(owner, sid, "respond", data, by)
+
+    assert "too slow" not in proposal_text(propose(1)["ticket"], "A")
+    proposal = propose(3)
+    pinned, = proposal["ticket"]["facts"]["research"]["hypotheses"]
+    assert pinned["due_at"] == timestamp(observed) and pinned["original_due_at"] == timestamp(END)
+    assert pinned["result"] == "missed" and pinned["tracking"] == "tracking"
+    assert pinned["verification"]["inputs"][0]["value"] == 43
+    text = proposal_text(proposal["ticket"], "B")
+    assert "未达到" in text and "too slow" in text and "09:30:01" in text
+    later = proposal_text(propose(4)["ticket"], "C")
+    assert "暂停跟踪" in later and "too slow" in later
+    confirm(owner, clock, proposal, 2)
+    stored = advisor.call("decision_query", dict(strategy_id=sid))["items"][0]["payload"]
+    assert stored["hypotheses"] == [pinned]
+
+
+def test_only_pre_registered_criteria_count_toward_outcomes(ledger):
+    clock, _, sid = setup_strategy(ledger)
+    call = client(ledger, sid)
+    start = clock.at
+    due = "2026-11-02T09:30:02+08:00"
+    notes = [dict(), dict(event="release", condition=" "), dict(condition="below 45"), dict(invalidation="over 45")]
+    claims = [call("hypothesis_record", dict(strategy_id=sid, request_id=f"claim-{i}", operation="create",
+                                             record=dict(thesis="improving", due_at=due, **note)))
+              for i, note in enumerate(notes)]
+    clock.advance(3)
+    for i, claim in enumerate(claims):
+        record = dict(hypothesis_id=claim["hypothesis_id"], expected_revision=1, result="met", reason="43",
+                      inputs=[observation(start if i == 2 else due)])
+        call("hypothesis_record", dict(strategy_id=sid, request_id=f"verify-{i}", operation="verify", record=record))
+    with ledger.store.transaction() as tx:
+        view = research.summary(tx, sid, timestamp(start), ledger.now())
+    assert [r["criteria_status"] for r in view["hypotheses"]] == ["missing", "missing", "retrospective", "prior"]
+    assert all(r["result"] == "met" for r in view["hypotheses"])
+    assert view["totals"]["met"] == 1 and view["totals"]["unscored_hypotheses"] == 3

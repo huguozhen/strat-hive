@@ -18,3 +18,5 @@
 `performance_period` 读出材料，传原样 `window` 和 `expected_signature` 给 `review_save`。复查冲突时先重读。更正须新请求号、最新 `previous_id` 和 `content.correction_reason`。跟进项放 `content.followups`，每项用稳定 id、question、owner、condition，完成附 state=done、result、evidence。修订历史不自动重发。
 
 按原始凭据逐行登记 `asset_adjustment_record`，回单引用必须唯一，金额和变化数量均为正数。分红以登记日持仓归属、收付日入账。补税引用原分红。送转拆合按真实增减量办理。错误回单依权限用 `asset_adjustment_void` 保留作废记录。无法重放时用 `issue_record` 留凭据，不得模拟成交调平。用 `issue_query` 查待核，核清后用 `issue_resolve` 附证据解除。本人未聘助理时，可协助本人通过受信入口管理假设和非交易决定。
+
+考核约定不得填综合权重。只有 Remote 已启用 `assessment` 且分项有完整证据时才可引用达标结果。约定变化查 `assessment.segments`，盘中切换无估值时保留整期事实。核实目标覆盖和已登记履约任务范围，未知不计作达标或违规。旧仓估值冲突或交接价格失效时核对凭据，不能用原收盘价调平。

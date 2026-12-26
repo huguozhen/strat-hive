@@ -51,13 +51,12 @@ def _instant(value):
     return datetime.fromisoformat(value).astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S") if value else "—"
 
 
-def _checks(saved):
+def _check_table(checks):
     labels = {"min_return": "最低收益率", "min_excess_pp": "最低超额 / 百分点",
               "max_drawdown": "最大跌幅", "max_position_weight": "单券仓位上限",
               "max_deviations": "指令偏离笔数上限", "max_decision_overruns": "决策超量次数上限",
               "max_missing_evidence": "缺证次数上限", "min_service_rate": "最低履约率"}
     states = {"unknown": "待核", "met": "达标", "missed": "未达标"}
-    checks = saved["assessment"]["checks"]
     if not checks:
         return "<p>本期没有可直接适用的考核指标。</p>"
     rows = []
@@ -66,6 +65,29 @@ def _checks(saved):
         rows.append(f'<tr><td>{labels[key]}</td><td>{number(check["limit"])}</td>'
                     f'<td>{number(check["observed"])}</td><td>{states[check["status"]]}</td></tr>')
     return "<table><tr><th>指标</th><th>约定</th><th>实际</th><th>结论</th></tr>" + "".join(rows) + "</table>"
+
+
+def _checks(saved):
+    assessment = saved["assessment"]
+    labels = {"provisional": "有待核事实或估值缺口", "descriptive": "仅列事实，未启用正式考核",
+              "partial_cycle": "考核期只覆盖部分存续时间", "outside_cycle": "与约定周期不一致",
+              "missing_change_valuation": "切换时没有可靠估值", "changed": "考核约定已变更，分段列示"}
+    def result(segment):
+        note = labels.get(segment.get("coverage"))
+        samples = segment.get("samples", {})
+        detail = f"<p>{note}</p>" if note else ""
+        if samples.get("trades"):
+            targets = samples["targets"]
+            detail += (f'<p>可核目标 {targets["assessed"]}/{samples["trades"]} 笔 · 缺目标 {targets["missing_target"]} 笔'
+                       f' · 未关联 {targets["unlinked"]} 笔 · 决策无效 {targets["invalid_decision"]} 笔'
+                       f' · 关联待核 {targets["needs_review"]} 笔</p>')
+        return detail + _check_table(segment["checks"])
+
+    if not assessment.get("segments"):
+        return result(assessment)
+    return "".join(f'<h3>约定第 {part["revision"]} 版</h3><small>{_instant(part["start"])} 至 '
+                   f'{_instant(part["end"])} · 净盈亏 {amount(part["profit"])} 元</small>{result(part)}'
+                   for part in assessment["segments"])
 
 
 def render(row):
@@ -112,6 +134,8 @@ summary{{cursor:pointer}}@media print{{section,article{{break-inside:avoid}}}}</
 <section><h2>决策与执行</h2>首次处置 {counts['first_decisions']} 次 · 实成 {saved['execution']['trade_count']} 笔
  · 指令偏离 {len(saved['execution']['deviations'])} 笔 · 决策超量 {counts['decision_overruns']} 次
  · 缺证 {counts['missing_evidence']} 项 · 到期未核验 {counts['due']} 项
+ · 完成待复核 {len(saved["execution"].get("completion_needs_review", []))} 笔
+ · 未纳入事前验证样本 {counts.get("unscored_hypotheses", 0)} 项
 <p>{text(row['content'].get('conclusion') or row['content'].get('observation') or '')}</p></section>
 {tasks}<details><summary>每日明细</summary><table><tr><th>交易日</th><th>期末资产</th><th>净盈亏</th>
 <th>收益率</th></tr>{table}</table></details>

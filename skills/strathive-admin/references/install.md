@@ -84,6 +84,8 @@ strathive remote service enable
 strathive remote service status
 ```
 
+`remote serve` 和 `remote service register` 默认启用 `--performance-stage archive`。该阶段留存日档，暂不生成和投递新版期间报告。切换顺序与原有订阅恢复见[升级说明](upgrade.md#单策略账本升级从格式-10001001-升至-1002)。用 `strathive remote status` 核实实际阶段。
+
 没有图形登录的服务机需要 `loginctl enable-linger "$USER"`，用户服务才能开机运行。命令提示需要授权时，请用户执行。
 
 只用外部投资经理、不用 OpenClaw 时，到此为止。为每条策略签发单策略凭证即可，见 [服务、授权与账本维护](service.md)。

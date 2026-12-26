@@ -74,6 +74,7 @@ def _quotes(app, date, symbols, accepted):
 def _metadata(app, tx, account, projection, sessions, known_at):
     """Only project the strategy's own status, method and trust. Keep account evidence separate."""
     result = defaultdict(dict)
+    trust_at = app._trust_reader(tx, account, cutoff(max(sessions)), known_at)
     for sid, strategy in projection.strategies.items():
         states = tx.range("strategy_state_event", "effective_at", None, cutoff(max(sessions)), strategy_id=sid)
         versions = tx.range("strategy_version_event", "effective_at", None, cutoff(max(sessions)), strategy_id=sid)
@@ -82,7 +83,7 @@ def _metadata(app, tx, account, projection, sessions, known_at):
             right = cutoff(day)
             if strategy["started_at"] > right or (strategy["closed_at"] and strategy["closed_at"] <= left):
                 continue
-            trust, _ = app._trust(tx, account, right, known_at=known_at, strategy_id=sid)
+            trust, _ = trust_at(right, strategy_id=sid)
             reasons = [name for name in ("pending_facts", "different", "pending_issues") if trust.get(name)]
             history = [r for r in states if r["effective_at"] <= right]
             timeline = [r for r in versions if r["effective_at"] <= right]
@@ -141,6 +142,12 @@ def _strategy(projection, sid, day, previous, meta):
     reasons = list(meta["reasons"])
     if missing:
         reasons.append("missing_price")
+    if starts and any("conflicting_price" in (lot["mark"] or {}) for lot in lots.values()):
+        reasons.append("opening_price_conflict")
+        meta = dict(meta, provisional=True)
+    if ((starts and source["opening_invalidated"]) or (closing and closing.get("invalidated_prices"))
+            or any(f.get("invalidated_prices") for f in flows)):
+        reasons.append("invalidated_carried_close")
     if gains["return_reason"]:
         reasons.append(gains["return_reason"])
     return dict(strategy_id=sid, date=day, previous_date=previous, cutoff=right,
@@ -190,12 +197,23 @@ def prepare(app, account_id, sessions, *, expected_generation=None, correction=N
         projection = Projection(tx, account, marks)
         metadata = _metadata(app, tx, account, projection, sessions, known_at)
         heads = tx.find("close_head", account_id=account_id, date=sorted(marks))
-        # A later close may already have frozen this price as its opening boundary.
-        heads += tx.find("close_head", account_id=account_id, previous_date=sorted(marks))
         previous = {b["date"]: b for b in tx.find("close_batch", id=[h["batch_id"] for h in heads])}
-    accepted = {day: row["prices"] for day, row in previous.items()}
-    for row in previous.values():
-        accepted.setdefault(row["previous_date"], row["account"]["opening_prices"])
+        accepted = {day: dict(row["prices"]) for day, row in previous.items()}
+        # A correction can move an entire holding away from a date and back.
+        # Recover the latest accepted price per symbol, even across empty revisions.
+        lookup = [d for d, point in projection.points.items()
+                  if point["lots"].keys() - accepted.get(d, {}).keys()]
+        if lookup:
+            for row in reversed(tx.find("close_batch", account_id=account_id, date=lookup)):
+                for symbol, mark in row["prices"].items():
+                    accepted.setdefault(row["date"], {}).setdefault(symbol, mark)
+            # Reverse backfills may have published just the following opening.
+            opening_dates = [d for d in lookup if d not in previous and
+                             projection.points[d]["lots"].keys() - accepted.get(d, {}).keys()]
+            if opening_dates:
+                for row in reversed(tx.find("close_batch", account_id=account_id, previous_date=opening_dates)):
+                    for symbol, mark in row["account"]["opening_prices"].items():
+                        accepted.setdefault(row["previous_date"], {}).setdefault(symbol, mark)
     if correction:
         day, symbol, mark, revision = correction
         require(day in previous and previous[day]["revision"] == revision, "close changed", "revision_conflict")
@@ -251,6 +269,18 @@ def retain_calendar(tx, ident, sessions):
         changes = sorted(set(prior).symmetric_difference(sessions))
         if changes and changes[0] <= prior[-1]:
             tx.invalidate_closes(ident, cutoff(changes[0]))
+            # A retired session has no new close to publish. Unselect it without
+            # deleting immutable revisions. Later sessions now need a new opening.
+            removed = sorted(set(prior) - set(sessions))
+            for head in tx.find("close_head", account_id=ident, date=removed):
+                tx.remove("close_head", head["id"])
+            # If the calendar is corrected again, resume the old revision chain
+            # and ensure the worker revisits it even before first_scheduled.
+            added = sorted(set(sessions) - set(prior))
+            restored = {r["date"]: r for r in tx.find("close_batch", account_id=ident, date=added)}
+            for day, row in restored.items():
+                tx.add("close_head", account_id=ident, date=day, cutoff=row["cutoff"], batch_id=row["id"],
+                       previous_date=row["previous_date"], dirty=1, missing=0, attempt=0)
     if state:
         tx.update("close_generation", ident, sessions=sessions)
     else:
@@ -269,7 +299,13 @@ def publish(app, tx, plan, *, reason, origin="reconstructed"):
         day = batch["date"]
         heads = tx.find("close_head", account_id=ident, date=day)
         old = tx.get("close_batch", heads[0]["batch_id"]) if heads else None
-        prior = old["strategy_rows"] if old else {}
+        prior = dict(old["strategy_rows"]) if old else {}
+        if old:
+            # A calendar revision can move the final day of a strategy away and back.
+            restored = [sid for sid in batch["rows"] if str(sid) not in prior]
+            if restored:
+                for historical in tx.find("strategy_close", date=day, strategy_id=restored):
+                    prior[str(historical["strategy_id"])] = historical["id"]
         kind = "recalculated" if old else origin
         keys = {str(sid): _persist(tx, prior.get(str(sid)), day, record, plan["known_at"], kind)
                 for sid, record in batch["rows"].items()}

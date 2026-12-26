@@ -64,3 +64,7 @@
 `hypothesis_record` 按需登记独立研究，明确判据、失效条件和最迟复查时间 `due_at`。用 `hypothesis_query` 查到期项，空仓仍复查。本人要采纳时在受信确认单明确展示并绑定指定版本。仅确认交易不代表采用研究。可用无交易的 `decision` 动作记录本人维持、暂缓或放弃。暂停策略不发起新计划或新决定。
 
 `advisor_schedule` 的 due 返回 `period_result`，其中 `assets.period`、`assets.since_start`、`research`、`outstanding` 分别对应期间、累计、研究及跨期未完项。finish 可带 followups，每项有稳定 id、question、owner、condition，完成附 state=done、result、evidence。只用当前任务的原窗口、签名和任职身份。receipt 区分静默、未入队与未知。得到用户明确授权后，retry 可恢复有效且确认从未入队的首次投递或明确失败的消息。过期、未知、已送达和已被替代的稿件不重发。
+
+先检查 `period_result.blocked`。待核期不提交正式稿，处理后重读 `due`。首次决定和后续修订都可能触发变化通知，包含本人明确放弃但未成交的情况。Remote 运行阶段未开放期间报告或投递时，告知管家核对阶段，不绕过排程另行发送。
+
+用 `{"op":"pending"}` 查看本任职尚在时限内的在途报告，再按编号查 `receipt`。重复执行已成功的 `finish` 只读投递状态。仅当本人在指定群明确要求且所有授权仍有效时，方可通过受信 `retry` 恢复未入队的首次投递、明确失败或 `awaiting_confirmation` 的旧队列。发前核验失败 `review_unverified` 可重新核验。发送后状态未知不得重发，禁止用新请求号重建旧稿。

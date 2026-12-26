@@ -6,10 +6,11 @@ from strathive.core import advisory_review, ownership, research_history
 from strathive.core.instructions import STATUS
 from strathive.core.liquidation import exit_mark
 from strathive.core.replay import snapshot_at
+from strathive.core.review_format import PERIOD_VERSION, is_period
 from strathive.core.rules import require, timestamp
 
 from . import archive
-from .assessment import attribution, close, digest, evaluate, local_day, segments, subject_at
+from .assessment import PerformanceStage, attribution, close, digest, evaluate, local_day, segments, subject_at
 
 
 def window(now, start=None, as_of=None, start_date=None, end_date=None, series="default", mode="close"):
@@ -33,7 +34,7 @@ def empty_assets(reason):
 def _point(tx, strategy, instant):
     """Exact current facts at a boundary. No network, extrapolation or forward price."""
     sid = strategy["id"]
-    state = snapshot_at(tx, strategy["account_id"], instant)["strategies"][str(sid)]
+    state = snapshot_at(tx, strategy["account_id"], instant, include_legacy_flows=True)["strategies"][str(sid)]
     if state.get("closing"):
         return state["closing"]["ending_value"], state, "return"
     if not state["positions"]:
@@ -61,7 +62,7 @@ def _exact(tx, strategy, start, end):
         return empty_assets("outside_lifetime")
     from_start = left == strategy["started_at"]
     if from_start:
-        state = snapshot_at(tx, strategy["account_id"], left)["strategies"][str(strategy["id"])]
+        state = snapshot_at(tx, strategy["account_id"], left, include_legacy_flows=True)["strategies"][str(strategy["id"])]
         first, a = state["initial_capital"], "start"
     else:
         first, _, a = _point(tx, strategy, left)
@@ -105,11 +106,8 @@ def _matches(row, scope):
 def earlier_items(tx, sid, scope):
     """A later result supersedes earlier item states without editing old reports."""
     states = {}
-    for row in tx.range("strategy_review", "as_of", None, scope["start"], strategy_id=sid):
-        window = row["snapshot"].get("window", {})
-        if row["as_of"] >= scope["start"] or window.get("series") != scope["series"]:
-            continue
-        for item in row["snapshot"]["items"]:
+    for items in tx.prior_review_items(sid, scope["series"], scope["start"]):
+        for item in items:
             states[item["id"]] = item
     return [v for v in states.values() if v["state"] == "open"]
 
@@ -145,7 +143,7 @@ def _history(tx, sid, start, end):
     return result
 
 
-def _execution_context(tx, sid, start, end, execution):
+def _execution_context(app, tx, sid, start, end, execution, views):
     """Keep dates of receipt, instruction completion and effective fills on their own axes."""
     plans = tx.range("instruction", "created_at", None, end, strategy_id=sid)
     ids = [p["id"] for p in plans]
@@ -162,8 +160,23 @@ def _execution_context(tx, sid, start, end, execution):
         else:
             when, status = current[key]["terms"]["valid_until"], "expired"
         if start <= when <= end:
-            terminal.append(dict(instruction_id=key, at=when, status=status, created_at=plan["created_at"]))
+            if status == "completed" and key not in views:
+                views[key] = app._instruction_view(tx, plan, end)
+            terminal.append(dict(instruction_id=key, at=when, status=status, created_at=plan["created_at"],
+                                 completion_needs_review=views.get(key, {}).get("completion_needs_review", False)))
     execution["entered_terminal"] = terminal
+    # Historical terminal events survive correction. Only verified outcomes count in the rate.
+    pending = [v for v in views.values() if v["completion_needs_review"]]
+    execution["completion_needs_review"] = [
+        dict(instruction_id=v["id"], filled_quantity=v["filled_quantity"],
+             shortfall=v["completion_target"] - v["filled_quantity"]) for v in pending]
+    uncertain = sum(v["created_at"] >= start for v in pending)
+    execution["reported_completed_count"] = execution["completed_count"]
+    execution["reported_completion_denominator"] = execution["completion_denominator"]
+    execution["completed_count"] -= uncertain
+    execution["completion_denominator"] -= uncertain
+    n = execution["completion_denominator"]
+    execution["completion_rate"] = format(Decimal(execution["completed_count"]) / n, ".8f") if n else None
     execution["created_count"] = sum(execution["instruction_counts"].values())
 
     # The receiving week can refer back to an earlier transaction without counting its cash twice.
@@ -178,25 +191,38 @@ def _execution_context(tx, sid, start, end, execution):
     return {r["id"]: r["details"].get("recorded_at") for r in receipts}
 
 
-def analysis(app, tx, strategy, scope):
+def analysis(app, tx, strategy, scope, *, formal=None):
     """Compute only from committed inputs. Do not bind the signature to read time or account revision."""
     sid = strategy["id"]
     start, end = scope["start"], scope["as_of"]
     known = app.now()
     assets = _asset_window(tx, strategy, scope)
     trades = app._trade_list(tx, strategy_id=sid, start=start, end=end)
-    execution = app._execution_summary(tx, sid, end, start, trades=trades)
-    recorded = _execution_context(tx, sid, start, end, execution)
+    views = {}
+    execution = app._execution_summary(tx, sid, end, start, trades=trades, plan_views=views)
+    recorded = _execution_context(app, tx, sid, start, end, execution, views)
     research_view = research_history.summary(tx, sid, start, end)
     # Ledger trust is assessed independently of the last valuation worker run.
     cutoff = assets.get("ending_at") or end
-    trust_flags = []
+    flags = {}
     if strategy["account_id"]:
         account = tx.get("account", strategy["account_id"])
-        trust, _ = app._trust(tx, account, cutoff, known_at=known, strategy_id=sid)
-        trust_flags = [k for k in ("pending_issues", "pending_facts", "different") if trust.get(k)]
-    assessment = evaluate(tx, sid, start, end, assets, research_view, execution, not trust_flags,
-                          by_date=bool(scope["start_date"]))
+        read_trust = app._trust_reader(tx, account, max(cutoff, end), known)
+        for instant in dict.fromkeys((cutoff, end)):
+            trust, _ = read_trust(instant, strategy_id=sid)
+            flags[instant] = [k for k in ("pending_issues", "pending_facts", "different") if trust.get(k)]
+    trust_flags = sorted(set(flags.get(cutoff, []) + flags.get(end, [])))
+    if execution["completion_needs_review"]:
+        trust_flags.append("completion_needs_review")
+    if "invalidated_carried_close" in assets["reasons"]:
+        trust_flags.append("invalidated_carried_close")
+    coverage = research_view["target_coverage"]
+    fill_ids = {trade["id"] for trade in trades}
+    coverage["unlinked"] = sorted(fill_ids.difference(*coverage.values()))
+    if formal is None:
+        formal = app.performance_stage == PerformanceStage.ASSESSMENT
+    assessment = evaluate(tx, strategy, start, end, assets, research_view, dict(execution, fills=trades), not trust_flags,
+                          by_date=bool(scope["start_date"]), formal=formal)
     timeline = _history(tx, sid, min(start, assets.get("opening_at") or start), end)
     roles = assessment["roles"]
     decisions = research_view["decisions"] + research_view["earlier_decisions"]
@@ -215,9 +241,10 @@ def analysis(app, tx, strategy, scope):
         for r in trades]
     prior = earlier_items(tx, sid, scope)
     material = dict(assets=assets, execution=execution, research=research_view, assessment=assessment, history=timeline,
-                    outstanding=prior, trust_flags=trust_flags)
-    if ownership.decision_owner(tx, sid) == "user":
-        facts = advisory_review.review(app, tx, sid, start, end)
+                    outstanding=prior, trust_flags=trust_flags,
+                    trust_by_cutoff=dict(assets=flags.get(cutoff, []), behavior=flags.get(end, [])))
+    if ownership.decision_owner(tx, sid, as_of=end) == "user":
+        facts = advisory_review.review(app, tx, sid, start, end, trades=trades, include_signature=False)
         material["advisory"] = {k: v for k, v in facts.items() if k not in {"signature", "known_at"}}
     since = assets.get("since_start", {})
     performance = dict(since, as_of=assets.get("ending_at"), status=assets["status"])
@@ -234,8 +261,8 @@ def analysis(app, tx, strategy, scope):
         managers=segments(assets, roles.get("manager", []), "subject"),
         methods=segments(assets, timeline["methods"], "version_id"))
     signatures = {k: digest(v) for k, v in material.items()}
-    return dict(format_version=2, strategy_id=sid, window=scope, known_at=known, **material,
-                signature=digest([2, sid, scope, signatures]), sections=signatures,
+    return dict(format_version=PERIOD_VERSION, strategy_id=sid, window=scope, known_at=known, **material,
+                signature=digest([PERIOD_VERSION, sid, scope, signatures]), sections=signatures,
                 blocked=bool(trust_flags or assets["status"] in {"stale", "provisional"}))
 
 
@@ -253,9 +280,14 @@ def save(app, tx, sid, scope, expected, previous_id, content, *, advisory=False,
     result["items"] = _items(content, result["outstanding"], previous)
     if previous:
         result["changed_sections"] = changes(previous["snapshot"], result)
+    if advisory:
+        require("advisory" in result, "review predates user ownership", "forbidden")
     if advisory and "delivery" in content:
+        require(not result["blocked"], "resolve pending issues before scheduled save", "revision_conflict")
         facts = result["advisory"]
-        changed = bool(content.get("needs_attention") or facts["activities"] or facts["trades"])
+        totals = result["research"]["totals"]
+        changed = bool(content.get("needs_attention") or facts["activities"] or facts["trades"]
+                       or totals["first_decisions"] or totals["revisions"])
         result["notify"] = content["delivery"] == "notify" or (content["delivery"] == "changes" and changed)
     return tx.add("strategy_review", strategy_id=sid, kind=kind, created_at=app.now(), as_of=scope["as_of"],
                   signature=expected, previous_id=previous_id, content=content, snapshot=result)
@@ -265,13 +297,20 @@ def changes(old, new):
     return sorted(k for k, value in new["sections"].items() if old["sections"].get(k) != value)
 
 
-def status(app, tx, row):
+def status(app, tx, row, *, cache=None):
     snap = row["snapshot"]
     strategy = tx.get("strategy", row["strategy_id"])
-    if snap.get("format_version") != 2:
-        return dict(row, stale=row["signature"] != app._report_signature(tx, strategy, row["as_of"]))
-    updated = analysis(app, tx, strategy, snap["window"])
+    superseded = tx.has_revision(row["strategy_id"], row["id"])
+    if not is_period(snap):
+        return dict(row, stale=superseded or row["signature"] != app._report_signature(tx, strategy, row["as_of"]))
+    # A later rollout change alone never promotes an old descriptive report to a formal one.
+    formal = snap["assessment"].get("formal", True)
+    key = (row["strategy_id"], digest(snap["window"]), formal)
+    updated = cache.get(key) if cache is not None else None
+    if updated is None:
+        updated = analysis(app, tx, strategy, snap["window"], formal=formal)
+        if cache is not None:
+            cache[key] = {k: updated[k] for k in ("signature", "sections", "blocked")}
     changed = changes(snap, updated)
-    superseded = bool(tx.find("strategy_review", strategy_id=row["strategy_id"], previous_id=row["id"]))
     return dict(row, changed_sections=changed, superseded=superseded, blocked=updated["blocked"],
                 stale=bool(superseded or updated["blocked"] or row["signature"] != updated["signature"]))

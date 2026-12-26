@@ -84,7 +84,7 @@ def test_mandates_benchmark_and_outcome(weekly, ledger):
     clock, aid, sid, run, advance = weekly
     spec = dict(market="SH", code="SH.000300", kind="price", source="paper", currency="CNY", calendar="CN")
     policy = run("assessment_record", terms=dict(min_return="0.01", max_drawdown="0.05", min_excess_pp="0",
-                 benchmark=spec, weights={"min_return": 60, "max_drawdown": 40}),
+                 benchmark=spec),
                  expected_revision=0, request_id="set", confirmation="user request")
     assert code(lambda: run("assessment_record", terms={}, expected_revision=0, request_id="set2",
                             confirmation="amendment")) == "revision_conflict"
@@ -107,7 +107,8 @@ def test_mandates_benchmark_and_outcome(weekly, ledger):
     facts = result["assessment"]
     assert facts["evaluated_manager"] == "manager A"
     assert facts["checks"]["min_excess_pp"]["status"] == "met"
-    assert facts["weighted_score"] == 100 and facts["service"]["met"] == 1
+    assert "weighted_score" not in facts and facts["service"]["met"] == 1
+    assert facts["checks"]["min_return"]["status"] == facts["checks"]["max_drawdown"]["status"] == "met"
     old = save(run, result, "old")
     run("benchmark_record", session=D2, point="1040", assessment_id=policy["id"], source="paper",
         reason="corrected release", expected_revision=1, request_id="point-corrected")

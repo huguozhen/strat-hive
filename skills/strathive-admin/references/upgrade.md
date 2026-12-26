@@ -268,11 +268,15 @@ strathive remote service enable
 
 单策略账本沿用原有令牌。先按下文协作升级清单核实在途确认、任务、投递和挂单。停写后对现有的 hosting.db、desk.db、owner.db、watch.db 分别做 SQLite 一致备份，保留插件和角色文件，在禁用上游和外发的隔离副本上演练升级、中断恢复及原报告回读。验证资产、认领、任职和回执一致。历史档案回填单独按账户预览，不能混进结构升级。Remote 启动后日终任务可能立即产生首笔新写入。
 
+**分阶段启用投资记录。** 在隔离副本验证旧仓、日终归档、历史调资、交接重放、手工订正和原报告。逐账户及策略对照现金、数量、成本、边界估值和原回执。保留原有监听、来源网段和主机参数，注册服务时明确带上 `--performance-stage`。默认 `archive` 只新增日档和记录能力。核账后用 `review` 开放期间复盘，模拟中断和重复请求验证通过后用 `delivery` 恢复授权订阅。约定与覆盖率核实后用 `assessment` 开启正式分项评价。阶段变更按原维护窗口重载服务，运行 `strathive remote status` 核对 `performance_stage`。
+
+**升级前核对助理排程。** 记录仍有效的订阅、上次出队状态及未送达的报告编号。安排停送窗口，防止旧排程在仅归档阶段继续提交。恢复后按任职用 `advisor_schedule` 的 `pending`、`receipt` 核对仍在有效期内的队列。旧版有效待送稿需本人受信 `retry` 逐项确认，旧请求号冲突时查原稿，禁止换号补发。不得自动补投结果未知、已失效、已到期或按约静默的任务。
+
 1. 盘点：记录已装版本、`strathive db inspect --summary` 的结果，以及 `strathive-bridge check` 的结果。
 2. 经用户同意，停止协调进程和业务服务：`systemctl --user stop strathive-bridge`，`strathive remote service disable`。
 3. 备份账本：`strathive db backup --file "$W/backup/ledger-before.sqlite3"`。备份 `~/.config/strathive-bridge` 时保持目录权限 700。
 4. 按[安装指南](install.md)第 2 步下载、校验，请用户用 `sudo apt install` 安装新版。停写期间使用新版执行 `strathive db init`，核对 revision 为 1002。格式 1000 和 1001 会在原文件旁另存 migration_backup 后升级，保留这个备份。
-5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload`。保持 Bridge 停止，避免安装时锁冲突。
+5. 重新生成服务单元并启动：`strathive remote service register` 使用原监听参数及本次选定的运行阶段，然后 `strathive remote service enable`；`strathive-bridge register-service --config ~/.config/strathive-bridge/config.json`，再执行 `systemctl --user daemon-reload`。保持 Bridge 停止，避免安装时锁冲突。
 6. 已装的 Skill 不会自动更新。执行 `strathive-bridge install --config ~/.config/strathive-bridge/config.json --dry-run`，把变更展示给用户，确认后去掉 `--dry-run` 执行。从 0.5.0 或 0.5.1 升级时，这一步还会补上 `agents.ownership` 和群绑定的飞书账号，经理群在协调进程下一轮同步时修正。已托管的经理在下一轮同步时恢复完整能力，StratHive 原先替它们建的检查和汇报任务会被删除。请提醒用户：需要定时检查或汇报的，直接告诉对应经理自己安排。
 7. 核对 agents.entries.instruction 的 model、runtime、identity。若旧版清掉了设置，检查预演的 desk_backup 路径和字段，确认属于同一工作区且确需恢复，再给第 6 步命令加 `--restore-desk --dry-run` 预览。确认后仅去掉 `--dry-run` 执行。恢复只补缺失字段。没有合适备份时请用户核定模型并手动配置。先执行 `openclaw gateway restart` 加载新插件，再执行 `systemctl --user enable --now strathive-bridge`，待经理工作区同步后，实测中台对话和经理自建会话，核对当天 market_calendar 的来源和覆盖；数据不足请报告未知。
 8. 用 `strathive db inspect --summary` 与第 1 步的结果比对资产和策略，执行 `strathive-bridge check`，按安装指南第 5 步输出验收报告。

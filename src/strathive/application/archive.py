@@ -58,26 +58,35 @@ def days(tx, strategy_id, start, end):
     return window_dates(tx, strategy_id, start, end)[0]
 
 
+def revision_status(current_id, row_id, dirty):
+    """Reading a fixed revision must not imply that it is valid for new calculations."""
+    current = current_id == row_id
+    return dict(stale=not current or bool(dirty), is_current=current,
+                pending_recalculation=bool(dirty) and current,
+                superseded=not current and current_id is not None, withdrawn=current_id is None)
+
+
 def history(tx, sid, start, end, revision=None):
     dates(start, end)
     strategy = tx.get("strategy", sid)
+    heads = tx.range("close_head", "date", start, end, account_id=strategy["account_id"])
+    batches = tx.find("close_batch", id=[h["batch_id"] for h in heads])
+    by_date = {b["date"]: b["strategy_rows"].get(str(sid)) for b in batches}
+    dirty = {h["date"] for h in heads if h["dirty"]}
     if revision is not None:
         require(start == end, "specify one date for a historical revision")
         rows = tx.find("strategy_close", strategy_id=sid, date=start, revision=revision)
         require(rows, "close revision not found", "not_found")
-        return [_read(rows[0], False)]
-    if not strategy["account_id"]:
-        return []
-    heads = tx.range("close_head", "date", start, end, account_id=strategy["account_id"])
-    batches = tx.find("close_batch", id=[h["batch_id"] for h in heads])
-    ids = [b["strategy_rows"][str(sid)] for b in batches if str(sid) in b["strategy_rows"]]
-    rows = {r["date"]: r for r in tx.find("strategy_close", id=ids, strategy_id=sid)}
-    return [_read(rows[h["date"]], bool(h["dirty"])) for h in heads if h["date"] in rows]
+    else:
+        ids = [i for i in by_date.values() if i is not None]
+        rows = tx.range("strategy_close", "date", start, end, id=ids, strategy_id=sid)
+    return [_read(r, by_date.get(r["date"]), r["date"] in dirty) for r in rows]
 
 
-def _read(row, stale):
-    result = dict(row["record"], revision=row["revision"], stale=stale, signature=row["signature"],
-                  known_at=row["known_at"], origin=row["origin"], lineage=row["lineage"])
+def _read(row, current_id, dirty):
+    result = dict(row["record"], revision=row["revision"], signature=row["signature"],
+                  known_at=row["known_at"], origin=row["origin"], lineage=row["lineage"],
+                  **revision_status(current_id, row["id"], dirty))
     for pos in result["positions"]:
         for cycle in pos["cycles"]:
             cycle["cycle_revision"] = row["id"]
@@ -212,6 +221,26 @@ def _positions(rows):
     return items
 
 
+def coverage(tx, strategy_id, start_date, end_date, rows):
+    """Share expected dates and missing-boundary semantics across period and cycle queries."""
+    expected, problem = window_dates(tx, strategy_id, cutoff(start_date), cutoff(end_date))
+    observed = [r["date"] for r in rows]
+    found = set(observed)
+    missing = [d for d in expected if d not in found]
+    gaps = [problem] if problem else []
+    if not problem and expected != observed:
+        gaps.append("incomplete_session_coverage")
+    if expected and expected[0] not in found:
+        gaps.append("missing_start")
+    if expected and expected[-1] not in found:
+        gaps.append("missing_end")
+    if any(b["previous_date"] != a["date"] for a, b in zip(rows, rows[1:])):
+        gaps.append("missing_archive_day")
+    if any(a["ending_value"] != b["opening_value"] for a, b in zip(rows, rows[1:])):
+        gaps.append("inconsistent_boundary")
+    return gaps, missing
+
+
 def period(tx, strategy_id, start_date, end_date):
     """Calculate an interval using one consistent set of published strategy revisions."""
     rows = history(tx, strategy_id, start_date, end_date)
@@ -223,18 +252,7 @@ def period(tx, strategy_id, start_date, end_date):
     if not rows:
         return dict(result, reasons=["no_completed_close"])
     first, last = rows[0], rows[-1]
-    expected, problem = window_dates(tx, strategy_id, cutoff(start_date), cutoff(end_date))
-    gaps = [problem] if problem else []
-    if not problem and expected != [r["date"] for r in rows]:
-        gaps.append("incomplete_session_coverage")
-    if first["date"] != start_date and not first["starts_strategy"]:
-        gaps.append("missing_start")
-    if last["date"] != end_date and not last["ends_strategy"]:
-        gaps.append("missing_end")
-    if any(b["previous_date"] != a["date"] for a, b in zip(rows, rows[1:])):
-        gaps.append("missing_archive_day")
-    if any(a["ending_value"] != b["opening_value"] for a, b in zip(rows, rows[1:])):
-        gaps.append("inconsistent_boundary")
+    gaps, _ = coverage(tx, strategy_id, start_date, end_date, rows)
     if any(r["stale"] for r in rows):
         return dict(result, status="stale", reasons=["pending_recalculation"])
     if gaps:

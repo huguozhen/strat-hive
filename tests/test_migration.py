@@ -7,6 +7,7 @@ import pytest
 from alembic import command
 from sqlalchemy import MetaData, Table
 
+from strathive.application import archive, close_job
 from strathive.bootstrap import build
 from strathive.adapters.convert import convert
 from strathive.core.rules import LedgerError
@@ -15,7 +16,8 @@ from test_ledger import CUTOFF
 from legacy_fixture import old_holdings
 
 
-def test_legacy_funding_and_open_ended_run_migrate(tmp_path):
+@pytest.mark.parametrize("day", ["2026-11-02", "2026-11-03"])
+def test_legacy_funding_and_open_ended_run_migrate(tmp_path, monkeypatch, day):
     ledger, store = build(tmp_path / "ledger.db")
     store.migrations.set_main_option("script_location", str(Path(__file__).parent / "legacy"))
     opened = "2026-11-01T01:00:00.000000+00:00"
@@ -38,7 +40,7 @@ def test_legacy_funding_and_open_ended_run_migrate(tmp_path):
         insert("run", id=7, strategy_id=1, pool_id=2, name="旧运行", status="ended")
         insert("ledger_event", id=8, account_id=1, pool_id=2, effective_at="2026-11-02T01:00:00.000000+00:00",
                kind="allocate", amount=50_000)
-        insert("ledger_event", id=9, account_id=1, pool_id=3, effective_at="2026-11-02T01:00:00.000000+00:00",
+        insert("ledger_event", id=9, account_id=1, pool_id=3, effective_at=day+"T01:00:00.000000+00:00",
                kind="allocate", amount=10_000)
 
     with store.engine.begin() as connection:
@@ -65,6 +67,17 @@ def test_legacy_funding_and_open_ended_run_migrate(tmp_path):
     assert ledger.strategies(8)["current"]["cash"] == "100.00"
     assert ledger.accounts(1)["current"]["unallocated_cash"] == "400.00"
     assert ledger.accounts(1)["commission_rate"] == ledger.accounts(1)["etf_commission_rate"] == "0.0003"
+    # The legacy movement is visible to F008 but must not change the frozen migration comparison.
+    monkeypatch.setattr(ledger.data, "calendar", lambda _: ["2026-10-30", "2026-11-02", "2026-11-03"])
+    close_job.run(ledger, 1, "2026-11-02", "2026-11-03")
+    with store.transaction() as tx:
+        period = archive.period(tx, 8, "2026-11-02", "2026-11-03")
+        assert period["period"]["net_cash_flow"] == "100.00"
+        if day == "2026-11-03":
+            assert period["period"]["profit"] == "0.00"
+            assert period["period"]["return_reason"] == "missing_cash_flow_valuation"
+        assert period["period"]["return_rate"] is None
+        assert period["since_start"]["return_rate"] is None
     ledger.close_strategy(7, "2026-11-03T09:00")
     assert ledger.accounts(1)["current"]["unallocated_cash"] == "900.00"
     with store.engine.connect() as connection:
@@ -72,7 +85,7 @@ def test_legacy_funding_and_open_ended_run_migrate(tmp_path):
 
 
 @pytest.mark.parametrize("revision", ["0003", "0004", "0005"])
-def test_existing_positions_versions_and_receipts_survive_upgrade(tmp_path, revision):
+def test_existing_positions_versions_and_receipts_survive_upgrade(tmp_path, revision, monkeypatch):
     ledger, store = build(tmp_path / "uniform.db")
     original, positions, allocations = old_holdings(store, revision)
     target = tmp_path / "converted.db"
@@ -94,6 +107,16 @@ def test_existing_positions_versions_and_receipts_survive_upgrade(tmp_path, revi
     assert values[0]["price"] == "10"
     if revision == "0005":
         assert values[0]["source"]["provider"] == "old-price"
+    monkeypatch.setattr(ledger.data, "calendar", lambda _: ["2026-10-30", "2026-11-02"])
+    monkeypatch.setattr(ledger.data, "close_prices", lambda *_: dict(prices={}))
+    close_job.run(ledger, 1, "2026-11-02", "2026-11-02")
+    with store.transaction() as tx:
+        day, = archive.history(tx, 1, "2026-11-02", "2026-11-02")
+        assert day["opening_value"] == "1000.00" and day["ending_value"] is None
+        mark = day["positions"][0]["opening"]["mark"]
+        assert mark["price"] == "10"
+        if revision == "0005":
+            assert mark["provider"] == "old-price"
     with pytest.raises(LedgerError, match="request ID"):
         ledger.open_account("原账户", "1000", "0.0003", CUTOFF, positions, allocations,
                                request_id="old-opening")

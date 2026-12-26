@@ -97,13 +97,15 @@ class CloseWorker(_PeriodicWorker):
                 targets = sorted(set(due[-1:] + due[:3] + repairs[:2]))
                 if targets:
                     todo = {d: sessions[d] for d in targets}
-                    plan = close_job.prepare(self.app, ident, todo, stop=self._stop)
+                    plan = close_job.prepare(self.app, ident, todo, stop=self._stop,
+                                             expected_generation=state["generation"])
                     if self._stop.is_set():
                         return
                     with self.app.store.transaction(write=True) as tx:
                         close_job.publish(self.app, tx, plan, reason="scheduled close", origin="scheduled")
                 if not self._stop.is_set():
-                    self._failure(ident, "calendar_gap" if day_of(now) > max(sessions) else None)
+                    uncovered = any(head["dirty"] and day not in sessions for day, head in heads.items())
+                    self._failure(ident, "calendar_gap" if uncovered or day_of(now) > max(sessions) else None)
             except LedgerError as error:
                 self._failure(ident, error.code)
                 log.warning("close scan account=%s error=%s", ident, error.code)

@@ -6,9 +6,9 @@ import json
 from .rules import require
 
 
-def recoverable_write(store, operation_id, operation, request_id, context=None, **inputs):
+def recoverable_write(store, operation_id, operation, request_id, context=None, *, defer_write=False, **inputs):
     """相同请求返回原提交结果，失败事务不会留下回执。"""
-    with store.transaction(write=True) as tx:
+    with store.transaction(write=True, deferred=defer_write) as tx:
         if request_id is None:
             return operation(tx, **inputs, **(context or {}))
 

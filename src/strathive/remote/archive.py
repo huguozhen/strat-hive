@@ -8,7 +8,8 @@ from .schemas import Amount, Day
 
 
 def _basis(records):
-    return [[r["date"], r["revision"], r["stale"]] for r in records]
+    return [[r["date"], r["revision"], r["is_current"], r["pending_recalculation"], r["withdrawn"]]
+            for r in records]
 
 
 class ArchiveTools:
@@ -30,15 +31,16 @@ class ArchiveTools:
         with self.app.store.transaction() as tx:
             self.principal.strategy(tx, strategy_id)
             rows = archive.history(tx, strategy_id, start_date, end_date)
+            gaps, missing = archive.coverage(tx, strategy_id, start_date, end_date, rows)
         require(not any(r["stale"] for r in rows), "pending recalculation", "revision_conflict")
-        require(all(a["date"] == b["previous_date"] for a, b in zip(rows, rows[1:])),
-                "missing intermediate close", "ledger_conflict")
-        groups = [g for g in archive.cycles(rows) if (not symbol or symbol == g["symbol"])
+        # Do not present a shorter window as if it covered the requested period.
+        groups = [] if gaps else [g for g in archive.cycles(rows) if (not symbol or symbol == g["symbol"])
                   and (not cycle_id or cycle_id == g["id"])
                   and status in ("all", "closed" if g["ending_at"] else "open")]
         scope = ["cycles", strategy_id, start_date, end_date, symbol, cycle_id, status]
-        result = _page(self, groups, scope, _basis(rows), limit, cursor)
-        return dict(result, covered_dates=[r["date"] for r in rows],
+        result = _page(self, groups, scope, [_basis(rows), gaps, missing], limit, cursor)
+        return dict(result, covered_dates=[r["date"] for r in rows], missing_dates=missing, reasons=gaps,
+                    coverage="partial" if gaps else "complete" if rows else "unavailable",
                     lineage=[item for r in rows for item in r["lineage"] if not symbol or item["symbol"] == symbol])
 
     def account_history(self, account_id: int, start_date: Day, end_date: Day, revision: int | None = None,
@@ -56,11 +58,13 @@ class ArchiveTools:
                 require(rows, "close revision not found", "not_found")
             else:
                 rows = tx.find("close_batch", id=[h["batch_id"] for h in heads])
-        dirty = {h["batch_id"] for h in heads if h["dirty"]}
+        current = {h["date"]: h["batch_id"] for h in heads}
+        dirty = {h["date"] for h in heads if h["dirty"]}
         result = []
         for row in sorted(rows, key=lambda r: r["date"]):
             row.pop("strategy_rows")
-            result.append(dict(row, stale=row["id"] in dirty))
+            result.append(dict(row, **archive.revision_status(current.get(row["date"]), row["id"],
+                                                               row["date"] in dirty)))
         page = _page(self, result, ["account", account_id, start_date, end_date, revision], _basis(result), limit, cursor)
         return dict(page, worker={k: state[0][k] for k in ("failure", "checked_at", "first_scheduled")} if state else None)
 

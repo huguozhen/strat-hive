@@ -3,8 +3,8 @@ from bisect import bisect_right
 from collections import defaultdict
 from decimal import Decimal, ROUND_FLOOR, localcontext
 
-from .replay import snapshot_at
-from .rules import money_text, position_values, require, timestamp, to_cents
+from .replay import cycle_id as _cycle, snapshot_at
+from .rules import LedgerError, decimal, money_text, position_values, require, timestamp, to_cents
 
 
 def cutoff(day):
@@ -26,10 +26,6 @@ def _lots(balance):
     return {symbol: dict(quantity=p.quantity, book_cost=format(p.basis, "f"),
                          unit_cost=format(p.basis / p.quantity, ".8f"))
             for symbol, p in balance.positions.items()}
-
-
-def _cycle(sid, symbol, start):
-    return f"{sid}/{symbol}/{start}"
 
 
 class Projection:
@@ -81,9 +77,17 @@ class Projection:
     def _opening(self, strategies):
         grouped = defaultdict(dict)
         for row in self.openings:
-            mark = row["valuation_meta"]
-            if row["valuation_price"] is not None and not mark:
-                mark = {"price": row["valuation_price"], "source": "opening"}
+            # Older rows kept the amount in a dedicated column and only provenance
+            # in metadata. Never infer a missing amount from provenance alone.
+            price, meta = row["valuation_price"], row["valuation_meta"] or {"source": "opening"}
+            mark = {**meta, "price": price} if price is not None else None
+            if mark and meta.get("price") is not None:
+                try:
+                    conflict = decimal(meta["price"], "quoted price") != Decimal(price)
+                except LedgerError:
+                    conflict = True
+                if conflict:
+                    mark["conflicting_price"] = meta["price"]
             grouped[row["strategy_id"]][row["symbol"]] = dict(quantity=row["quantity"], mark=mark,
                                                                position_date=row["position_date"])
         for sid, lots in grouped.items():
@@ -149,6 +153,7 @@ class Projection:
                 positions = {s: dict(**lot, cycle_id=self.owner[sid, s]) for s, lot in _lots(assets.balance).items()}
                 items[sid] = dict(cash=assets.balance.cash, lots=positions, initial_cash=assets.initial_cash,
                                   initial_capital=assets.snapshot()["initial_capital"], flows=list(assets.flows),
+                                  opening_invalidated=assets.opening_invalidated,
                                   closing=assets.closing)
             self.points[day] = dict(cash=balance.cash, lots=_lots(balance), free=unallocated.cash,
                                     items=items, cycles={k: dict(v) for k, v in self.cycles.items()})

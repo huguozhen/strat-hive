@@ -7,6 +7,7 @@ import json
 
 from strathive.core.liquidation import exit_mark
 from strathive.core.replay import snapshot_at
+from strathive.core.review_format import is_period
 from strathive.core.requests import recoverable_write
 from strathive.core.rules import SHANGHAI, LedgerError, money, money_text, require, timestamp
 
@@ -179,17 +180,19 @@ class ReportUseCases:
     def strategy_performance(self, strategy_id, *, as_of=None, offline=False):
         return self._performance(strategy_id, as_of, offline)[0]
 
-    def _execution_summary(self, tx, strategy_id, at, start=None, *, trades=None):
+    def _execution_summary(self, tx, strategy_id, at, start=None, *, trades=None, plan_views=None):
         if trades is None:
             trades = self._trade_list(tx, strategy_id=strategy_id, start=start, end=at)
-        instructions = [self._instruction_view(tx, row, at) for row in tx.find("instruction", strategy_id=strategy_id)
-                        if (start is None or start <= row["created_at"]) and row["created_at"] <= at]
+        instructions = [self._instruction_view(tx, row, at) for row in
+                        tx.range("instruction", "created_at", start, at, strategy_id=strategy_id)]
         trade_ids = {row["id"] for row in trades}
         plans = {row["id"]: row for row in instructions}
         for trade in trades:
             plan_id = trade.get("instruction_id")
             if plan_id is not None and plan_id not in plans:
                 plans[plan_id] = self._instruction_view(tx, tx.get("instruction", plan_id), at)
+        if plan_views is not None:
+            plan_views.update(plans)
         counts = {}
         for row in instructions:
             counts[row["status"]] = counts.get(row["status"], 0) + 1
@@ -222,7 +225,7 @@ class ReportUseCases:
         require(self._report_signature(tx, strategy, at) == signature, "strategy changed during review; retry", "busy")
         require(previous_id is None or tx.get("strategy_review", previous_id)["strategy_id"] == strategy_id,
                 "previous review belongs to a different strategy")
-        require(previous_id is None or tx.get("strategy_review", previous_id)["snapshot"].get("format_version") != 2,
+        require(previous_id is None or not is_period(tx.get("strategy_review", previous_id)["snapshot"]),
                 "use the original period window to revise a period report")
         start = (content or {}).get("start")
         execution = self._execution_summary(tx, strategy_id, at, start=timestamp(start) if start is not None else None)
@@ -238,7 +241,8 @@ class ReportUseCases:
                 require(strategy_id is None or strategy_id == row["strategy_id"], "foreign review", "forbidden")
                 return status(self, tx, row)
             filters = {"strategy_id": strategy_id} if strategy_id is not None else {}
-            return [status(self, tx, row) for row in tx.find("strategy_review", **filters)]
+            cache = {}
+            return [status(self, tx, row, cache=cache) for row in tx.find("strategy_review", **filters)]
 
     def assess_strategy(self, strategy_id, as_of=None, *, offline=False):
         result = super().assess_strategy(strategy_id, as_of)

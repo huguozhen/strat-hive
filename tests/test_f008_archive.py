@@ -313,3 +313,168 @@ def test_first_known_session_does_not_absorb_prior_history(book, monkeypatch):
         close_job.run(app, aid, D2, D2)
     with app.store.transaction() as tx:
         assert archive.history(tx, sid, D2, D2) == []
+
+
+def test_posted_split_invalidates_handoff_and_subsequent_funding(book, monkeypatch):
+    app, aid, sid, prices = book
+    prices.update({D1: "12", D2: "6"})
+    app.record_trade(sid, ETF, "buy", 100, "10", FIRST)
+    target = app.create_strategy("Successor")["id"]
+    handoff = app.close_strategy(sid, D2+"T09:00:00", target, "1000")
+    assert handoff["successor"]["initial_capital"] == "2200.00"
+    app.clock = lambda: datetime.fromisoformat(D2+"T09:10:00+08:00")
+    monkeypatch.setattr(app.data, "quotes", lambda *a, **kw: dict(prices={}))
+    flow = app.strategy_cash_flow(target, "allocate", "100", "more", 2)["flow"]
+    assert flow["value_before"] == "2200.00"
+    app.clock = lambda: datetime.fromisoformat(D2+"T16:00:00+08:00")
+    close_job.run(app, aid, D1, D2)
+    app.record_adjustment(sid, "split", D2+"T08:30:00", "broker", "split", handoff["revision"],
+                          security=ETF, record_date=D1, entitled_quantity=100, changed_quantity=100)
+    current = app.accounts(aid)["current"]
+    original, receiver = current["strategies"][str(sid)], current["strategies"][str(target)]
+    assert original["closing"]["unpriced"] == receiver["opening_unpriced"] == [ETF]
+    assert original["closing"]["ending_value"] is receiver["initial_capital"] is None
+    assert receiver["cash_flows"][0]["value_before"] is None
+    assert receiver["opening_invalidated"] == receiver["cash_flows"][0]["invalidated_prices"] == [ETF]
+    assert app.strategies(target)["incoming_valuations"] == [{}]
+    assert app.pending_valuations() == []
+    assert app.boundary_plan(target)["flow_prices"] == app.boundary_plan(target)["prices"] == {}
+    assert current["cash"] == "18995.00" and current["positions"][0]["quantity"] == 200
+    close_job.run(app, aid, D1, D2)
+    with app.store.transaction() as tx:
+        for strategy in (sid, target):
+            day = archive.period(tx, strategy, D2, D2)
+            assert day["status"] == "partial" and day["period"]["profit"] is None
+            assert day["period"]["return_rate"] is None and "missing_price" in day["reasons"]
+            assert "invalidated_carried_close" in day["reasons"]
+    for strategy in (sid, target):
+        manager = Business(app, agent("strategy_read", strategies=[strategy]), KEY)
+        view = manager.call("performance_period", dict(strategy_id=strategy, start_date=D2, end_date=D2))
+        assert view["blocked"] and "invalidated_carried_close" in view["trust_flags"]
+
+
+def test_archive_keeps_accepted_quote_when_correction_temporarily_removes_holding(book):
+    app, aid, sid, prices = book
+    prices[D1] = "12"
+    fill = app.record_trade(sid, ETF, "buy", 100, "10", FIRST)
+    close_job.run(app, aid, D1, D2)
+    steward = Business(app, agent("account_read", "account_write", accounts=[aid]), KEY).call
+    patch = dict(account_id=aid, session_date=D1, symbol=ETF, price="11", source="verified",
+                 reason="explicit correction", expected_revision=1, request_id="manual")
+    steward("archive_correct", patch)
+    for instant in (SECOND, FIRST):
+        app.edit_trade(fill["id"], {"effective_at": instant}, correction_reason="broker time")
+        close_job.run(app, aid, D1, D2)
+    with app.store.transaction() as tx:
+        day, = archive.history(tx, sid, D1, D1)
+        assert day["revision"] == 4 and day["profit"] == "95.00"
+        assert day["positions"][0]["ending"]["mark"]["source"] == "manual"
+        assert archive.history(tx, sid, D2, D2)[0]["opening_value"] == day["ending_value"]
+    assert not any(b["changed"] for b in close_job.run(app, aid, D1, D2)["published"])
+    steward("archive_correct", dict(patch, price="11.5", expected_revision=4, request_id="updated"))
+    with app.store.transaction() as tx:
+        assert archive.history(tx, sid, D1, D1)[0]["profit"] == "145.00"
+
+
+def test_withdrawn_calendar_session_preserves_audit_and_recomputes_neighbors(book, monkeypatch):
+    app, aid, sid, _ = book
+    app.record_trade(sid, ETF, "buy", 100, "10", SECOND)
+    close_job.run(app, aid, D1, D4)
+    worker = CloseWorker(app)
+    sessions = ["2026-10-30", D1, D3, D4, "2026-11-06"]
+    monkeypatch.setattr(app.data, "calendar", lambda _: sessions)
+    worker.run_once()
+    with app.store.transaction() as tx:
+        assert [r["date"] for r in archive.history(tx, sid, D1, D4)] == [D1, D3, D4]
+        old, = archive.history(tx, sid, D2, D2, revision=1)
+        assert old["withdrawn"] and old["stale"] and not old["is_current"]
+        assert archive.period(tx, sid, D1, D4)["status"] == "complete"
+        next_day, = archive.history(tx, sid, D3, D3)
+        assert next_day["previous_date"] == D1 and next_day["profit"] == "75.00"
+    sessions.insert(2, D2)
+    worker.run_once()
+    with app.store.transaction() as tx:
+        assert archive.period(tx, sid, D1, D4)["status"] == "complete"
+        assert archive.history(tx, sid, D2, D2)[0]["is_current"]
+        assert archive.history(tx, sid, D3, D3)[0]["previous_date"] == D2
+
+
+def test_archive_revision_queries_distinguish_pending_and_superseded(book):
+    app, aid, sid, _ = book
+    fill = app.record_trade(sid, ETF, "buy", 100, "10", FIRST)
+    close_job.run(app, aid, D1, D1)
+    read = Business(app, agent("account_read", "strategy_read", accounts=[aid], strategies=[sid]), KEY).call
+    queries = [("account_history", dict(account_id=aid, start_date=D1, end_date=D1)),
+               ("position_history", dict(strategy_id=sid, start_date=D1, end_date=D1))]
+    app.edit_trade(fill["id"], {"price": "10.10"}, correction_reason="ticket")
+    for tool, query in queries:
+        pending = read(tool, query)["items"][0]
+        assert pending == read(tool, dict(query, revision=1))["items"][0]
+        assert pending["pending_recalculation"] and pending["stale"] and pending["is_current"]
+    close_job.run(app, aid, D1, D1)
+    for tool, query in queries:
+        old = read(tool, dict(query, revision=1))["items"][0]
+        assert old["stale"] and old["superseded"] and not old["pending_recalculation"] and not old["is_current"]
+        assert not read(tool, query)["items"][0]["stale"]
+
+
+def test_cycles_do_not_infer_period_profits_across_missing_edges(book):
+    app, aid, sid, _ = book
+    app.record_trade(sid, ETF, "buy", 100, "10", FIRST)
+    close_job.run(app, aid, D1, D1)
+    close_job.run(app, aid, D3, D3)
+    read = Business(app, agent("strategy_read", strategies=[sid]), KEY).call
+    for first, last in ((D1, D2), (D2, D3), (D1, D3)):
+        output = read("position_cycles", dict(strategy_id=sid, start_date=first, end_date=last))
+        assert output["coverage"] == "partial" and output["missing_dates"] == [D2]
+        assert output["items"] == [] and "incomplete_session_coverage" in output["reasons"]
+
+
+def test_archive_rechecks_one_broker_snapshot_once_per_batch(book, monkeypatch):
+    app, aid, sid, _ = book
+    other = app.create_strategy("other")["id"]
+    app.start_strategy(other, aid, "2000", FIRST)
+    app.record_reconciliation(aid, "20000", [], snapshot_at=D1+"T15:00:00", source="broker")
+    app.record_trade(sid, ETF, "buy", 100, "10", SECOND)
+    from strathive.core import monitoring
+    calls = []
+    real = monitoring.snapshot_at
+
+    def counted(*args, **kwargs):
+        calls.append(args[2])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(monitoring, "snapshot_at", counted)
+    close_job.run(app, aid, D1, D4)
+    assert len(calls) == 1
+
+
+def test_handoff_warns_of_already_known_invalidated_close(book):
+    app, aid, sid, _ = book
+    app.record_trade(sid, ETF, "buy", 100, "10", FIRST)
+    app.record_adjustment(sid, "split", D2+"T08:30:00", "broker", "split", 2,
+                          security=ETF, record_date=D1, entitled_quantity=100, changed_quantity=100)
+    target = app.create_strategy("Successor")["id"]
+    handoff = app.close_strategy(sid, D2+"T09:00:00", target)
+    assert handoff["valuation_warning"]["reason"] == "invalidated_carried_close"
+    assert app.pending_valuations() == []
+
+
+def test_missing_or_contradictory_opening_metadata_never_fabricates_basis(book):
+    from test_ledger import holdings
+    app, _, _, _ = book
+    opened = app.open_account("another", "1000", "0.0003", CUTOFF, holdings())
+    aid, sid = opened["id"], opened["carryover_strategy_id"]
+    for price in (None, "10"):
+        with app.store.transaction(write=True) as tx:
+            lot, = tx.find("opening_position", strategy_id=sid)
+            tx.update("opening_position", lot["id"], valuation_price=price,
+                      valuation_meta={"provider": "legacy", "price": "99"})
+        close_job.run(app, aid, D1, D1)
+        with app.store.transaction() as tx:
+            day, = archive.history(tx, sid, D1, D1)
+            if price is None:
+                assert day["opening_value"] is None and day["return_rate"] is None
+            else:
+                assert day["opening_value"] == "1000.00"
+                assert day["provisional"] and "opening_price_conflict" in day["reasons"]

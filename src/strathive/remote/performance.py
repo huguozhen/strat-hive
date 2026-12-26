@@ -5,6 +5,7 @@ from pydantic import Field, with_config
 
 from strathive.application import archive, assessment, periods
 from strathive.core.rules import decimal, require, timestamp
+from strathive.core.review_format import is_period
 from .research import can_research
 from .schemas import Amount, Day, STRICT, Time
 
@@ -31,7 +32,6 @@ class Terms(TypedDict, total=False):
     max_decision_overruns: int
     max_missing_evidence: int
     min_service_rate: Amount
-    weights: dict[str, int]
     discipline: str
     followup: str
 
@@ -45,10 +45,6 @@ def _check_terms(terms):
             require(decimal(terms[k], k) <= 1, f"{k} must be at most one")
     for k in ("max_deviations", "max_decision_overruns", "max_missing_evidence"):
         require(terms.get(k, 0) >= 0, f"{k} cannot be negative")
-    if "weights" in terms:
-        weights = terms["weights"]
-        require(all(k in terms and k.startswith(("min_", "max_")) and v > 0 for k, v in weights.items())
-                and sum(weights.values()) == 100, "weight only defined metrics, totaling 100")
 
 
 def _next_revision(rows, expected):
@@ -158,6 +154,7 @@ class PerformanceTools:
                            start_date: Day | None = None, end_date: Day | None = None, series: str = "default",
                            mode: Literal["close", "exact"] = "close"):
         """读取已归档的期间、累计、归因、判断与考核。选首末交易日，或传 start 和 as_of。保存报告时原样回传 window 和 signature。"""
+        self.app.performance_stage.require_reviews()
         scope = periods.window(self.app.now(), start, as_of, start_date, end_date, series, mode)
         with self.app.store.transaction() as tx:
             strategy = self.principal.strategy(tx, strategy_id)
@@ -168,6 +165,10 @@ class PerformanceTools:
                      *, advisory=False, kind="review"):
         require(can_research(self.principal, strategy_id), "private strategy scope required", "forbidden")
         strategy = self._strategy(strategy_id)
+        self.app.performance_stage.require_reviews()
+        scheduled = advisory and "delivery" in content
+        if scheduled and content["delivery"] != "silent":
+            require(self.app.performance_stage.delivery_enabled, "scheduled delivery disabled", "unavailable")
         require(scope and scope.get("start") and scope.get("as_of"), "use the returned review window")
         dates = scope.get("start_date"), scope.get("end_date")
         times = (None, None) if any(dates) else (scope["start"], scope["as_of"])
@@ -175,15 +176,21 @@ class PerformanceTools:
         require(clean == scope, "changed window")
         args = dict(strategy_id=strategy_id, scope=scope, content=content, previous_id=previous_id,
                     expected_signature=expected_signature, advisory=advisory, kind=kind)
+        # A recovered receipt must never look like an authorization for a new send.
+        first_save = False
         def apply(app, tx):
+            nonlocal first_save
             self._research_scope(tx, strategy_id)
+            first_save = True
             return periods.save(app, tx, strategy_id, scope, expected_signature, previous_id, content,
                                 advisory=advisory, kind=kind)
         result = self._write("period.save", request_id, args, apply, catalog=False)
-        return self._review_view(strategy, result)
+        view = self._review_view(strategy, result)
+        return dict(view, first_save=first_save) if scheduled else view
 
     def performance_compare(self, strategy_ids: list[int], start_date: Day, end_date: Day):
         """仅按共同且完整的收盘区间比较。返回实际覆盖、排除原因、基准与风险，不生成账户收益。"""
+        self.app.performance_stage.require_reviews()
         require(1 <= len(strategy_ids) <= 30 and len(set(strategy_ids)) == len(strategy_ids),
                 "select up to thirty distinct strategies")
         scope = periods.window(self.app.now(), start_date=start_date, end_date=end_date)
@@ -240,6 +247,6 @@ class PerformanceTools:
         with self.app.store.transaction() as tx:
             self._research_scope(tx, strategy_id)
             rows = tx.find("strategy_review", strategy_id=strategy_id, id=review_id)
-            require(rows and rows[0]["snapshot"].get("format_version") == 2, "period review not found", "not_found")
+            require(rows and is_period(rows[0]["snapshot"]), "period review not found", "not_found")
             row = periods.status(self.app, tx, rows[0])
             return dict(review_id=review_id, stale=row["stale"], mime_type="text/html", html=render(row))

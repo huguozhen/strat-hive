@@ -20,7 +20,7 @@ from strathive.core.rules import LedgerError, require
 from strathive.core.archive_change import WATCH, invalidate
 
 from .inspect import compatible
-from .schema import instructions, instruments, metadata, opening, trades
+from .schema import instructions, instruments, metadata, opening, reviews, trades
 
 
 class Transaction:
@@ -49,6 +49,27 @@ class Transaction:
             query = query.where(when <= end)
         rows = self.connection.execute(query.order_by(when, *table.primary_key)).mappings()
         return [dict(row) for row in rows]
+
+    def prior_review_items(self, sid, series, before):
+        """Only read follow-ups in the same series, never deserialize past holdings or research."""
+        r = reviews.c
+        query = select(r.snapshot["items"]).where(
+            r.strategy_id == sid, r.as_of < before,
+            r.snapshot["window"]["series"].as_string() == series,
+        ).order_by(r.as_of, r.id)
+        return self.connection.execute(query).scalars()
+
+    def review_page(self, sid, before_id, limit):
+        r = reviews.c
+        query = select(reviews).where(r.strategy_id == sid)
+        if before_id is not None:
+            query = query.where(r.id < before_id)
+        result = self.connection.execute(query.order_by(r.id.desc()).limit(limit)).mappings()
+        return [dict(row) for row in result]
+
+    def has_revision(self, sid, review_id):
+        query = select(reviews.c.id).where(reviews.c.strategy_id == sid, reviews.c.previous_id == review_id)
+        return self.connection.scalar(select(query.exists()))
 
     def get(self, entity, identifier):
         column, = metadata.tables[entity].primary_key.columns
@@ -136,13 +157,18 @@ class SQLiteStore:
         connection.commit()
 
     @contextmanager
-    def transaction(self, *, write=False):
+    def transaction(self, *, write=False, deferred=False):
+        """Deferred saves acquire the WAL write lock only at INSERT.
+
+        If a writer committed after the read snapshot, SQLite rejects the upgrade
+        (BUSY_SNAPSHOT). The whole operation, including the receipt, must retry.
+        """
         require(self.path.is_file(), "initialize the ledger with db init", "not_initialized")
         self.check_sqlite()
         try:
             with self.lock(), self.engine.connect() as connection:
                 self.configure(connection)
-                connection.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
+                connection.exec_driver_sql("BEGIN IMMEDIATE" if write and not deferred else "BEGIN")
                 require(MigrationContext.configure(connection).get_current_revision() == self.head,
                         "check db inspect first; use db init for version 1000 or 1001, convert-strategies for 0007", "migration_required")
                 yield Transaction(connection)

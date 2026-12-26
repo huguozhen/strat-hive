@@ -344,6 +344,8 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
     async def status(request: Request):
         view = {key: value for key, value in (record or {}).items() if key != "admin_secret"}
         view.update(server.activity.view(), agents_configured=len(registry.config.get("agents", {})))
+        if ledger:
+            view["performance_stage"] = app.performance_stage.value
         if market is not None:
             view["market"] = await anyio.to_thread.run_sync(market_status, market)
         if notifier is not None:

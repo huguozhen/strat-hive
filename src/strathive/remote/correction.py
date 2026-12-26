@@ -1,7 +1,7 @@
 """Scoped correction previews. Replay facts without retrieving prices or publishing archives."""
 
 from strathive.application.archive import day_of
-from strathive.core.replay import snapshot_at
+from strathive.core.replay import cycle_id, snapshot_at
 from strathive.core.rules import timestamp
 
 
@@ -62,7 +62,7 @@ def _cycle_ownership(tx, account_id, affected, symbols, earliest):
                 if origin:
                     position = holder.balance.positions.get(symbol)
                     movements[event["id"], sid, symbol] = (
-                        f"{sid}/{symbol}/{origin}", position.quantity if position else 0,
+                        cycle_id(sid, symbol, origin), position.quantity if position else 0,
                         position.basis if position else 0,
                     )
     snapshot_at(tx, account_id, observer=observe)

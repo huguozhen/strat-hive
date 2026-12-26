@@ -9,7 +9,7 @@ import re
 from . import advisory, ownership
 from .instructions import decision_evidence
 from .research_history import summary
-from .replay import cycle_at
+from .replay import cycle_at, cycle_id
 from .rules import money_text, require, timestamp, to_cents
 from .strategies import method_digest, state_at, version_at
 
@@ -123,13 +123,25 @@ def _hypotheses(tx, sid, references, symbol):
         require(number not in seen, "duplicate hypothesis")
         seen.add(number)
         history = _versions(tx, sid, "hypothesis", number)
-        require(ref["revision"] <= len(history), "unknown hypothesis revision", "revision_conflict")
+        require(0 < ref["revision"] <= len(history), "unknown hypothesis revision", "revision_conflict")
+        # Pin the requested state, including the evidence behind a result carried into a later tracking update.
+        history = history[:ref["revision"]]
+        selected = history[-1]
         claim = history[0]["payload"]
         require(not claim.get("symbols") or symbol in claim["symbols"], "hypothesis outside security scope")
-        resolved.append(dict(stance=ref.get("stance", "adopt"), hypothesis_id=number,
-                             revision=ref["revision"], thesis=claim["thesis"], condition=claim.get("condition"),
-                             invalidation=claim.get("invalidation"), scope=claim.get("scope"),
-                             due_at=history[0]["due_at"], known_at=history[ref["revision"]-1]["recorded_at"]))
+        pinned = dict(stance=ref.get("stance", "adopt"), hypothesis_id=number,
+                      revision=ref["revision"], thesis=claim["thesis"], condition=claim.get("condition"),
+                      invalidation=claim.get("invalidation"), scope=claim.get("scope"),
+                      original_due_at=history[0]["due_at"], due_at=selected["due_at"], known_at=selected["recorded_at"],
+                      tracking=selected["tracking"], result=selected["result"])
+        pinned.update({k: claim[k] for k in ("event", "symbols", "target_period", "evidence_source") if k in claim})
+        verification = next((r for r in reversed(history) if r["operation"] == "verify"), None)
+        if verification:
+            pinned["verification"] = dict(revision=verification["revision"], recorded_at=verification["recorded_at"],
+                                          reason=verification["payload"]["reason"], inputs=verification["payload"]["inputs"])
+        if selected is not verification:
+            pinned.update(reason=selected["payload"]["reason"], inputs=selected["payload"]["inputs"])
+        resolved.append(pinned)
     return resolved
 
 
@@ -249,7 +261,7 @@ def _decision(tx, strategy, source, detail, at, now, env, *, activity_id=None, i
             refs or action == "hold"):
         held = cycle_at(tx, strategy["account_id"], sid, symbol, at)
         if held:
-            payload["held_cycle_id"] = f"{sid}/{symbol}/{held}"
+            payload["held_cycle_id"] = cycle_id(sid, symbol, held)
     if fingerprint:
         payload["group_digest"] = fingerprint
     if proof:
