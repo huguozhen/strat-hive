@@ -26,12 +26,38 @@ for reference in ("inputs", "manager", "mcp"):
     file = f"references/{reference}.md"
     (internal / file).write_text((external / file).read_text())
 
+
+def data_request(managed):
+    if managed:
+        return ("按工作区 `AGENTS.md` 给出的数据中台完整 `sessionKey`，用 `sessions_send` 的 `mode=followup`、"
+                "`timeoutSeconds=90` 联系数据中台，索取受理编号。超时沿用原编号核实，勿重复开单。"
+                "没有路由时请用户转交。内部答复不等于群内投递。")
+    return ("请用户把脱敏需求单转交数据中台专群或管家，带回受理编号和交付结果。收到回执前标记待转交或待确认，"
+            "沿用原编号跟进。验收结论也由用户转达。不要把交易指令、账本活动或产品查询当作需求通道。")
+
+
+# Use the same client for acceptance checks by the publisher and the consuming roles.
+tools = Path(__file__).with_name("tools.py").read_bytes()
+guide = Path(__file__).with_name("tools.md").read_text()
+publisher = root / "skills/strathive-data-agent"
+for bundle in (external, internal, root / "skills/strathive-advisor", root / "skills/strathive-assistant", publisher):
+    (bundle / "scripts").mkdir(exist_ok=True)
+    (bundle / "references").mkdir(exist_ok=True)
+    (bundle / "scripts/tools.py").write_bytes(tools)
+    if bundle == publisher:
+        request = ("用同一消费入口核对发布范围。以需求中的公开样本实测工具或 Skill 和关键附件，"
+                   "交付时给出实际名称、参数、调用样例、结果和已知限制。向提出方索取使用端验收反馈，"
+                   "区分本机验证与对方实际收到、可用。")
+    else:
+        request = data_request(bundle != external)
+    (bundle / "references/tools.md").write_text(guide.replace("{request}", request))
+
 for bundle in (external, internal):
     managed = bundle == internal
     channel = "OpenClaw 托管" if managed else "外部平台"
     onboarding = """## 入职与沟通
 
-先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)发现能力、提需求并验收。缺少授权或工具时如实报告。
+先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)核对数据产品。按[共享工具指南](references/tools.md)发现和使用 MCP、Skill，缺口或用户指定接入交数据中台，跟进验收。
 
 """ + ("""你是长期驻留的独立经理，可按需派生临时研究助手，自己承担决策责任。OpenClaw 原生、Codex 和 Claude Code 均在本策略飞书群与用户沟通。用可直接回复的文字说明问题、选项和风险，避免 Control UI、终端交互、IDE 弹窗和本地路径。
 
@@ -65,7 +91,5 @@ for bundle in (external, internal):
         onboarding=onboarding, access=access))
     discovery = ("通过 `strathive_call` 的 tools/list 查[授权工具](mcp.md)。批量研究先读工作区 `TOOLS.md`，在根目录按其中的命令启动可信的 Python 脚本。脚本从环境读取 `STRATHIVE_URL` 和 `STRATHIVE_TOKEN`，只向该 Remote 发送 Bearer，关闭代理和重定向。禁止打印环境、复制凭证或把令牌写入文件。缺配置或授权失败时联系管家。" if managed else
                  "用 [MCP](mcp.md) 查看授权工具，批量研究、监控与导出见[脚本 HTTP](scripts.md)。")
-    request = ("""按工作区 AGENTS.md 给出的目标，用 `sessions_send` 的 `mode=followup`、`timeoutSeconds=90` 联系数据中台，索取受理编号。超时沿用原编号核实，勿重复开单。没有路由时请用户转交。内部答复不等于群内投递。""" if managed else
-               """请用户把脱敏需求单转交数据中台专群或管家，带回受理编号和交付结果。收到回执前标记待转交或待确认，沿用原编号跟进。验收结论也由用户转达。不要把交易指令、账本活动或产品查询当作需求通道。""")
     template = Path(__file__).with_name("manager-data.md").read_text()
-    (bundle / "references/data.md").write_text(template.replace("{discovery}", discovery).replace("{request}", request))
+    (bundle / "references/data.md").write_text(template.replace("{discovery}", discovery).replace("{request}", data_request(managed)))

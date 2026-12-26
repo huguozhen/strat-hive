@@ -156,7 +156,7 @@ uv run --locked python -m strathive.coordination.data_agent session
 
 plan 不建群。install 首次建私有群并绑定，后续按 `~/.config/strathive-bridge/data.group` 复用。标记为 pending 时先核实建群结果，避免重复邀请。session 在网关加载后登记群会话。核查绑定、模型认证、有效工具、允许的消息方向与网关健康。新版本 Bridge 在绑定和解除策略时更新协作路由。
 
-试用机仍运行 rc11 的 Bridge，现有策略已接入。新增或解除托管策略、重装该旧版 Bridge 后，使用以下独立入口重同步。先检查配置差异和回退点，确认已有群标记有效。无需重启账本服务。
+使用旧版 Bridge 的实例在新增或解除托管策略、重装后，可用独立入口重同步。将项目接入模块和数据中台完整 Skill 的内容放到下方 admin 目录（包括 scripts 和 references），并核对[共享工具部署](03-shared-tools.md)。先检查配置差异和回退点，确认已有群标记有效。无需重启账本服务。
 
 ```bash
 admin="$HOME/.local/share/strathive-data-agent/admin"
