@@ -26,18 +26,21 @@ class ArchiveTools:
 
     def position_cycles(self, strategy_id: int, start_date: Day, end_date: Day, symbol: str | None = None,
                         cycle_id: str | None = None, status: Literal["all", "open", "closed"] = "all",
-                        limit: int = 20, cursor: str | None = None):
-        """查区间内持有或收到后续权益的轮次。period_profit 计区间，cycle_profit 计该轮累计。"""
+                        limit: int = 20, cursor: str | None = None, view: Literal["full", "summary"] = "full"):
+        """查持仓或收到后续权益的轮次。summary 返回起止、数量、区间和累计盈亏。full 的 additions/reductions 仅统计开仓后买入、清仓前卖出的成交笔数，不能推断决策次数。"""
         with self.app.store.transaction() as tx:
             self.principal.strategy(tx, strategy_id)
             rows = archive.history(tx, strategy_id, start_date, end_date)
             gaps, missing = archive.coverage(tx, strategy_id, start_date, end_date, rows)
         require(not any(r["stale"] for r in rows), "pending recalculation", "revision_conflict")
         # Do not present a shorter window as if it covered the requested period.
-        groups = [] if gaps else [g for g in archive.cycles(rows) if (not symbol or symbol == g["symbol"])
+        groups = [] if gaps else [g for g in archive.cycles(rows, summary=view == "summary")
+                  if (not symbol or symbol == g["symbol"])
                   and (not cycle_id or cycle_id == g["id"])
                   and status in ("all", "closed" if g["ending_at"] else "open")]
         scope = ["cycles", strategy_id, start_date, end_date, symbol, cycle_id, status]
+        if view != "full":
+            scope.append(view)
         result = _page(self, groups, scope, [_basis(rows), gaps, missing], limit, cursor)
         return dict(result, covered_dates=[r["date"] for r in rows], missing_dates=missing, reasons=gaps,
                     coverage="partial" if gaps else "complete" if rows else "unavailable",

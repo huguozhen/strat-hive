@@ -281,8 +281,13 @@ def invoke(bridge, item, agent, call, fields, trusted, *, clock=None):
     if op == "due":
         view = call("performance_period", timing)
         require("advisory" in view, "review predates user ownership", "forbidden")
+        # Sign the complete draft once. Reuse its window to fetch any further detail.
+        brief = {k: view[k] for k in ("strategy_id", "window", "blocked", "trust_flags", "outstanding")}
+        brief["assets"] = {k: view["assets"].get(k) for k in ("status", "reasons", "opening_at",
+                                                               "ending_at", "period", "since_start")}
+        brief["research"] = {"due": view["research"]["due"]}
         return dict(**view["advisory"], topic=plan["topic"], known_at=view["known_at"],
-                    signature=view["signature"], period_result=view)
+                    signature=view["signature"], period_result=brief)
     require(timestamp(args.get("as_of")) == timestamp(timing["as_of"]) and args.get("signature"),
             "read the current review with due first", "revision_conflict")
     summary = args.get("conclusion") or ""

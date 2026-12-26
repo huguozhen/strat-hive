@@ -81,6 +81,15 @@ def relative_return(result, rate):
     return result
 
 
+def period_benchmark(tx, sid, policy, assets):
+    spec = policy["terms"].get("benchmark") if policy else None
+    first, last = assets.get("opening_at"), assets.get("ending_at")
+    return benchmark(tx, sid, spec,
+                     local_day(first) if first and first == close(local_day(first)) else None,
+                     local_day(last) if last and last == close(local_day(last)) else None,
+                     assets.get("period", {}).get("return_rate"))
+
+
 def services(tx, sid, start, end, tenures):
     rows = tx.range("service_observation", "due_at", start, end, strategy_id=sid)
     current = {(r["task"], r["due_at"]): r for r in rows}
@@ -135,11 +144,8 @@ def _samples(research, execution, start, end):
 def _evaluate_terms(tx, sid, policy, assets, samples, service, coverage):
     limits = policy["terms"] if policy else {}
     facts = assets.get("period", {})
-    first, last = assets.get("opening_at"), assets.get("ending_at")
     rate = facts.get("return_rate")
-    comparison = benchmark(tx, sid, limits.get("benchmark"),
-                           local_day(first) if first and first == close(local_day(first)) else None,
-                           local_day(last) if last and last == close(local_day(last)) else None, rate)
+    comparison = period_benchmark(tx, sid, policy, assets)
     checks = {}
 
     def check(name, actual, *, minimum=False, eligible=True):
@@ -153,7 +159,6 @@ def _evaluate_terms(tx, sid, policy, assets, samples, service, coverage):
         checks[name] = dict(limit=str(limit), observed=actual, status=outcome)
 
     check("min_return", rate, minimum=True)
-    check("min_net_profit", facts.get("profit"), minimum=True)
     check("min_excess_pp", comparison["excess_pp"] if comparison else None, minimum=True)
     dd = (facts.get("drawdown") or {}).get("maximum")
     check("max_drawdown", str(abs(Decimal(dd))) if dd is not None else None)
@@ -171,9 +176,6 @@ def _coverage(policy, strategy, start, end, by_date, assets, verified, formal):
     if not policy:
         return "unassigned"
     cycle = policy["terms"].get("cycle", "window")
-    if cycle == "fixed":
-        # A split agreement cannot stand for the whole pre-registered interval.
-        return "partial_cycle"
     if not matches_cycle(cycle, start, end, by_date):
         return "outside_cycle"
     # A complete archive since launch does not mean a full agreed week/month.
@@ -225,41 +227,6 @@ def _agreement_segments(tx, strategy, terms, roles, start, end, assets, research
     return results
 
 
-def _fixed_coverage(tx, strategy, policy, roles, assets, start, end, verified, formal, by_date):
-    """Verify both asset and behavior boundaries from the retained calendar, never from a live feed."""
-    terms = policy["terms"]["fixed"]
-    begin, stop = terms["start_date"], terms["end_exclusive"]
-    state = tx.find("close_generation", id=strategy["account_id"]) if strategy["account_id"] else []
-    sessions = (state[0]["sessions"] or []) if state else []
-    prior = [d for d in sessions if d < begin]
-    days = [d for d in sessions if begin <= d < stop]
-    details = dict(start_date=begin, end_exclusive=stop, required_roles=terms["required_roles"])
-    last = (datetime.fromisoformat(stop) - timedelta(days=1)).date().isoformat()
-    if not prior or sessions[-1] < last or not days:
-        return "calendar_gap", details
-    opening, ending = close(prior[-1]), close(days[-1])
-    missing = [role for role in terms["required_roles"] if len(roles.get(role, [])) != 1
-               or not subject_at(roles[role], opening)]
-    details.update(opening_at=opening, ending_at=ending, first_session=days[0],
-                   last_session=days[-1], missing_or_changed_roles=missing)
-    if not by_date or local_day(start) != days[0] or end != ending:
-        return "outside_cycle", details
-    if (policy["effective_at"] > opening or assets.get("opening_at") != opening
-            or assets.get("ending_at") != ending or [r["date"] for r in assets["daily"]] != days):
-        return "partial_cycle", details
-    if missing:
-        return "incomplete_tenure", details
-    if not verified or assets["status"] != "complete":
-        return "provisional", details
-    if terms["fees"] == "actual":
-        events = tx.range("ledger_event", "effective_at", opening, ending, strategy_id=strategy["id"], kind="trade")
-        trades = tx.find("trade", strategy_id=strategy["id"], id=[e["id"] for e in events if e["effective_at"] > opening])
-        details["unverified_fees"] = [t["id"] for t in trades if t["fees"].keys() - t["overrides"].keys()]
-        if details["unverified_fees"]:
-            return "missing_actual_fees", details
-    return ("eligible" if formal else "descriptive"), details
-
-
 def evaluate(tx, strategy, start, end, assets, research, execution, verified, *, by_date, formal):
     sid = strategy["id"]
     first = assets.get("opening_at") or start
@@ -267,19 +234,13 @@ def evaluate(tx, strategy, start, end, assets, research, execution, verified, *,
     policy = terms[0] if len(terms) == 1 and terms[0]["effective_at"] <= first else None
     service = services(tx, sid, start, end, roles.get("service", []))
     samples = _samples(research, execution, start, end)
-    fixed = None
-    if policy and policy["terms"].get("cycle") == "fixed":
-        coverage, fixed = _fixed_coverage(tx, strategy, policy, roles, assets, start, end, verified, formal, by_date)
-    else:
-        coverage = _coverage(policy, strategy, start, end, by_date, assets, verified, formal)
+    coverage = _coverage(policy, strategy, start, end, by_date, assets, verified, formal)
     parts = []
     if terms and not policy:
         coverage = "changed"
         parts = _agreement_segments(tx, strategy, terms, roles, start, end, assets, research, execution,
                                     verified, formal, by_date)
     result = _evaluate_terms(tx, sid, policy, assets, samples, service, coverage)
-    if fixed is not None:
-        result["fixed"] = fixed
     manager = roles.get("manager", [])
     responsible = subject_at(manager, first) if len(manager) == 1 else None
     return dict(agreements=terms, roles=roles, formal=formal, segments=parts, **result,

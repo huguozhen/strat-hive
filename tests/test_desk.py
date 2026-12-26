@@ -166,29 +166,3 @@ def test_pending_fact_can_still_be_resolved(desk, ledger):
         == "recorded"
     )
     assert len(ledger.trades()) == 1
-
-
-def test_fee_preview_is_scoped_balanced_and_read_only(desk, ledger):
-    from test_remote import code
-
-    orders = [ledger.record_trade(1, "159915", "buy", 100, "3.4", desk.clock.advance())["id"]
-              for _ in range(3)]
-    before = ledger.trades()
-    args = dict(strategy_id=1, broker_order="contract-A", reference="receipt-A",
-                trade_ids=orders, totals={"commission": "5"})
-    def preview(**changes):
-        return desk.service.execute("fee-check", "trade_fee_preview", dict(args, **changes))
-    result = preview()
-    assert not result["applied"] and result["requires_review"] and not result["has_existing_actual"]
-    assert result["fees"]["commission"]["difference"] == "-10.00"
-    assert [t["overrides"]["commission"] for t in result["items"]] == ["1.67", "1.67", "1.66"]
-    amounts = [dict(trade_id=i, fees=dict(commission=n)) for i, n in zip(orders, ["2", "2", "1"])]
-    assert preview(allocations=amounts)["allocation"] == "provided"
-    assert code(lambda: preview(trade_ids=orders*2)) == "invalid_input"
-    assert code(lambda: preview(allocations=amounts, totals={"commission": "6"})) == "invalid_input"
-    assert code(lambda: preview(trade_ids=[orders[0], 999])) == "not_found"
-    manager = Business(ledger, agent(*access.ROLES["strategy"], strategies=[1]), KEY).call
-    assert code(lambda: manager("trade_fee_preview", args)) == "forbidden"
-    assert ledger.trades() == before
-    ledger.edit_trade(orders[0], dict(overrides={"commission": "1.67"}), correction_reason="receipt")
-    assert preview()["has_existing_actual"]

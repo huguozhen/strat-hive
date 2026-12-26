@@ -31,19 +31,8 @@ class BenchmarkPoint(TypedDict):
 
 
 @with_config(STRICT)
-class FixedWindow(TypedDict):
-    """Natural date range [start_date, end_exclusive), priced at the preceding closes."""
-    start_date: Day
-    end_exclusive: Day
-    required_roles: list[Literal["manager", "decision", "execution", "service"]]
-    fees: Literal["booked", "actual"]
-
-
-@with_config(STRICT)
 class Terms(TypedDict, total=False):
-    cycle: Literal["window", "daily", "weekly", "monthly", "quarterly", "fixed"]
-    fixed: FixedWindow
-    min_net_profit: Annotated[str, Field(pattern=r"^-?[0-9]{1,16}(\.[0-9]{1,2})?$")]
+    cycle: Literal["window", "daily", "weekly", "monthly", "quarterly"]
     min_return: Annotated[str, Field(pattern=r"^-?[0-9]{1,6}(\.[0-9]{1,12})?$")]
     min_excess_pp: Annotated[str, Field(pattern=r"^-?[0-9]{1,6}(\.[0-9]{1,12})?$")]
     benchmark: Benchmark
@@ -58,14 +47,6 @@ class Terms(TypedDict, total=False):
 
 
 def _check_terms(terms):
-    fixed = terms.get("fixed")
-    require((terms.get("cycle") == "fixed") == bool(fixed), "fixed cycle needs fixed terms")
-    require("min_net_profit" not in terms or fixed, "net amount needs an explicit fixed window")
-    if fixed:
-        archive.dates(fixed["start_date"], fixed["end_exclusive"], limit=3661)
-        roles = fixed["required_roles"]
-        require(fixed["start_date"] < fixed["end_exclusive"] and roles and len(set(roles)) == len(roles),
-                "non-empty fixed interval and unique responsibilities required")
     require("min_excess_pp" not in terms or terms.get("benchmark"), "select an agreed benchmark")
     if "benchmark" in terms:
         require(all(v.strip() for v in terms["benchmark"].values()), "specify complete benchmark provenance")
@@ -87,27 +68,6 @@ def public_period(result):
 
 
 @with_config(STRICT)
-class ExitPrice(TypedDict):
-    symbol: str
-    session_date: Day
-    price: Amount
-    provider: str
-    kind: Literal["close"]
-    adjustment: Literal["none"]
-    currency: Literal["CNY"]
-    retrieved_at: Time
-
-
-@with_config(STRICT)
-class Supplement(TypedDict, total=False):
-    """Optional, private and unsaved. An empty object selects the default appendix."""
-    include_html: bool
-    materials_until: Time
-    exit_prices: list[ExitPrice]
-    reference: list[BenchmarkPoint]
-
-
-@with_config(STRICT)
 class Window(TypedDict):
     start: Time
     as_of: Time
@@ -124,18 +84,20 @@ class PerformanceTools:
 
     def assessment_record(self, strategy_id: int, terms: Terms, confirmation: str,
                           expected_revision: int, request_id: str):
-        """按本人明确委托登记完整考核约定。服务器即刻生效，前版保留。收益率用小数，相对目标用百分点。"""
+        """按本人明确委托登记完整考核约定。即刻生效，收益率用小数，超额用百分点。缺证和履约阈值仅可沿用或移除。"""
         self._steward(strategy_id)
         _check_terms(terms)
         require(confirmation.strip(), "user confirmation reference required")
         def apply(app, tx):
             require(tx.get("strategy", strategy_id)["status"] != "closed", "strategy closed")
-            if "fixed" in terms:
-                require(assessment.local_day(app.now()) < terms["fixed"]["start_date"],
-                        "register before the first observation date")
             rows = tx.find("assessment", strategy_id=strategy_id)
+            revision = _next_revision(rows, expected_revision)
+            # Replay of already committed requests and old agreements remains valid.
+            for key in ("max_missing_evidence", "min_service_rate"):
+                require(key not in terms or (rows and rows[-1]["terms"].get(key) == terms[key]),
+                        "record and service quality are for review, not new thresholds")
             return tx.add("assessment", strategy_id=strategy_id, terms=terms, actor=app.actor,
-                          effective_at=app.now(), confirmation=confirmation, revision=_next_revision(rows, expected_revision))
+                          effective_at=app.now(), confirmation=confirmation, revision=revision)
         return self._write("assessment.record", request_id, dict(strategy_id=strategy_id, terms=terms,
                            confirmation=confirmation, expected_revision=expected_revision), apply, catalog=False)
 
@@ -152,13 +114,6 @@ class PerformanceTools:
                           revision=_next_revision(rows, expected_revision))
         return self._write("mandate.record", request_id, dict(**fields, expected_revision=expected_revision),
                            apply, catalog=False)
-
-    def benchmark_preview(self, strategy_id: int, benchmark: Benchmark, opening_date: Day, ending_date: Day):
-        """单独从 Data 取两个已收盘的价格指数点位，只返回来源、时点、版本和缺口，不登记约定或点位。"""
-        self.principal.allow("market_close")
-        with self.app.store.transaction() as tx:
-            self._research_scope(tx, strategy_id)
-        return review_benchmark.prepare(self.app, benchmark, opening_date, ending_date)
 
     def benchmark_record(self, strategy_id: int, assessment_id: int, session: Day, point: Amount,
                          source: str, reason: str, expected_revision: int, request_id: str,
@@ -189,7 +144,7 @@ class PerformanceTools:
     def service_record(self, strategy_id: int, task: str, due_at: Time, subject: str, evidence: str,
                        state: Literal["expected", "ran", "silent", "delivered", "late", "missed", "unknown"],
                        expected_revision: int, request_id: str):
-        """先记录约定的检查机会，再按运行、静默和实际回执追加结果。无证据时不得判断漏报。"""
+        """兼容旧履约记录。日常复盘直接核对调度与送达回执，未知时不判断漏报。"""
         self._steward(strategy_id)
         fields = dict(strategy_id=strategy_id, task=task, due_at=timestamp(due_at), subject=subject,
                       evidence=evidence, state=state)
@@ -218,18 +173,23 @@ class PerformanceTools:
 
     def performance_period(self, strategy_id: int, start: Time | None = None, as_of: Time | None = None,
                            start_date: Day | None = None, end_date: Day | None = None, series: str = "default",
-                           mode: Literal["close", "exact"] = "close", supplement: Supplement | None = None):
-        """读取已归档的期间、累计、归因、判断与考核。选首末交易日，或传 start 和 as_of。传 supplement={} 另看未存档的私有复盘。保存只回传原 window 和 signature。"""
+                           mode: Literal["close", "exact"] = "close",
+                           view: Literal["full", "summary", "execution", "methods", "materials"] = "full",
+                           materials_until: Time | None = None):
+        """日常先查 summary。按需用 execution 查执行与证据，methods 查换版，materials 查盘后材料。保存时取 full 的 window 和 signature。"""
         self.app.performance_stage.require_reviews()
+        require(materials_until is None or view == "materials", "materials_until needs the materials view")
         scope = periods.window(self.app.now(), start, as_of, start_date, end_date, series, mode)
         with self.app.store.transaction() as tx:
-            strategy = (self._research_scope(tx, strategy_id) if supplement is not None
-                        else self.principal.strategy(tx, strategy_id))
-            result = periods.analysis(self.app, tx, strategy, scope, supplement=supplement)
-        if supplement and supplement.get("include_html"):
-            from strathive.application.review_page import render_supplement
-            result["supplement"]["html"] = render_supplement(result)
-        return result if can_research(self.principal, strategy_id) else public_period(result)
+            private = can_research(self.principal, strategy_id)
+            if view in {"execution", "methods", "materials"}:
+                strategy = self._research_scope(tx, strategy_id)
+            else:
+                strategy = self.principal.strategy(tx, strategy_id)
+            if view != "full":
+                return periods.read_view(self.app, tx, strategy, scope, view, private, materials_until)
+            result = periods.analysis(self.app, tx, strategy, scope)
+            return result if private else public_period(result)
 
     def _period_save(self, strategy_id, request_id, scope, content, previous_id, expected_signature,
                      *, advisory=False, kind="review"):
@@ -259,8 +219,9 @@ class PerformanceTools:
         return dict(view, first_save=first_save) if scheduled else view
 
     def performance_compare(self, strategy_ids: list[int], start_date: Day, end_date: Day,
-                            reference: list[BenchmarkPoint] | None = None):
-        """仅按共同且完整的收盘区间比较。返回实际覆盖、排除原因、基准与风险，不生成账户收益。"""
+                            reference: list[BenchmarkPoint] | None = None,
+                            view: Literal["full", "summary"] = "full"):
+        """用 summary 比较共同完整区间、排除原因、基准与风险。reference 仅供事后参照，不生成账户收益。"""
         self.app.performance_stage.require_reviews()
         require(1 <= len(strategy_ids) <= 30 and len(set(strategy_ids)) == len(strategy_ids),
                 "select up to thirty distinct strategies")
@@ -294,28 +255,34 @@ class PerformanceTools:
                 sid = strategy["id"]
                 if sid not in dates:
                     continue
-                view = periods.analysis(self.app, tx, strategy, aligned)
-                assets = view["assets"]
+                private = can_research(self.principal, sid)
+                facts = periods.comparison(self.app, tx, strategy, aligned, private, view == "summary")
+                assets = facts["assets"]
                 boundary = (assets.get("opening_at"), assets.get("ending_at"))
-                if assets["status"] != "complete" or view["blocked"]:
-                    excluded.append(dict(strategy_id=sid, reason="provisional" if view["blocked"] and
+                if assets["status"] != "complete" or facts["blocked"]:
+                    excluded.append(dict(strategy_id=sid, reason="provisional" if facts["blocked"] and
                                          assets["status"] == "complete" else assets["status"],
-                                         gaps=assets["reasons"] + view["trust_flags"]))
+                                         gaps=assets["reasons"] + facts["trust_flags"]))
                 elif "boundaries" in result and result["boundaries"] != boundary:
                     excluded.append(dict(strategy_id=sid, reason="different_boundaries"))
                 else:
                     result["boundaries"] = boundary
-                    row = dict(strategy_id=sid, **assets["period"], attribution=assessment.attribution(assets))
-                    if can_research(self.principal, sid):
-                        row["assessment"] = view["assessment"]
-                        row["attribution"] = view["attribution"]
+                    row = dict(strategy_id=sid, **assets["period"])
+                    if view == "summary":
+                        row["daily_volatility"] = facts["attribution"]["daily_volatility"]
+                        if private:
+                            row["benchmark"] = facts["benchmark"]
+                    else:
+                        row["attribution"] = facts["attribution"]
+                        if private:
+                            row["assessment"] = facts["assessment"]
                     if reference is not None:
-                        row["reference"] = review_benchmark.describe(reference, assets, view["known_at"])
+                        row["reference"] = review_benchmark.describe(reference, assets, facts["known_at"])
                     result["included"].append(row)
             return result
 
     def review_visualization(self, strategy_id: int, review_id: int):
-        """导出已保存的区间报告为离线 HTML。仅含本策略原稿，不加载外部资源。"""
+        """兼容旧版私有 HTML 导出。新复盘使用 review_query 读取已存原稿。"""
         from strathive.application.review_page import render
         with self.app.store.transaction() as tx:
             self._research_scope(tx, strategy_id)
