@@ -211,7 +211,7 @@ strathive-bridge check --config "$D/config.json"
 
 **飞书消息核验。** 在专用测试环境验证机器人能向用户私聊和策略群发文字，按消息 ID 回读原文。启用插件的 `message_received` 钩子，确认时优先传用户回复的消息 ID。Bridge 可从本会话的入站记录唯一定位确认回复。两者都缺少时才依赖近期消息列表权限。带更新标记的消息须与首次入站的正文摘要、时间和引用一致，Bridge 重启后缺证据时请用户重新发送。核对返回的会话、消息 ID、用户 open_id、时间、文本和引用关系。消息读取失败时保留待确认状态，不得改为接受模型声明或跨群转发。投资助理群默认需要 @，免 @ 另核实接收群内全部消息权限。纯盯盘直发只使用本策略群的既有发送权限，不发加急。
 
-**增聘。** 新建时选 `decision_owner=user`。已有普通人工策略和存量承接策略如仍为 `legacy`，先盘点旧经理及凭证、未结指令、待认领成交和券商在途。管家在私聊通过 `owner_prepare` 发起 `claim`，用户在原会话确认后再办理。人工监督不会自动改变决策归属。助理无权自行接管原投资经理。已启动的策略不重启，不重置持仓、业绩或方法。
+**增聘。** 新建用户决策策略传 `decision_owner=user`。用户在管家私聊明确指定原策略增聘时，直接用 `strathive_host register`，传 `role=advisor`、`mode=managed`。无冲突的 `legacy` 策略随任职在同一事务中记录用户决策归属，单独认领才用 `claim`。其他经理及凭证冲突单独交接。持仓和在途在接手时核对，不重启、不重置业绩或方法。
 
 服务运行时由管家执行 `strathive_host`，传 `{"op":"register","strategy":5,"role":"advisor","mode":"managed"}`。离线维护期间可在 Bridge 停止、Remote 和 Gateway 正常时用以下命令。命令会登记并配置真实群，只按已授权策略执行。
 
@@ -328,5 +328,5 @@ Remote 的 delivered 只表示 Bridge 接收。核对 desk.db 中 main_card 的 
 升级时更新 Bridge、OpenClaw 插件和管家 Skill，备份 OpenClaw 配置。用服务账号和相同 profile 操作。日常显示名与内部 ID 独立，保留原工作区和群会话。
 
 1. 按经理选择 openclaw、codex 或 claude-cli，保留共享默认值。使用 codex 时通过 openclaw plugins list 检查插件，缺失时安装官方 @openclaw/codex 并启用 codex。按所选认证方式执行 openclaw models auth login --provider openai，或按插件配置核对 Codex 登录及 homeScope。使用 claude-cli 时检查服务 PATH 和上文 Anthropic 认证。不要把凭证发给管家。共享模型有其他使用者时先核对影响。
-2. Bridge 在运行时优先用管家的 strathive_host register。用 CLI 时需先停协调进程，以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --thinking high --display-name 自由探索经理 登记。预检按拟用经理运行 models status --agent，读取认证与运行时状态。失败时根据 hint 修复再登记。需要指定经理 ID 登录时取预检回执的 agent。操作完成后恢复协调进程。
+2. Bridge 在运行时优先用管家的 strathive_host register。用 CLI 时需先停协调进程，以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --thinking high --display-name 自由探索经理 登记。登记前只核对配置，Gateway 加载后核对实际会话。用 verification_warning 排查 Skill 可见性、会话元数据和推理档位。models status --agent 可能不识别原生 Codex 的登录，勿据此重置认证。核对实际运行、迎新和群投递结果，失败时按该身份排查插件、登录及投递权限。操作完成后恢复协调进程。
 3. 若有配置操作占锁或 Gateway 仍未加载新经理，等待活跃任务结束后再重载。用 openclaw gateway call agents.list --json 和 strathive-bridge status --config 配置路径 核对。Bridge 会复用现有群并续办。通过原群确认能回复和查询本策略。换模型后检查原会话的模型覆盖及运行时绑定，必要时另开会话验证，保留原历史。

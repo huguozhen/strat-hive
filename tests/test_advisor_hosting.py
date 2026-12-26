@@ -158,17 +158,13 @@ def test_conflicting_legacy_access_prevents_hiring(host):
     assert hire(host, sid)["step"] == "ready"
 
 
-def test_advisor_preflight_identity_survives_login_and_manual_grant(host, monkeypatch):
+def test_advisor_identity_survives_manual_grant(host):
     sid = create(host)
     p = host.platform
     p.cfg["issue_credentials"] = False
-    with monkeypatch.context() as patch:
-        patch.setattr("strathive.coordination.onboarding.model_status", lambda *_: {"resolvedDefault": "demo/model"})
-        preflight = hire(host, sid)
-        assert preflight["error"] == "auth_required" and not p.feishu.groups
-    reserved = preflight["agent"]
     pending = hire(host, sid)
-    assert pending["error"] == "grant_required" and pending["agent"] == reserved
+    assert pending["error"] == "grant_required" and not p.feishu.groups
+    reserved = pending["agent"]
     token = access.grant(access.load(), reserved, [], strategies=[sid], roles=["advisor"])
     path = p.token_file(reserved)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,3 +249,63 @@ time.sleep(20)
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=10)
+
+
+def test_owner_hire_claims_only_at_appointment_and_retries_once(host, ledger, monkeypatch):
+    _, account, sid = setup_strategy(ledger)
+    before = ledger.accounts(account)["current"]
+    p = host.platform
+    p.cfg["instance"] = host.registry.instance
+    install_owner(p)
+    p.offline = True
+    result = host.register(sid, "managed", role="advisor", owner_request=True)
+    assert result["step"] == "session" and not result["active"]
+
+    def identity():
+        return host.call("strategy_query", {"strategy_id": sid})["identity"]
+
+    assert identity()["decision_owner"] == "legacy"
+    p.offline = False
+    call = host.call
+
+    def lost_reply(tool, fields):
+        result = call(tool, fields)
+        if tool == "owner_assignment":
+            raise TimeoutError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "call", lost_reply)
+        assert host.sync(sid)["error"] == "TimeoutError"
+    assert identity()["advisor"] == result["agent"] and identity()["decision_owner"] == "user"
+    assert host.sync(sid)["step"] == "ready"
+    with ledger.store.transaction() as tx:
+        for kind in ("decision_owner", "advisor_assignment"):
+            assert len(tx.find("strategy_activity", strategy_id=sid, kind=kind)) == 1
+    assert ledger.accounts(account)["current"] == before and len(p.feishu.groups) == 1
+
+
+def test_owner_hire_does_not_replace_manager_or_claim_on_abort(host, ledger):
+    _, _, sid = setup_strategy(ledger)
+    p = host.platform
+    p.cfg["instance"] = host.registry.instance
+    install_owner(p)
+
+    def register(strategy):
+        return host.register(strategy, "managed", role="advisor", owner_request=True)
+
+    manager = host.call("strategy_create", dict(title="自主", decision_owner="manager", request_id="m"))
+    with pytest.raises(LedgerError, match="决策归属"):
+        register(manager["id"])
+    access.grant(access.load(), "other", [], roles=["strategy"], strategies=[sid])
+    assert register(sid)["error"] == "credential_conflict"
+    assert not host.registry.get(sid) and not p.feishu.groups
+    access.revoke(access.load(), "other")
+    p.offline = True
+    pending = register(sid)
+    assert host.dismiss(sid, expected_agent=pending["agent"])["step"] == "dismissed"
+    assert host.call("strategy_query", {"strategy_id": sid})["identity"]["decision_owner"] == "legacy"
+    with pytest.raises(LedgerError, match="retired"):
+        host.call("owner_assignment", dict(strategy_id=sid, agent=pending["agent"], active=True,
+                                           claim_legacy=True, request_id="late"))
+    assert host.call("strategy_query", {"strategy_id": sid})["identity"]["decision_owner"] == "legacy"

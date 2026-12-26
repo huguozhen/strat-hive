@@ -93,7 +93,7 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 
 1. **单独授权确认通道。** `issue_credentials=true` 时正式执行 `install` 会签发或复用 `$D/owner.token`，也可在配置中用 `owner_token` 指定私有绝对路径。仅 Bridge 持有这份 `owner_bridge` 授权，只用于摘要、核实用户确认和记录任职。管家、投资助理、中台和策略脚本都不能拿到该凭证。手动签发见[安装指南](../../skills/strathive-admin/references/install.md#投资助理)。用 `strathive-bridge check --config "$D/config.json"` 核对 `mcp.owner`。
 2. **核对飞书收发。** 必须能向指定用户私聊和策略群发送文字，按消息 ID 读取原文。未传消息 ID 时还要能读取该会话的近期消息列表。使用隔离会话验证发送回执含消息和会话标识，用户原文含发送人 open_id、会话、创建时间、文本和引用关系。缺能力时保留待确认状态，不接受 Agent 转述。验收时区分平台接受、用户确认、Remote 办理结果和交易员实际执行。
-3. **确认决策归属。** 新建时明确 `decision_owner=user`。旧人工策略和存量承接策略先核实当前任职、其他授权、未结指令、待认领成交和券商在途，再由管家在用户私聊发起 `owner_prepare` 的 `claim` 操作。用户在原会话明确确认后，才按原编号增聘。旧经理交接单独办理，不能靠改名转成助理。已运行或暂停的策略不用再次启动。
+3. **决策归属。** 新建用户决策策略传 `decision_owner=user`。本人私聊明确增聘时直接按原编号登记。无冲突的旧人工策略和存量承接策略随任职记录用户决策归属，单独认领才用 `claim`。有旧经理或权限冲突时另行交接。未结指令、待认领成交和券商在途在接手时核对，已运行或暂停的策略不用再次启动。
 4. **核验实际任职。** 用户决策策略可不聘助理。聘请时管家调用 `strathive_host`，传 `{"op":"register","strategy":42,"mode":"managed","role":"advisor"}`。核对单策略 `advisor` 授权、`strathive-advisor` 与 `strathive-data-service`、`step=ready`、`active=true`、账本 `identity.advisor` 和群会话。投资助理没有自主提交权限。正式提交、改撤均由 Bridge 核验用户对该版摘要的确认。没有指令的真实成交仍可由交易员或用户另行录入。
 5. **按策略运行。** 盯盘按本策略工作区 `TOOLS.md` 的 `--watch` 命令启动。查询、内部唤醒和群直发由回环 `/watch` 核实当前身份。跟踪事件时分别核对两个动作和各自回执。未接通的数据写明覆盖缺口。投资助理按约定复盘，用户未回复不代表助理失职。
 6. **解聘和重聘。** 管家先用 `list` 核实当前 Agent ID，再调用 `{"op":"dismiss","strategy":42,"expected_agent":"当前助理ID"}`。未完成时保持 `dismissing`，复查失败原因并按原身份续办。完成后核对 `dismissed`、凭证回收、旧路由解绑、原生定时任务停用和旧盯盘程序退出。其他自管进程和外部调度需逐一停用。旧指令与券商挂单另查。重新增聘沿用原策略群，生成新身份和工作区，交接前任 `strategy/` 目录下的资料，跳过符号链接。启动新计划前重新核对范围、未结事项和进度。

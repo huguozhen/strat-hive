@@ -198,16 +198,19 @@ class OwnerTools:
                            lambda: self._research_prices(strategy_id, [target[0]] if target else []),
                            catalog=action == "submit")
 
-    def owner_assignment(self, strategy_id: int, agent: str, active: bool, request_id: str):
+    def owner_assignment(self, strategy_id: int, agent: str, active: bool, request_id: str, claim_legacy: bool = False):
         """Bind or retire an advisor term. Only the trusted Bridge holds this grant."""
         self.principal.edit_scope(strategy_id)
         require(re.fullmatch(r"sh-[a-f0-9]{12}-" + str(strategy_id), agent), "invalid advisor identity")
         def change(app, tx):
             if active:
                 _check_conflicts(strategy_id)
-            return ownership.assign(tx, strategy_id, app.now(), self.principal.name, agent, active)
-        return self._write("owner.assignment", request_id, dict(strategy_id=strategy_id, agent=agent, active=active),
-                           change)
+            return ownership.assign(tx, strategy_id, app.now(), self.principal.name, agent, active,
+                                    claim_legacy=claim_legacy)
+        inputs = dict(strategy_id=strategy_id, agent=agent, active=active)
+        if claim_legacy:  # Preserve existing assignment receipt fingerprints.
+            inputs["claim_legacy"] = True
+        return self._write("owner.assignment", request_id, inputs, change, catalog=False)
 
     def _sign_owner(self, ticket):
         value = json.dumps(ticket, ensure_ascii=False, sort_keys=True, allow_nan=False,

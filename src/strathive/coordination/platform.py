@@ -475,8 +475,8 @@ class Platform:
         if ours != [binding]:
             cfg["bindings"] = [binding] + [b for b in cfg["bindings"] if b not in ours]
 
-    def preflight(self, agent, title, model, runtime, thinking=None):
-        return onboarding.preflight(self, openclaw_command(self.cfg), agent, title, model, runtime, thinking)
+    def preflight(self, agent, model, runtime, thinking=None):
+        return onboarding.preflight(self, agent, model, runtime, thinking)
 
     def bind(self, agent, chat, *, sid, title, role="manager", mention=True, model=None, display_name=None,
              selected=None, runtime=None, thinking=None):
@@ -634,7 +634,7 @@ class Platform:
         texts = [p["text"] for p in (final.get("payloads") or []) if isinstance(p.get("text"), str)]
         return {"run_id": result.get("runId"), "summary": "\n".join(texts)[:2000]}
 
-    def verify_manager(self, agent, item):
+    def _available_skills(self, agent, item):
         def eligible():
             result = self.cli("skills", "list", "--agent", agent, "--eligible")
             return {s["name"] for s in result["skills"] if s.get("eligible", True)}
@@ -650,26 +650,35 @@ class Platform:
             if (source / "SKILL.md").is_file() and not dest.exists():
                 shutil.copytree(source, dest)
                 names = eligible()
-        item.skills = sorted(names & {manager, data})
-        require(len(item.skills) == 2, "请检查策略角色和数据消费 Skill 的安装、依赖及授权。", "skills_missing")
+        return sorted(names & {manager, data})
+
+    def verify_manager(self, agent, item):
+        warnings = []
+        try:
+            item.skills = self._available_skills(agent, item)
+            if len(item.skills) < 2:
+                warnings.append("skills_missing")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            item.skills = []
+            warnings.append("skills_unverified")
         key = f"agent:{agent}:feishu:group:{item.chat}"
         rows = self.cli("gateway", "call", "sessions.list", "--params",
                         json.dumps({"agentId": agent, "search": key}))["sessions"]
         row = next((s for s in rows if s["key"] == key), None)
         require(row, "等待策略群会话加载。", "session_missing")
-        model = f"{row.get('modelProvider')}/{row.get('model')}"
+        model = f"{row['modelProvider']}/{row['model']}" if row.get("modelProvider") and row.get("model") else ""
         runtime = (row.get("agentRuntime") or {}).get("id")
-        require((not item.model or item.model == model) and (not item.runtime or item.runtime == runtime),
+        require((not model or not item.model or model == item.model) and
+                (not runtime or not item.runtime or runtime == item.runtime),
                 "实际模型或运行时不符，请核对群会话覆盖和 Gateway 加载状态。", "session_mismatch")
-        if not item.model and row.get("modelProvider") and row.get("model"):
-            item.model = model
-        if not item.runtime and runtime:
-            item.runtime = runtime
+        if not model or not runtime:
+            warnings.append("session_unverified")
+        item.model = model or item.model
+        item.runtime = runtime or item.runtime
         item.effective_thinking = row.get("thinkingLevel") or row.get("thinkingDefault") or ""
-        if item.thinking:
-            levels = {x["id"] for x in row.get("thinkingLevels", [])}
-            require(item.thinking in levels and item.thinking == item.effective_thinking,
-                    "请核对模型支持的推理档位和群会话覆盖。", "thinking_mismatch")
+        if item.thinking and item.thinking != item.effective_thinking:
+            warnings.append("thinking_mismatch")
+        item.verification_warning = ",".join(warnings)
 
     def clear_jobs(self, agent, *, retiring=False):
         """Remove legacy jobs. On retirement disable the advisor's jobs without losing their history."""
