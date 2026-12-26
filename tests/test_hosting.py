@@ -76,8 +76,6 @@ class TestPlatformAdapter(Platform):
 
 @pytest.fixture
 def host(ledger, tmp_path, monkeypatch):
-    monkeypatch.setattr("strathive.coordination.onboarding.model_status", lambda *_: {
-        "resolvedDefault": "demo/model", "auth": {"providers": [{"provider": "demo", "effective": {"kind": "env"}}]}})
     path = tmp_path / "openclaw.json"
     path.write_text(json.dumps(dict(agents={"entries": {"main": {"workspace": str(tmp_path / "main")}}},
         plugins={"allow": []}, tools={}, bindings=[], channels={"feishu": dict(
@@ -359,25 +357,11 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     p = host.platform
     agent = host.registry.name(sid)
     model = provider + "/demo"
-    route = dict(provider=provider, runtime=runtime, status="missing")
-    def probe(command, path, cfg, ident):
-        assert ident == agent and cfg["agents"]["entries"][agent]["model"] == model
-        issues = ([dict(provider=provider, model="demo", kind="indeterminate")]
-                  if route["status"] == "indeterminate" else [])
-        return {"resolvedDefault": model, "auth": {"runtimeAuthRoutes": [route], "modelRouteIssues": issues}}
-    monkeypatch.setattr("strathive.coordination.onboarding.model_status", probe)
-    monkeypatch.setattr("shutil.which", lambda exe: "/bin/" + exe)
+
     def register(expected=runtime):
         return host.register(sid, "managed", model=model, runtime=expected, thinking="high", display_name="王经理")
     assert register("other")["error"] == "runtime_mismatch"
-    assert register()["error"] == "auth_required"
-    route["status"] = "indeterminate"
-    assert register()["error"] == "auth_unconfirmed"
-    if runtime == "codex":
-        route["status"] = "unavailable"
-        assert register()["error"] == "runtime_unavailable"
     assert not p.token_file(agent).exists() and not p.feishu.groups
-    route["status"] = "usable"
     cli = p.cli
     monkeypatch.setattr("time.sleep", lambda _: None)
     monkeypatch.setattr(p, "cli", lambda *args: {"agents": []} if args[2] == "agents.list" else cli(*args))
@@ -398,9 +382,33 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     assert entry["models"][model]["agentRuntime"]["id"] == runtime
     assert entry["thinkingDefault"] == result["effective_thinking"] == "high"
     assert result["skills"] == ["strathive-data-service", "strathive-manager-openclaw"]
-    route["status"] = "missing"
-    assert register()["error"] == "auth_required"
+    assert register()["step"] == "ready"
     assert host.route(sid) in p.sessions
+
+
+def test_missing_metadata_is_advisory_but_wrong_model_never_receives_welcome(host, ledger, monkeypatch):
+    from strathive.coordination.supervision import follow_up
+
+    sid = ledger.create_strategy("网格")["id"]
+    p = host.platform
+    cli = p.cli
+    metadata = {"model": "other", "modelProvider": "openai"}
+
+    def probe(*args):
+        if args[0] == "skills":
+            raise TimeoutError
+        if args[:3] == ("gateway", "call", "sessions.list"):
+            return {"sessions": [dict(key=json.loads(args[-1])["search"], **metadata)]}
+        return cli(*args)
+
+    monkeypatch.setattr(p, "cli", probe)
+    assert host.register(sid, "managed", model="openai/demo", runtime="codex")["error"] == "session_mismatch"
+    follow_up(host, sid, 0)
+    assert not p.turns
+    metadata.clear()
+    result = host.sync(sid)
+    assert result["step"] == "ready" and result["runtime"] == "codex"
+    assert result["verification_warning"] == "skills_unverified,session_unverified"
 
 
 def test_welcome_once_with_verified_session_and_skills(host, ledger, monkeypatch):
@@ -411,15 +419,14 @@ def test_welcome_once_with_verified_session_and_skills(host, ledger, monkeypatch
     assert not p.feishu.groups
     p.override = "medium"
     result = host.register(sid, "managed", thinking="high")
-    assert result["error"] == "thinking_mismatch"
-    follow_up(host, sid, 0)
-    assert not p.turns
+    assert result["step"] == "ready" and result["verification_warning"] == "thinking_mismatch"
     p.override = None
     with monkeypatch.context() as m:
         cli = p.cli
         m.setattr(p, "cli", lambda *args: {"skills": []} if args[0] == "skills" else cli(*args))
-        assert host.sync(sid)["error"] == "skills_missing"
-    assert host.sync(sid)["step"] == "ready"
+        result = host.register(sid, "managed", thinking="high")
+        assert result["step"] == "ready" and result["verification_warning"] == "skills_missing"
+    assert not host.register(sid, "managed", thinking="high")["verification_warning"]
     follow_up(host, sid, 0)
     assert host.registry.get(sid).welcome == "sent"
     host.register(sid, "managed", display_name="杨经理")

@@ -48,6 +48,8 @@ class Assignment:
     mention: bool = True
     # Old registrations always describe investment managers, even if supervision was manual.
     role: str = "manager"
+    # Keep the owner-authorized claim flag stable across retries, even if a reply is lost.
+    claim_legacy: bool = False
     term: int = 0
     active: bool = False
     appointed_at: int = 0
@@ -111,13 +113,13 @@ class Coordinator:
         self.registry, self.call, self.platform = registry, assistant, platform
 
     @staticmethod
-    def _eligible(identity, role):
+    def _eligible(identity, role, *, claim_legacy=False):
         owner = identity.get("decision_owner", "legacy")
         return ((role == "manager" and owner in ("manager", "legacy")) or
-                (role == "advisor" and owner == "user"))
+                (role == "advisor" and (owner == "user" or (claim_legacy and owner == "legacy"))))
 
     def register(self, strategy, mode, *, role="manager", chat=None, transfer=False, model=None,
-                 runtime=None, thinking=None, display_name=None):
+                 runtime=None, thinking=None, display_name=None, owner_request=False):
         require(type(strategy) is int and strategy > 0, "positive strategy ID required")
         require(mode in {"managed", "external"}, "choose managed or external")
         require(role == "manager" or (role == "advisor" and mode == "managed" and not transfer),
@@ -133,7 +135,9 @@ class Coordinator:
         with self.registry.lock:
             current = self.call("strategy_query", {"strategy_id": strategy})["identity"]
             require(current["status"] != "closed", "strategy closed")
-            require(self._eligible(current, role), "请先核对策略决策归属和任职角色。", "owner_conflict")
+            claim = owner_request and role == "advisor" and current.get("decision_owner") == "legacy"
+            require(self._eligible(current, role, claim_legacy=claim),
+                    "请先核对策略决策归属和任职角色。", "owner_conflict")
             item = self.registry.get(strategy)
             if item:
                 require(item.role == role, "决策角色交接需单独核对原有任职和授权。", "role_conflict")
@@ -142,8 +146,7 @@ class Coordinator:
                 previous = item
                 item = Assignment(strategy, mode, role=role, welcome="pending" if mode == "managed" else "external")
                 if role == "advisor":
-                    # The operator may need to authenticate a specific agent after a
-                    # failed preflight. Keep that ID until this term is explicitly retired.
+                    item.claim_legacy = claim
                     item.term = previous.term + 1 if previous else 1
                     if previous:
                         item.chat, item.mention = previous.chat, previous.mention
@@ -161,7 +164,7 @@ class Coordinator:
                         self.platform.check_advisor(agent, strategy)
                         if item.step == "ready" and model is runtime is thinking is display_name is None:
                             return self.sync(strategy)
-                    resolved, actual = self.platform.preflight(agent, current["name"], model, runtime, thinking)
+                    selected, runtime_id = self.platform.preflight(agent, model, runtime, thinking)
                 except LedgerError as exc:
                     return dict(strategy=strategy, mode=mode, role=role, agent=agent, step="preflight",
                                 error=exc.code, hint=str(exc))
@@ -173,7 +176,7 @@ class Coordinator:
             require(item.step != "transferring", "finish the pending handoff first")
             if mode == "managed":
                 item.verify_pending = True
-                item.model, item.runtime = resolved, actual
+                item.model, item.runtime = selected, runtime_id
                 item.pending_model, item.pending_name = model, display_name
                 item.pending_runtime, item.pending_thinking = runtime, thinking
                 if thinking is not None:
@@ -208,9 +211,13 @@ class Coordinator:
             self.platform.revoke(name, item.strategy, role=item.role)
 
     def _assignment(self, item, agent, *, active):
-        result = self.call("owner_assignment", dict(strategy_id=item.strategy, agent=agent, active=active,
-                           request_id=("assignment-on-" if active else "assignment-off-") + agent))
+        fields = dict(strategy_id=item.strategy, agent=agent, active=active,
+                      request_id=("assignment-on-" if active else "assignment-off-") + agent)
+        if active and item.claim_legacy:
+            fields["claim_legacy"] = True
+        result = self.call("owner_assignment", fields)
         require((result["advisor"] == agent) == active, "请核对任职回执。", "assignment_changed")
+        item.claim_legacy = False
         item.active = active
         if active:
             item.appointed_at = int(time.time())
@@ -255,7 +262,8 @@ class Coordinator:
                     item.step = "archived"
                 else:
                     item.step = "owner"
-                    require(self._eligible(identity, item.role), "请核对策略决策归属。", "owner_conflict")
+                    require(self._eligible(identity, item.role, claim_legacy=item.claim_legacy),
+                            "请核对策略决策归属。", "owner_conflict")
                     if item.role == "advisor":
                         require(item.mode == "managed" and identity.get("advisor") in
                                 ((agent,) if item.active else (None, agent)),
@@ -293,7 +301,6 @@ class Coordinator:
                             item.step = "verify"
                             self.platform.verify_manager(agent, item)
                             item.verify_pending = False
-                            item.verification_warning = ""
                         elif item.welcome == "existing" and not item.skills and not item.verification_warning:
                             # An upgrade must not take an existing manager offline on a diagnostic failure.
                             try:

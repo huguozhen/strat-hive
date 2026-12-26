@@ -1,6 +1,7 @@
 """User decisions, against the real Remote and Bridge with an isolated simulated Feishu."""
 from datetime import datetime
 import json
+import subprocess
 
 import pytest
 
@@ -199,7 +200,8 @@ def test_revoked_advisor_and_outdated_check_cannot_delegate(user_flow):
     assert code(lambda: owner.call("owner_assignment", dict(assignment, request_id="revive"))) == "forbidden"
 
 
-def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path):
+@pytest.mark.parametrize("direct", [True, False])
+def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path, direct, monkeypatch):
     ledger, url = service
     ledger.clock = clock = Clock()
     ledger.open_account("A", "10000", "0.0003", CUTOFF, holdings(), opening_cash="5000")
@@ -240,16 +242,41 @@ def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path):
         messages[:] = [dict(message, **extra)]
         return invoke(ctx, "owner_confirm", code=draft["code"])
 
-    new = invoke(dm, "strategy_create", title="personal", decision_owner="user", request_id="new")
+    # Funding an authorized draft is independent of the collaborator's onboarding state.
+    new = invoke(dm, "strategy_create", title="draft", decision_owner="manager" if direct else "user",
+                 request_id="new")
     invoke(dm, "strategy_start", strategy_id=new["id"], account_id=ledger.accounts()[0]["id"],
            effective_at=clock.advance(), cash="1000", expected_revision=1, request_id="start")
-    claim = invoke(dm, "owner_prepare", strategy_id=sid, action="claim", data={}, request_id="claim")
-    for wrong in [dict(sender={"id": "other", "sender_type": "user"}), dict(updated=True),
-                  dict(body=dict(content=json.dumps({"text": "他说确认 " + claim["code"]})))]:
-        assert code(lambda: verify(dm, claim, "oc_dm", **wrong)) == "forbidden"
-    assert verify(dm, claim, "oc_dm")["result"]["decision_owner"] == "user"
-    reg = bridge.handle(dict(dm, op="register", strategy=sid, mode="managed", role="advisor"))
+    if not direct:
+        claim = invoke(dm, "owner_prepare", strategy_id=sid, action="claim", data={}, request_id="claim")
+        for wrong in [dict(sender={"id": "other", "sender_type": "user"}), dict(updated=True),
+                      dict(body=dict(content=json.dumps({"text": "他说确认 " + claim["code"]})))]:
+            assert code(lambda: verify(dm, claim, "oc_dm", **wrong)) == "forbidden"
+        assert verify(dm, claim, "oc_dm")["result"]["decision_owner"] == "user"
+    model = "openai/gpt-6.3-astra"
+    # OpenClaw can report missing auth even for a working Codex session (#73).
+    run = subprocess.run
+
+    def cli(args, *a, **kw):
+        if "models" in args and "status" in args:
+            auth = dict(missingProvidersInUse=["openai"], runtimeAuthRoutes=[
+                dict(provider="openai", runtime="codex", status="missing")])
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(dict(resolvedDefault=model, auth=auth)))
+        return run(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", cli)
+    request = dict(dm, op="register", strategy=sid, mode="managed", role="advisor",
+                   model=model, runtime="codex", thinking="high")
+    for wrong in [dict(sender="other"), dict(session="agent:main:feishu:group:other")]:
+        assert code(lambda: bridge.handle(dict(request, **wrong))) == "forbidden"
+    reg = bridge.handle(request)
     assert reg["step"] == "ready", reg
+    assert (reg["model"], reg["runtime"], reg["effective_thinking"]) == (model, "codex", "high")
+    assert len(sent) == (0 if direct else 1)
+    assert bridge.handle(request)["agent"] == reg["agent"]
+    assert len(platform.feishu.groups) == 1 and not ledger.instructions()
+    identity = invoke(dm, "strategy_query", strategy_id=sid)["identity"]
+    assert identity["decision_owner"] == "user" and identity["advisor"] == reg["agent"]
     ctx = dict(agent=bridge.host.registry.name(sid), session=bridge.host.route(sid), sender="owner")
     tools = invoke(ctx, "tools/list")
     assert "owner_prepare" in tools and "instruction_submit" not in tools
@@ -262,14 +289,15 @@ def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path):
     assert code(lambda: invoke(ctx, "owner_prepare", **dict(req, strategy_id=new["id"]))) == "forbidden"
     proposal = invoke(ctx, "owner_prepare", **req)
     assert invoke(ctx, "owner_prepare", **req) == proposal
-    assert len(sent) == 2 and not ledger.instructions()
+    assert len(sent) == (1 if direct else 2) and not ledger.instructions()
     assert sent[-1]["msg_type"] == "text"
     text = json.loads(sent[-1]["content"])["text"]
     assert f"确认 {proposal['code']}" in text and "普通通知" in text
     assert code(lambda: verify(ctx, proposal, "oc_other")) == "forbidden"
-    quoted = dict(body=dict(content=json.dumps({"text": "确认"})), root_id="om_2")
-    assert code(lambda: verify(ctx, proposal, reg["chat"], parent_id="om_1", **quoted)) == "forbidden"
-    posted = verify(ctx, proposal, reg["chat"], parent_id="om_2", **quoted)
+    ref = f"om_{len(sent)}"
+    quoted = dict(body=dict(content=json.dumps({"text": "确认"})), root_id=ref)
+    assert code(lambda: verify(ctx, proposal, reg["chat"], parent_id="om_other", **quoted)) == "forbidden"
+    posted = verify(ctx, proposal, reg["chat"], parent_id=ref, **quoted)
     assert posted["result"]["authorized"]
     assert posted == invoke(ctx, "owner_confirm", code=proposal["code"])
     assert len(ledger.instructions()) == 1

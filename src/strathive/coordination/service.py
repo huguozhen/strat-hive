@@ -163,7 +163,7 @@ class Bridge:
             if op == "register":
                 # A remote request cannot switch an existing manager or select an arbitrary chat.
                 result = self.host.register(payload["strategy"], payload["mode"], model=payload.get("model"),
-                                            role=payload.get("role", "manager"),
+                                            role=payload.get("role", "manager"), owner_request=True,
                                             runtime=payload.get("runtime"), thinking=payload.get("thinking"),
                                             display_name=payload.get("display_name"))
                 if result["error"]:
@@ -178,11 +178,6 @@ class Bridge:
                     return self._owner_tool(payload)
             require(tool in access.Principal("assistant", frozenset(access.ROLES["assistant"])).tools,
                     "assistant grant required", "forbidden")
-            if tool == "strategy_start":
-                item = self.host.registry.get(args["strategy_id"])
-                if not item or item.step != "ready":
-                    identity = self.host.call("strategy_query", {"strategy_id": args["strategy_id"]})["identity"]
-                    require(identity["decision_owner"] == "user", "finish onboarding before starting")
             result = self.host.call(tool, args)
             if tool in {"strategy_start", "strategy_set_state", "strategy_close", "strategy_liquidate"}:
                 self.wake.set()
