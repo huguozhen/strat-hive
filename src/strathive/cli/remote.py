@@ -6,11 +6,13 @@ import subprocess
 
 import typer
 
+from strathive.application.assessment import PerformanceStage
 from strathive.core.rules import LedgerError, require
 
 Listen = typer.Option(..., "--listen", help="监听地址 IP:端口，可重复，如 127.0.0.1:8765 与 192.168.1.20:8765。")
 AllowHost = typer.Option([], help="额外允许的 Host 头，如 hive.lan:8765。")
 AllowNetwork = typer.Option([], help="只接受这些来源网段（本机回环始终允许），如 192.168.1.0/24，可重复。")
+Stage = typer.Option(PerformanceStage.ARCHIVE, "--performance-stage", help="依次启用日档、期间复盘、授权投递、分项考核。")
 NoLedger = typer.Option(False, "--no-ledger", help="只提供行情工具，不打开账本。")
 
 
@@ -92,12 +94,14 @@ def install(root, output):
 
     @remote.command("serve", help="在给定地址提供 http://<地址>/mcp；同一进程服务全部地址，是账本唯一的业务写入者。")
     def serve(ctx: typer.Context, listen: list[str] = Listen, allow_host: list[str] = AllowHost,
-              allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger):
+              allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger,
+              performance_stage: PerformanceStage = Stage):
         from strathive.remote.server import serve as run
 
         serve_arguments(listen, allow_host, allow_network)
         require(no_ledger or ctx.obj.store.path.is_file(), "initialize the ledger with db init, or use --no-ledger",
                 "not_initialized")
+        ctx.obj.ledger.performance_stage = performance_stage
         run(ctx.obj.ledger, listen=listen, allowed_hosts=allow_host, networks=allow_network, ledger=not no_ledger)
 
     @remote.command("status", help="查看运行中服务的地址、Agent 调用、最近错误与行情会话；不显示令牌。")
@@ -123,10 +127,13 @@ def install(root, output):
 
     @service.command("register", help="安装或更新服务单元，记录监听参数；保留原有的启用状态。")
     def register(ctx: typer.Context, listen: list[str] = Listen, allow_host: list[str] = AllowHost,
-                 allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger):
+                 allow_network: list[str] = AllowNetwork, no_ledger: bool = NoLedger,
+                 performance_stage: PerformanceStage = Stage):
         from strathive import schedule
 
         arguments = serve_arguments(listen, allow_host, allow_network, no_ledger)
+        if not no_ledger and performance_stage != PerformanceStage.ARCHIVE:
+            arguments.extend(["--performance-stage", performance_stage.value])
         require(no_ledger or ctx.obj.store.path.is_file(), "initialize the ledger with db init, or use --no-ledger",
                 "not_initialized")
         _systemd(lambda: schedule.write_service(ctx.obj.store.path.resolve(), arguments))

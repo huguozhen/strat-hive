@@ -144,7 +144,8 @@ class InstructionUseCases:
                 "can_complete_expired": status == "expired" and authorized_quantity >= terms["quantity_min"],
                 "status": status, "revision_record": revision, "fills": evidence,
                 "filled_quantity": total, "remaining_quantity": max(0, terms["quantity_max"] - total),
-                "progress": progress, "completion_needs_review": status == "completed" and total < completion_target,
+                "progress": progress, "completion_target": completion_target,
+                "completion_needs_review": status == "completed" and total < completion_target,
                 "authorized": status in OPEN and self._authorized_at(tx, instruction, revision, strategy, now),
                 "events": events}
         return {**view, **execution(tx, view, revisions, now)}

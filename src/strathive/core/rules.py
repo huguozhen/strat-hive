@@ -140,6 +140,13 @@ class Balance:
         require(position.quantity <= MAX_INTEGER, "position quantity is out of range")
         position.basis += basis
 
+    def adjust_quantity(self, symbol, delta):
+        """A posted split, bonus or consolidation keeps the total book cost."""
+        position = self.positions.get(symbol)
+        require(position and 0 < position.quantity + delta <= MAX_INTEGER,
+                f"invalid quantity change for {symbol}", "ledger_conflict")
+        position.quantity += delta
+
     def sell(self, symbol, count):
         position = self.positions.get(symbol)
         require(position is not None and position.quantity >= count,

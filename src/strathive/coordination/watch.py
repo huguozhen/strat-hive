@@ -88,6 +88,7 @@ class Watch:
                     event INTEGER, kind TEXT, state TEXT, attempts INTEGER DEFAULT 0, updated REAL,
                     receipt TEXT, error TEXT, PRIMARY KEY(event,kind));
                 CREATE INDEX IF NOT EXISTS watch_queue ON action(kind,event) WHERE state='queued';
+                CREATE TABLE IF NOT EXISTS legacy_review_confirmation (event INTEGER PRIMARY KEY, proof TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS mute (
                     instance TEXT, sid INTEGER, kind TEXT, until_at REAL, PRIMARY KEY(instance,sid,kind));
             """)
@@ -158,11 +159,25 @@ class Watch:
     def report_status(self, sid, agent, event_id):
         return self._operate(sid, self._advisor(sid, agent), "status", {"event_id": REPORT + _identifier(event_id)})
 
-    def report_retry(self, sid, agent, event_id):
-        return self._operate(sid, self._advisor(sid, agent), "retry",
-                             {"event_id": REPORT + _identifier(event_id), "kind": "notify"})
+    def pending_reports(self, sid, agent):
+        """Outstanding deliveries bound to this appointment. No message text or credentials."""
+        binding = self._advisor(sid, agent)
+        with closing(self.connect()) as db:
+            rows = db.execute("""SELECT e.event_id,e.expires,a.state,a.error FROM event e JOIN action a ON a.event=e.id
+                                 WHERE e.instance=? AND e.sid=? AND e.binding=? AND e.event_id GLOB ?
+                                 AND a.kind='notify' AND a.state IN ('queued','processing','failed','unknown','awaiting_confirmation')
+                                 AND e.expires>? ORDER BY e.id""",
+                              (self.instance, sid, binding, REPORT + "[0-9]*", self.clock()))
+            return [dict(review_id=int(row["event_id"][len(REPORT):]), expires=row["expires"],
+                         state=row["state"], error=row["error"]) for row in rows
+                    if row["event_id"][len(REPORT):].isdecimal()]
 
-    def _operate(self, sid, binding, action, fields, *, role=None):
+    def report_retry(self, sid, agent, event_id, *, confirmation=None):
+        return self._operate(sid, self._advisor(sid, agent), "retry",
+                             {"event_id": REPORT + _identifier(event_id), "kind": "notify"},
+                             confirmation=confirmation)
+
+    def _operate(self, sid, binding, action, fields, *, role=None, confirmation=None):
         scope = self.instance, sid
         with closing(self.connect()) as db, db:
             if action == "status":
@@ -197,9 +212,13 @@ class Watch:
                 state = self._pending(db, scope, kind, row["expires"], row["event_id"])
                 # Safe only after a definite failure before sending. In particular
                 # never replay completed, unknown, muted, expired or running calls.
-                db.execute("""UPDATE action SET state=?,updated=?,error=NULL
-                              WHERE event=? AND kind=? AND state='failed'""",
-                           (state, self.clock(), row["id"], kind))
+                changed = db.execute("""UPDATE action SET state=?,updated=?,error=NULL
+                                     WHERE event=? AND kind=? AND (state='failed' OR
+                                     (state='awaiting_confirmation' AND ?))""",
+                                     (state, self.clock(), row["id"], kind, bool(confirmation))).rowcount
+                if changed and confirmation:
+                    db.execute("INSERT OR REPLACE INTO legacy_review_confirmation VALUES (?,?)",
+                               (row["id"], confirmation))
             view = self._view(db, self._find(db, scope, event["event_id"]))
         for kind in view["actions"]:
             self.signals[kind].set()
@@ -259,6 +278,11 @@ class Watch:
                            (*scope, kind, self.clock())).fetchone()
         return "muted" if muted else "queued"
 
+    def _verify_route(self, agent, chat):
+        targets = routes(json.loads(self.platform.config_path.read_text()))
+        require(targets.get(agent) == chat and list(targets.values()).count(chat) == 1,
+                "watch route changed", "route_changed")
+
     def _dispatch(self, row, kind):
         sid, event = row["sid"], json.loads(row["body"])
         if self.clock() >= row["expires"]:
@@ -266,9 +290,7 @@ class Watch:
         binding, agent, item, _ = self._binding(sid)
         chat = item.chat
         require(binding == row["binding"], "watch assignment changed", "forbidden")
-        targets = routes(json.loads(self.platform.config_path.read_text()))
-        require(targets.get(agent) == chat and list(targets.values()).count(chat) == 1,
-                "watch route changed", "route_changed")
+        self._verify_route(agent, chat)
         identity = self.host.call("strategy_query", {"strategy_id": sid})["identity"]
         require(self.host._eligible(identity, item.role) and
                 (item.role != "advisor" or identity.get("advisor") == agent),
@@ -286,6 +308,22 @@ class Watch:
                            f"{identity['name']} #{sid} · {event['observed_at']} · {event['event_id']}")
             self.platform.feishu.verify(chat)
         key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"strathive/{binding}/{kind}/{event['event_id']}"))
+        if event["event_id"].startswith(REPORT):
+            number = event["event_id"][len(REPORT):]
+            if number.isdecimal():
+                from .advisor_reviews import preflight
+                try:
+                    reason = preflight(self, sid, agent, int(number), row["confirmation"])
+                except Exception:
+                    # Sender has not run. A trusted retry can repeat the entire preflight.
+                    return "failed", None, "review_unverified"
+                if reason == "legacy_confirmation":
+                    return "awaiting_confirmation", None, reason
+                if reason == "delivery_disabled":
+                    return "failed", None, reason
+                if reason:
+                    return "suppressed", None, reason
+                self._verify_route(agent, chat)
         # Network probes above can take time. Check eligibility again at hand-off.
         require(self._binding(sid)[0] == binding, "watch assignment changed", "forbidden")
         with closing(self.connect()) as db:
@@ -307,7 +345,8 @@ class Watch:
     def process(self, kind):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT e.* FROM event e JOIN action a ON a.event=e.id
+            row = db.execute("""SELECT e.*,c.proof AS confirmation FROM event e JOIN action a ON a.event=e.id
+                                LEFT JOIN legacy_review_confirmation c ON c.event=e.id
                                 WHERE e.instance=? AND a.kind=? AND a.state='queued' ORDER BY e.id LIMIT 1""",
                              (self.instance, kind)).fetchone()
             if not row:

@@ -344,6 +344,8 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
     async def status(request: Request):
         view = {key: value for key, value in (record or {}).items() if key != "admin_secret"}
         view.update(server.activity.view(), agents_configured=len(registry.config.get("agents", {})))
+        if ledger:
+            view["performance_stage"] = app.performance_stage.value
         if market is not None:
             view["market"] = await anyio.to_thread.run_sync(market_status, market)
         if notifier is not None:
@@ -447,12 +449,14 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
         market = Proxy(app.data) if isinstance(app.data, Loopback) else market_service(app.data, access.load().get("market"))
         notifier = None
         valuations = None
+        closes = None
         try:
             if ledger:
                 from .notify import Notifier
-                from .valuations import ValuationWorker
+                from .valuations import CloseWorker, ValuationWorker
                 notifier = Notifier(app)
                 valuations = ValuationWorker(app)
+                closes = CloseWorker(app)
             asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
                                 networks=allowed, record=record, ledger=ledger, notifier=notifier)
             if not isinstance(market, Proxy):
@@ -460,10 +464,13 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
             if notifier is not None:
                 notifier.start()
                 valuations.start()
+                closes.start()
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
             config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
             _Server(config).run(sockets=sockets)
         finally:
+            if closes is not None:
+                closes.stop()
             if valuations is not None:
                 valuations.stop()
             if isinstance(market, Proxy):

@@ -19,7 +19,9 @@ CATALOG = [
 
 @pytest.fixture
 def ledger(tmp_path):
+    from strathive.application.assessment import PerformanceStage
     app, store = build(tmp_path / "ledger.sqlite3")
+    app.performance_stage = PerformanceStage.ASSESSMENT
     store.initialize()
     store.catalog.prepare(CATALOG)
     return app

@@ -5,17 +5,47 @@ import sqlite3
 
 from strathive.core.rules import require
 
-CURRENT = "1001"
+CURRENT = "1002"
 CONVERTIBLE = "0007"
 OLDER = {"0001", "0002", "0003", "0004", "0005", "0006"}
-COUNTED = ("account", "strategy", "run", "trade", "instruction", "event_log", "notification_cursor")
+COUNTED = ("account", "strategy", "run", "trade", "instruction", "event_log", "notification_cursor",
+           "assessment", "benchmark_point", "service_observation", "strategy_review", "close_batch",
+           "strategy_close", "ledger_issue", "decision_revision", "hypothesis_revision")
+
+
+def compatible(db, revision):
+    """Check the structure appropriate for the source version without writing a probe row."""
+    from sqlalchemy import UniqueConstraint
+    from .schema import BASE_TABLES, metadata
+
+    expected = BASE_TABLES if revision in {"1000", "1001"} else set(metadata.tables)
+    actual = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if actual.intersection(metadata.tables) != expected:
+        return False
+    for name in expected:
+        table = metadata.tables[name]
+        fields = db.execute(f'PRAGMA table_info("{name}")').fetchall()
+        if [(r[1], r[2].upper(), bool(r[3]), bool(r[5])) for r in fields] != [
+                (c.name, str(c.type), not c.nullable, c.primary_key) for c in table.columns]:
+            return False
+        indexes = db.execute(f'PRAGMA index_list("{name}")').fetchall()
+        if not {i.name for i in table.indexes if i.unique} <= {r[1] for r in indexes if r[2]}:
+            return False
+        unique = {tuple(col[0] for col in db.execute("SELECT name FROM pragma_index_info(?) ORDER BY seqno", (r[1],)))
+                  for r in indexes if r[3] == "u"}
+        if unique != {tuple(c.columns.keys()) for c in table.constraints if isinstance(c, UniqueConstraint)}:
+            return False
+        foreign = {(r[3], r[2], r[4]) for r in db.execute(f'PRAGMA foreign_key_list("{name}")')}
+        if foreign != {(fk.parent.name, fk.column.table.name, fk.column.name) for fk in table.foreign_keys}:
+            return False
+    return True
 
 
 def _format(revision, tables):
     if not tables:
         return "empty", "选择或新建账本：strathive setup。"
-    if revision == "1000":
-        return "strategy", "停写后运行 db init，自动备份并升级到 1001。"
+    if revision in {"1000", "1001"}:
+        return "upgrade-required", "停写后运行 db init，自动备份并升级到 1002。"
     if revision == CURRENT:
         return "strategy", "已是单策略账本，无需转换。"
     if revision == CONVERTIBLE:
@@ -53,6 +83,7 @@ def inspect(path, summary=False):
             if "alembic_version" in tables:
                 rows = db.execute("SELECT version_num FROM alembic_version").fetchall()
                 revision = rows[0][0] if len(rows) == 1 else None
+            invalid = revision in {"1000", "1001", CURRENT} and not compatible(db, revision)
             result["integrity"] = db.execute("PRAGMA quick_check").fetchone()[0]
             result["records"] = {name: db.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]
                                  for name in COUNTED if name in tables}
@@ -69,7 +100,9 @@ def inspect(path, summary=False):
         return result
     result["revision"] = revision
     result["format"], result["next_step"] = _format(revision, tables - {"alembic_version"} if revision else tables)
-    if revision is None and tables:
+    if invalid:
+        result["format"], result["next_step"] = "unknown", "账本结构与格式标识不符。停止切换并核对备份。"
+    elif revision is None and tables:
         result["format"], result["next_step"] = "unknown", "缺少格式标识。停止切换，保留文件并联系维护者。"
     if result["integrity"] != "ok":
         result["next_step"] = "完整性检查未通过。停止切换，用最近一次可用备份核对。"

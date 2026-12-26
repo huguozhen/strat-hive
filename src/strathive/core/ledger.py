@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal, localcontext
 
+from .adjustments import Adjustments, issue_history
 from .requests import recoverable_write
 from . import events
 from .instructions import OPEN, InstructionUseCases, trade_identity
@@ -47,7 +48,7 @@ def resolve(find, value):
     return candidates[0]
 
 
-class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCases, MonitoringUseCases):
+class Ledger(Adjustments, Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCases, MonitoringUseCases):
     """统一的账本业务入口，CLI 和其他客户端共用这里的校验与事务。"""
 
     def __init__(self, store):
@@ -289,10 +290,10 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
                 "successor_strategy_id": successor_strategy_id,
                 "successor": projections.get(str(successor_strategy_id)), "cancelled_instruction_ids": cancelled}
 
-    @staticmethod
-    def _event(tx, account_id, kind, at, amount=0, strategy_id=None, details=None, successor_strategy_id=None):
+    def _event(self, tx, account_id, kind, at, amount=0, strategy_id=None, details=None, successor_strategy_id=None):
+        details = {"recorded_at": self.now(), "actor": self.actor, **(details or {})}
         return tx.add("ledger_event", account_id=account_id, strategy_id=strategy_id,
-                      kind=kind, amount=amount, effective_at=at, details=details or {}, successor_strategy_id=successor_strategy_id)
+                      kind=kind, amount=amount, effective_at=at, details=details, successor_strategy_id=successor_strategy_id)
 
     def move(self, account_id, kind, amount, effective_at):
         require(kind in {"deposit", "withdraw"}, "unknown cash operation")
@@ -303,6 +304,18 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
             self._touch_account(tx, account_id)
             rebuild(tx, account_id)
             return {**event, "amount": money_text(amount)}
+
+    def _verified_flow_prices(self, tx, account_id, strategy_id, prices):
+        if not any(p.get("valuation_rule") == "cash_flow_close_v1" for p in prices.values()):
+            return prices
+        # Unposted events can invalidate a carried mark. A valid receipt will
+        # be checked a second time by ordered replay at the actual flow event.
+        blocked = {r["symbol"] for r in issue_history(tx, account_id, self.now(), strategy_id)
+                   if not r["is_lead"] and not r["resolution"]}
+        if any(f["candidate_strategy_id"] in (None, strategy_id)
+               for f in tx.find("trade_fact", account_id=account_id, resolved_trade_id=None)):
+            blocked.add(None)
+        return {s: p for s, p in prices.items() if None not in blocked and s not in blocked}
 
     def _strategy_cash_flow(self, tx, strategy_id, kind, amount, reason, expected_revision,
                             *, at, prices, ledger_revision):
@@ -325,6 +338,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
             pending = tx.find("trade_fact", account_id=account["id"], resolved_trade_id=None)
             require(not any(f["candidate_strategy_id"] in (None, strategy_id) for f in pending),
                     "resolve outstanding fills before releasing cash", "ledger_conflict")
+        prices = self._verified_flow_prices(tx, account["id"], strategy_id, prices)
         details = dict(prices=prices, recorded_at=self.now(), actor=self.actor, reason=reason)
         event = self._event(tx, account["id"], kind, at, amount, strategy_id, details)
         updated = tx.update("strategy", strategy_id, revision=strategy["revision"] + 1)
@@ -497,12 +511,14 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
                             for rid in sorted({current_link, link} - {None})}.values():
             self._touch_instruction_progress(tx, revision_id, now, trade_id, changed=True,
                                              notify=bool(details) or link != current_link)
-        self._touch_account(tx, account["id"])
-        rebuild(tx, account["id"])
-        self._after_fill_change(tx, account["id"], trade["strategy_id"])
+        self._touch_account(tx, account["id"])  # preserve the legacy review signature
+        if details:
+            rebuild(tx, account["id"])
+            self._after_fill_change(tx, account["id"], trade["strategy_id"])
         tx.add("trade_audit", account_id=account["id"], strategy_id=strategy["id"], trade_id=trade_id,
                action="edit", reason=correction_reason, recorded_at=now,
-               previous={**previous, "effective_at": old_at}, result={**trade, "effective_at": effective_at})
+               previous={**previous, "effective_at": old_at, "event_details": event["details"]},
+               result={**trade, "effective_at": effective_at})
         return self._present_trade(trade, event, instrument, tx)
 
     def delete_trade(self, trade_id, *, reason="", request_id=None):
@@ -514,6 +530,8 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         event = tx.get("ledger_event", trade_id)
         for fact in tx.find("trade_fact", resolved_trade_id=trade_id):
             tx.update("trade_fact", fact["id"], resolved_trade_id=None)
+            tx.add("trade_fact_link", account_id=fact["account_id"], fact_id=fact["id"],
+                   trade_id=None, recorded_at=self.now())
         tx.remove("trade", trade_id)
         tx.remove("ledger_event", trade_id)
         tx.remove_unused_instrument(trade["symbol"])
@@ -524,7 +542,7 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
         self._after_fill_change(tx, event["account_id"], trade["strategy_id"])
         tx.add("trade_audit", account_id=event["account_id"], strategy_id=trade["strategy_id"], trade_id=trade_id,
                action="void", reason=reason, recorded_at=now,
-               previous={**trade, "effective_at": event["effective_at"]})
+               previous={**trade, "effective_at": event["effective_at"], "event_details": event["details"]})
         return {"id": trade_id, "deleted": True}
 
     def trade_audit(self, trade_id):
@@ -546,13 +564,13 @@ class Ledger(Liquidation, StrategyUseCases, InstructionUseCases, TradeFactUseCas
             current = tx.get("account", account_id)["current"]
             return self._compare_reconciliation(tx, account_id, current, cash, positions, cost_basis)
 
-    def _compare_reconciliation(self, tx, account_id, current, cash, positions, cost_basis):
+    def _compare_reconciliation(self, tx, account_id, current, cash, positions, cost_basis, *, normalized=False):
         cash = money(cash, "broker cash")
         require(isinstance(positions, (list, tuple)), "positions must be an array")
         expected = {p["symbol"]: p for p in current["positions"]}
         external = {}
         for row in positions:
-            symbol = self._instrument(tx, row["security"])["symbol"]
+            symbol = row["security"] if normalized else self._instrument(tx, row["security"])["symbol"]
             require(symbol not in external, f"duplicate broker position: {symbol}")
             count = quantity(row["quantity"], positive=False)
             unit_cost = row.get("unit_cost")

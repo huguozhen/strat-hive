@@ -3,9 +3,10 @@
 from datetime import datetime, timedelta, time, date
 
 from . import events
+from .adjustments import issue_history
 from .replay import snapshot_at
 from .requests import recoverable_write
-from .rules import SHANGHAI, decimal, quantity, require, timestamp
+from .rules import SHANGHAI, LedgerError, decimal, quantity, require, timestamp
 from .strategies import state_at, version_at
 
 KINDS = {"confirmation", "no_signal", "decision", "pre_trade_review", "started", "finished", "failed", "execution_resolved", "heartbeat"}
@@ -80,6 +81,9 @@ class MonitoringUseCases:
                 return rows[0]
         at = timestamp(occurred_at) if occurred_at is not None else now
         require(at <= now, "activity cannot be in the future")
+        if kind in {"decision", "pre_trade_review"}:
+            require(state_at(tx, strategy, at) not in {"paused", "closed"},
+                    "no new decisions or plans while inactive", "ledger_conflict")
         require(strategy["closed_at"] is None or at < strategy["closed_at"], "activity occurred after closing", "ledger_conflict")
         require(strategy["started_at"] is None or at >= strategy["started_at"], "activity precedes strategy start", "ledger_conflict")
         version = version_at(tx, strategy, at)
@@ -101,10 +105,12 @@ class MonitoringUseCases:
         require(at <= now, "broker snapshot cannot be in the future")
         require(isinstance(source, str) and source.strip(), "broker snapshot source is required")
         current = snapshot_at(tx, account_id, at)
-        comparison = self._compare_reconciliation(tx, account_id, current, cash, positions, cost_basis)
+        require(isinstance(positions, (list, tuple)), "positions must be an array")
+        normalized = [{**p, "security": self._instrument(tx, p["security"])["symbol"]} for p in positions]
+        comparison = self._compare_reconciliation(tx, account_id, current, cash, normalized, cost_basis, normalized=True)
         return tx.add("reconciliation", account_id=account_id, snapshot_at=at, recorded_at=now,
                       source=source, ledger_revision=account["ledger_revision"],
-                      snapshot={"cash": cash, "positions": positions, "cost_basis": cost_basis},
+                      snapshot={"cash": cash, "positions": positions, "cost_basis": cost_basis, "normalized": normalized},
                       result={**comparison, "comparison_version": 1})
 
     def reconciliations(self, account_id=None, *, reconciliation_id=None):
@@ -155,27 +161,73 @@ class MonitoringUseCases:
                   "healthy" if last is not None else "unknown")
         return {"status": health, "last_activity": last, "deadline": deadline, "policy": policy}, problems
 
+    def _trust(self, tx, account, as_of, max_age=None, *, known_at=None, strategy_id=None):
+        """Keep legacy one-clock reports stable. Recheck the original broker cutoff for archive queries."""
+        return self._trust_reader(tx, account, as_of, known_at)(as_of, max_age, strategy_id=strategy_id)
+
+    def _trust_reader(self, tx, account, through, known_at):
+        """Read one account's evidence once per transaction, then evaluate multiple strategy cutoffs."""
+        aid = account["id"]
+        known = known_at or through
+        rows = [r for r in tx.range("reconciliation", "snapshot_at", None, through, account_id=aid)
+                if r["recorded_at"] <= known]
+        rechecked = {}
+        links = {}
+        if known_at is not None:
+            for link in tx.find("trade_fact_link", account_id=aid):
+                # A first unlink without a prior link denotes a pre-migration assignment.
+                links.setdefault(link["fact_id"], link["trade_id"] is None)
+                if link["recorded_at"] <= known:
+                    links[link["fact_id"]] = link["trade_id"] is not None
+        unresolved = [f for f in tx.range("trade_fact", "occurred_at", None, through, account_id=aid)
+                      if f["received_at"] <= known and not links.get(f["id"], f["resolved_trade_id"] is not None)]
+        open_issues = [item for item in issue_history(tx, aid, known) if not item["is_lead"] and not item["resolution"]]
+
+        def at(as_of, max_age=None, *, strategy_id=None):
+            require(as_of <= through, "trust cutoff outside the selected history")
+            latest = next((r for r in reversed(rows) if r["snapshot_at"] <= as_of), None)
+            revised = bool(latest and latest["ledger_revision"] != account["ledger_revision"])
+            if revised and known_at is not None:
+                if latest["id"] not in rechecked:
+                    rechecked[latest["id"]] = self._recheck(tx, aid, latest, known)
+                latest = rechecked[latest["id"]]
+                revised = bool(latest.get("recheck_unavailable"))
+            facts = [f["id"] for f in unresolved if f["occurred_at"] <= as_of]
+            pending = [item["id"] for item in open_issues if item["occurred_at"] <= as_of
+                       and (strategy_id is None or item["strategy_id"] in (None, strategy_id))]
+            return self._trust_result(latest, revised, facts, pending, as_of, max_age)
+        return at
+
+    def _recheck(self, tx, aid, latest, known):
+        broker = latest["snapshot"]
+        current = snapshot_at(tx, aid, latest["snapshot_at"], known_at=known)
+        try:
+            compared = self._compare_reconciliation(tx, aid, current, broker["cash"],
+                broker.get("normalized", broker["positions"]), broker["cost_basis"],
+                normalized="normalized" in broker)
+            return {**latest, "result": {**compared, "comparison_version": 1}}
+        except LedgerError:
+            # Older snapshots can contain an ambiguous or removed security name.
+            return {**latest, "recheck_unavailable": True}
+
     @staticmethod
-    def _trust(tx, account, as_of, max_age=None):
-        rows = [r for r in tx.find("reconciliation", account_id=account["id"])
-                if r["snapshot_at"] <= as_of and r["recorded_at"] <= as_of]
-        latest = max(rows, key=lambda r: (r["snapshot_at"], r["id"]), default=None)
-        facts = [f["id"] for f in tx.find("trade_fact", account_id=account["id"])
-                 if f["resolved_trade_id"] is None and f["occurred_at"] <= as_of and f["received_at"] <= as_of]
+    def _trust_result(latest, revised, facts, pending, as_of, max_age):
         issues = []
-        stale = bool(latest and (latest["ledger_revision"] != account["ledger_revision"] or
+        stale = bool(latest and (revised or
                      (max_age is not None and as_of >= offset(latest["snapshot_at"], max_age))))
-        different = bool(latest and latest["result"]["differences"])
+        different = bool(latest and (latest["result"]["differences"] or latest.get("recheck_unavailable")))
         if stale:
             issues.append(issue("reconciliation_stale", reconciliation_id=latest["id"]))
         if different:
             issues.append(issue("reconciliation_difference", reconciliation_id=latest["id"]))
         for fact in facts:
             issues.append(issue("pending_trade_fact", fact_id=fact))
-        status = ("pending_facts" if facts else "different" if different else "stale" if stale else
-                  "current" if latest and max_age is not None else "unknown")
+        if pending:
+            issues.append(issue("pending_ledger_issue"))
+        status = ("pending_facts" if facts else "pending_issues" if pending else "different" if different else
+                  "stale" if stale else "current" if latest and max_age is not None else "unknown")
         return {"status": status, "latest": latest, "stale": stale, "different": different,
-                "pending_facts": facts, "scope": "account"}, issues
+                "pending_facts": facts, "pending_issues": pending, "scope": "account"}, issues
 
     def _assess(self, tx, strategy, at):
         if strategy["account_id"] is None:
@@ -186,7 +238,8 @@ class MonitoringUseCases:
         policy = policy_at(tx, strategy["id"], at)
         config = policy["configuration"] if policy else {}
         health, activity_issues = self._health(tx, strategy, at, config, policy)
-        trust, ledger_issues = self._trust(tx, account, at, config.get("reconciliation_seconds"))
+        trust, ledger_issues = self._trust(tx, account, at, config.get("reconciliation_seconds"),
+                                           strategy_id=strategy["id"])
         instruction_issues = []
         sent = events.deliveries(tx, strategy_id=strategy["id"])
         for row in tx.find("instruction", strategy_id=strategy["id"]):

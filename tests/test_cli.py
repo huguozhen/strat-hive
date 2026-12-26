@@ -21,8 +21,8 @@ def invoke(db, *args):
 def test_admin_cli_envelope_backup_and_restore(tmp_path):
     from strathive.bootstrap import build
     db = tmp_path / "ledger.db"
-    assert invoke(db, "db", "init")["revision"] == "1001"
-    assert invoke(db, "db", "init")["revision"] == "1001"
+    assert invoke(db, "db", "init")["revision"] == "1002"
+    assert invoke(db, "db", "init")["revision"] == "1002"
     assert invoke(db, "security", "lookup", "000001")["market"] == "SZ"
     assert invoke(db, "security", "lookup", "SH.510300")["kind"] == "etf"
     bad = command(db, "security", "lookup", "不存在")

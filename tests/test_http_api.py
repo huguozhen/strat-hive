@@ -71,6 +71,21 @@ def every_http_tool(clock, account, strategy):
         ("strategy_fee_query", {"strategy_id": strategy, "security": "159915", "side": "buy", "quantity": 100, "price": "3"}),
         ("strategy_performance", {"strategy_id": strategy, "offline": True}),
         ("review_query", {"strategy_id": strategy}),
+        ("performance_period", {"strategy_id": strategy, "start": clock.at, "as_of": clock.at}),
+        ("performance_compare", {"strategy_ids": [strategy], "start_date": "2026-11-01", "end_date": "2026-11-01"}),
+        ("assessment_query", {"strategy_id": strategy}),
+        ("review_visualization", {"strategy_id": strategy, "review_id": 1}),
+        ("position_history", {"strategy_id": strategy, "start_date": "2026-11-01", "end_date": "2026-11-01"}),
+        ("position_cycles", {"strategy_id": strategy, "start_date": "2026-11-01", "end_date": "2026-11-01"}),
+        ("account_history", {"account_id": account, "start_date": "2026-11-01", "end_date": "2026-11-01"}),
+        ("decision_query", {"strategy_id": strategy}),
+        ("hypothesis_query", {"strategy_id": strategy}),
+        ("hypothesis_record", {"strategy_id": strategy, "operation": "create", "record": {}, "request_id": "invalid"}),
+        ("decision_link", {"strategy_id": strategy}),
+        ("issue_record", {"strategy_id": strategy, "kind": "other", "source": "broker", "reference": "test",
+                          "occurred_at": clock.at, "reason": "check", "evidence": "document", "request_id": "issue"}),
+        ("issue_query", {"account_id": account, "limit": 1, "cursor": None}),
+        ("asset_adjustment_query", {"account_id": account, "limit": 1, "cursor": None}),
         ("advisory_query", {"strategy_id": strategy}),
         ("account_query", {"account_id": account}),
         ("pending_fill_query", {"account_id": account}),
@@ -112,6 +127,9 @@ def test_http_and_mcp_return_identical_results_and_errors(service):
         over_http = http_calls(base, credential, subset)
         for (tool, _), left, right in zip(subset, over_mcp, over_http):
             assert left == right, tool
+            if tool in {"issue_query", "asset_adjustment_query"}:
+                assert set(right["result"]) == {"items", "total", "next_cursor"}
+                assert len(right["result"]["items"]) <= 1
         successes += sum("result" in r for r in over_http)
     assert successes >= 18
 

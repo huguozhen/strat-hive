@@ -49,3 +49,13 @@
 ## 调资与收益
 
 strategy_query 的 assets.cash_flows 提供本策略调资流水。用 event_feed 按游标订阅 strategy.cash_flow 后重新查询余额。交易成本由 strategy_fee_query 提供。strategy_performance 的 net_cash_flow 只统计中途净流入，profit 已剔除该部分。return_basis 为 time_weighted 时按每笔调资切段计算收益率。missing_cash_flow_valuation 表示中间缺价，capital_restarted 表示全部抽回后重新投入，此时按 return_periods 的 series 分段解读，不要把缺失收益率报成零。
+
+## 投资记录和期间复盘
+
+- 先用 `position_history`、`position_cycles` 按 `strategy_id`、`start_date`、`end_date` 查实际交易日及持仓轮次。含首尾日。用完整 `symbol` 筛选证券。翻页回传 `next_cursor` 到 `cursor`。改量后以当前成交归属为准，旧编号和判断仍留在旧稿。
+- 查 `performance_period` 时二选一，传首末交易日，或传 `start`、`as_of` 的行为窗口。默认按已完成收盘计量，`mode=exact` 缺端点就标明缺失。区分 `assets.period` 与 `assets.since_start`。空值、待核或覆盖不足必须说明。费用已计入贡献。
+- `decision_query` 和 `hypothesis_query` 仅查获权策略。后者支持 `due_only=true`。变更跟踪状态和验证结论分别记录，确认采用的假设引用原编号和版本。未核清的线索用 `issue_record` 提交，独立于真实成交。
+- `assessment_query` 查已登记的考核条件和任期。未预先约定的达标线不能追溯使用。`review_query` 查原稿及是否过期，同系列另传 `compare_id` 对照修订。`review_visualization` 返回可本地打开的 HTML，含策略私有内容，只向已授权对象展示。
+- `position_cycles` 的 `coverage=partial` 表示缺少日档，先看 `missing_dates` 和 `reasons`，不能按空仓处理。历史修订需区分待重算、已被替代和交易日已撤销。
+- 新版复盘须已开放 `review` 阶段。按收盘与行为截止分别查 `trust_by_cutoff`。查看 `execution.completion_needs_review` 和 `research.target_coverage`，把无目标、无关联、已撤回和待核样本列清。考核期不完整时只报告实际覆盖与观察值。不计算总分。
+- `review_query` 传 `limit`（1–100）从最新报告开始分页，用 `next_before_id` 作为下一次的 `before_id`。

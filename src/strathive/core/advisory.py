@@ -188,7 +188,9 @@ def check(app, tx, strategy_id, source, *, security, side, count, price, intent_
         prior = _revision(tx, strategy_id, intent_id, expected_revision, latest=True)
         require((prior["symbol"], prior["side"]) == (symbol, side), "new symbol or side requires a new intent")
         revision = prior["revision"] + 1
+    from .research import environment
     scenario = estimate(app, tx, strategy, now, symbol, side, count, price, invalidation, prices)
+    scenario["observed"] = environment(app, tx, strategy, now, prices)
     return _record(tx, strategy_id, source, now, CHECK, f"D{intent_id} v{revision} {symbol} {side} {count} × {price}",
                    intent_id=intent_id, revision=revision, symbol=symbol, side=side, quantity=count, price=price,
                    thesis=thesis, invalidation=invalidation, counterargument=counterargument, evidence=evidence,
@@ -205,7 +207,7 @@ def checked(tx, strategy_id, intent_id, revision, now):
 
 
 def respond(app, tx, strategy_id, source, confirmation, *, intent_id, revision, decision,
-            reason="", exception="", valid_until=None, instruction_id=None):
+            reason="", exception="", valid_until=None, instruction_id=None, adoption=None, environment=None):
     """Only called by the authenticated user command handler, never a generic activity."""
     user_strategy(tx, strategy_id)
     now = app.now()
@@ -230,10 +232,21 @@ def respond(app, tx, strategy_id, source, confirmation, *, intent_id, revision, 
                          symbol=review["symbol"], side=review["side"])
         require(orders, "instruction does not match intent")
         order_revision = app._current_instruction_revision(tx, orders[0])["id"]
-    return _record(tx, strategy_id, source, now, RESPONSE, f"D{intent_id} v{revision} {decision}",
-                   intent_id=intent_id, revision=revision, decision=decision, reason=reason, exception=exception,
-                   valid_until=end, confirmation=confirmation, instruction_id=instruction_id,
-                   instruction_revision_id=order_revision)
+    event = _record(tx, strategy_id, source, now, RESPONSE, f"D{intent_id} v{revision} {decision}",
+                    intent_id=intent_id, revision=revision, decision=decision, reason=reason, exception=exception,
+                    valid_until=end, confirmation=confirmation, instruction_id=instruction_id,
+                    instruction_revision_id=order_revision)
+    if decision != "exception":
+        from .research import user_decision
+        detail = dict(symbol=review["symbol"], action=review["side"] if decision == "accept" else decision,
+                      reason=reason, **{k: v for k, v in (adoption or {}).items() if k != "adopt_check"})
+        if (adoption or {}).get("adopt_check"):
+            detail.update(thesis=review["thesis"], invalidation=review["invalidation"])
+        if instruction_id:
+            detail["target_quantity"] = tx.get("instruction_revision", order_revision)["terms"]["quantity_max"]
+        event["decision_ref"] = user_decision(app, tx, strategy_id, source, detail, confirmation,
+                                              response=event, intent=review, env=environment)
+    return event
 
 
 def link(app, tx, strategy_id, source, confirmation, *, trade_id, intent_id, revision, expected_link_id=None):
