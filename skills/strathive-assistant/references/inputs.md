@@ -71,6 +71,9 @@ strategy_query 的 assets.cash_flows 提供本策略调资流水。用 event_fee
 
 ## 投资记录和期间复盘
 
+- 有本策略研究权限时在 `performance_period` 传 `supplement={}` 看只读附录。`orders` 按指令编号去重，承接、新发、有成交、终结可能重叠。最低缺口看 `minimum_shortfall`，上限空间 `headroom` 不代表还有交易授权。`evidence` 区分有指令、已关联、事前有效、可核目标和事后关联。无样本时比例为空。
+- 日期查询默认补充末日收盘后至当天结束、且不晚于现在的材料。可传 `supplement.materials_until` 提前截止。巡检的 `evidence.topic` 填主题，盘后活动的 `evidence.review_section` 用 `summary`、`followup` 或 `next_plan`。附录只供查阅，不进原报告签名、自动投递或正式考核。
+
 - 先用 `position_history`、`position_cycles` 按 `strategy_id`、`start_date`、`end_date` 查实际交易日及持仓轮次。含首尾日。用完整 `symbol` 筛选证券。翻页回传 `next_cursor` 到 `cursor`。改量后以当前成交归属为准，旧编号和判断仍留在旧稿。
 - 查 `performance_period` 时二选一，传首末交易日，或传 `start`、`as_of` 的行为窗口。默认按已完成收盘计量，`mode=exact` 缺端点就标明缺失。区分 `assets.period` 与 `assets.since_start`。空值、待核或覆盖不足必须说明。费用已计入贡献。
 - `decision_query` 和 `hypothesis_query` 仅查获权策略。后者支持 `due_only=true`。变更跟踪状态和验证结论分别记录，确认采用的假设引用原编号和版本。未核清的线索用 `issue_record` 提交，独立于真实成交。

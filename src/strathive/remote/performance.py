@@ -58,6 +58,12 @@ def public_period(result):
 
 
 @with_config(STRICT)
+class Supplement(TypedDict, total=False):
+    """Optional, private and unsaved. An empty object selects the default appendix."""
+    materials_until: Time
+
+
+@with_config(STRICT)
 class Window(TypedDict):
     start: Time
     as_of: Time
@@ -152,13 +158,14 @@ class PerformanceTools:
 
     def performance_period(self, strategy_id: int, start: Time | None = None, as_of: Time | None = None,
                            start_date: Day | None = None, end_date: Day | None = None, series: str = "default",
-                           mode: Literal["close", "exact"] = "close"):
-        """读取已归档的期间、累计、归因、判断与考核。选首末交易日，或传 start 和 as_of。保存报告时原样回传 window 和 signature。"""
+                           mode: Literal["close", "exact"] = "close", supplement: Supplement | None = None):
+        """读取已归档的期间、累计、归因、判断与考核。选首末交易日，或传 start 和 as_of。传 supplement={} 另看未存档的私有复盘。保存只回传原 window 和 signature。"""
         self.app.performance_stage.require_reviews()
         scope = periods.window(self.app.now(), start, as_of, start_date, end_date, series, mode)
         with self.app.store.transaction() as tx:
-            strategy = self.principal.strategy(tx, strategy_id)
-            result = periods.analysis(self.app, tx, strategy, scope)
+            strategy = (self._research_scope(tx, strategy_id) if supplement is not None
+                        else self.principal.strategy(tx, strategy_id))
+            result = periods.analysis(self.app, tx, strategy, scope, supplement=supplement)
             return result if can_research(self.principal, strategy_id) else public_period(result)
 
     def _period_save(self, strategy_id, request_id, scope, content, previous_id, expected_signature,

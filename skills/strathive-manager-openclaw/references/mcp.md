@@ -37,10 +37,18 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 
 1. 开盘前：`strategy_query` 确认策略状态与版本；`market_watch_set` 登记计划跟踪的证券。
 2. 盘中每轮：批量 `market_snapshot`（同一轮的证券放在一次请求里），在分钟边界后用 `intraday_bars` 取最近已收 K 线。数据为 `stale`、缺分钟或来源报错时记为"数据不足"，不据此下结论。
-3. 有判断就记录：`strategy_activity_add`（无信号或观察）或 `instruction_submit`（计划），附行情时点。之后用 `event_feed` 读取成交、完结、不做或到期。
-4. 收盘后用 `strategy_performance` 查看收益并向管家提交复盘材料。
+3. 无信号登记巡检。有决定时用下节的成组或单笔方式留痕。之后用 `event_feed` 读取成交、完结、不做或到期。
+4. 收盘后查 `performance_period`，支持时传 `supplement={}`。同时查 `position_cycles` 和 `hypothesis_query(due_only=true)`，向管家提交收益、缺证和跟进材料。未开放时用 `strategy_performance` 查看累计值并标明限制。
 
 ## 决策、证据与假设
+
+单笔在 `instruction_submit` 的正常参数中附以下 `decision` 示例。换成真实判断和当时实际采用的输入。若只写活动摘要，系统不会创建决定。内嵌输入与 `evidence.data_v1` 二选一。参考价用同标的未复权元价，`scope` 填完整代码，`unit` 填 `CNY`。
+
+```json
+{"symbol":"SZ.159915","action":"buy","target_quantity":100,"thesis":"趋势延续","invalidation":"回落至突破点以下","rule":"trend-v2","inputs":[{"key":"reference_price","scope":"SZ.159915","unit":"CNY","value":"2.45","source":"snapshot","version":"sample-01","observed_at":"2026-11-02T09:31:00+08:00","available_at":"2026-11-02T09:31:01+08:00"}]}
+```
+
+按回执 `decision.decision_id` 与 `decision.revision` 核对，引用时用 `decision_id` 与 `decision_revision`。一次决定分两单时目标是两单合计，不能分别加总两份相同目标。逻辑变化传 `logic_changed=true` 并写新判断和失效条件。下一次复核条件写 `next_check`。
 
 `strategy_activity_add` 可一次提交一组决定。同策略同来源的外部事件号须稳定。重试保持原内容，改单项传该项 `decision_id` 和 `expected_revision`。
 

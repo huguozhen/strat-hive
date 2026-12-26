@@ -191,7 +191,7 @@ def _execution_context(app, tx, sid, start, end, execution, views):
     return {r["id"]: r["details"].get("recorded_at") for r in receipts}
 
 
-def analysis(app, tx, strategy, scope, *, formal=None):
+def analysis(app, tx, strategy, scope, *, formal=None, supplement=None):
     """Compute only from committed inputs. Do not bind the signature to read time or account revision."""
     sid = strategy["id"]
     start, end = scope["start"], scope["as_of"]
@@ -261,9 +261,15 @@ def analysis(app, tx, strategy, scope, *, formal=None):
         managers=segments(assets, roles.get("manager", []), "subject"),
         methods=segments(assets, timeline["methods"], "version_id"))
     signatures = {k: digest(v) for k, v in material.items()}
-    return dict(format_version=PERIOD_VERSION, strategy_id=sid, window=scope, known_at=known, **material,
+    result = dict(format_version=PERIOD_VERSION, strategy_id=sid, window=scope, known_at=known, **material,
                 signature=digest([PERIOD_VERSION, sid, scope, signatures]), sections=signatures,
                 blocked=bool(trust_flags or assets["status"] in {"stale", "provisional"}))
+
+    # Keep optional, unsaved analysis outside every v2 signature and stale check.
+    if supplement is not None:
+        from .review_supplement import build
+        result["supplement"] = build(app, tx, result, views, trades, supplement)
+    return result
 
 
 def save(app, tx, sid, scope, expected, previous_id, content, *, advisory=False, kind="review"):

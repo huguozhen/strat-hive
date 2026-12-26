@@ -17,8 +17,8 @@
 - 按[策略版本管理](../SKILL.md#策略版本管理)判断是否需要建版。日常研究笔记和复盘无需提交到策略定义。
 - 确需建版时，在自己的工作目录验证方法，再用 `strategy_update` 提交完整定义和变更理由。定义发生变化时，账本会自动生成新版本并立即生效。核对返回的版本及生效时间。涉及外部程序时同步部署。
 - 按复现需要记录运行方式、模型和关键参数。纯量化策略可在 `resources` 中引用代码提交、参数快照和数据版本。清仓中禁止改方法和新增持仓，只能提交未超出可用持仓的减仓指令。
-- 发现交易机会时，先用 `strategy_activity_add` 记录依据。需要用户执行的，用 `instruction_submit` 提交，`reason` 写明依据，`evidence` 引用行情时点或活动记录。提交后，服务会通知用户，你不需要自己联系用户。
-- 条款需要调整时用 `instruction_revise`；信号消失时用 `instruction_transition(action="cancel")` 撤回。用户会收到撤回通知。
+- 发现交易机会后，单笔通过 `instruction_submit` 同时建立决定。组合先用 `strategy_activity_add` 提交决定组，逐项引用回执的编号和修订。公开理由只写执行必要信息。提交后，服务会通知用户，你不需要自己联系用户。
+- 方法自称版本可放 `definition.parameters.method_label`，与账本版本并列。换版核对生效时间及旧指令。只改限价或有效期用 `instruction_revise` 引用同一决定，目标或逻辑改变先修订决定，换标的或反向操作新建决定并引用前因。信号消失用 `instruction_transition(action="cancel")` 撤回，说明是撤余量、改选还是执行困难。用户会收到撤回通知。
 - 结果用 `event_feed` 按游标读取：首次调用不带 `after`，保存返回的 `next_after`；之后每轮把它作为 `after` 传回。关注 `instruction.filled`（已成交和剩余数量）、`instruction.completed`、`instruction.rejected`、`instruction.expired` 和 `instruction.cancelled`，再决定下一步。
 - **复核用户的意图**：管家转来用户的想法时，给出复核意见。商定后，用 `strategy_activity_add(kind="pre_trade_review")` 记录意见和结论。
   - 双方认可：按商定的条款提交指令，`evidence` 引用这条复核记录。
