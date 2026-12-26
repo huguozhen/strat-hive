@@ -29,7 +29,8 @@ def evaluate(state, assets, rows, now, limit):
         state["status"] = "unknown"
         since = state.setdefault("missing_since", now.isoformat())
         if not state.get("reported") and now - local(since) >= timedelta(minutes=1):
-            text = f"自 {since} 起持仓行情不完整，集中度未知。当前缺少 {', '.join(state['missing'][:10])}。"
+            text = (f"行情不完整，暂时无法核实集中度。缺口从 {since} 开始，"
+                    f"请核对以下标的的行情。\n{', '.join(state['missing'][:10])}")
             events.append(signal("coverage-" + since, now, text, direct=True, analyze=False, purpose="risk"))
             state["reported"] = True
         return events
@@ -44,7 +45,9 @@ def evaluate(state, assets, rows, now, limit):
         return events
     over = {s for s in values if values[s] > total * limit}
     for symbol in sorted(over - set(state["over"])):
-        text = f"按策略账面现金及最新持仓估值，{symbol} 占比约 {values[symbol]/total:.2%}，超过 {limit:.2%}。"
+        text = (f"单一持仓占比超过约定上限 {limit:.2%}，请复核集中度风险。"
+                "占比按策略账面现金和最新持仓市值估算。\n"
+                f"{symbol} 占比约 {values[symbol]/total:.2%}。")
         events.append(signal(f"weight-{symbol}-{now.isoformat()}", now, text, direct=True, analyze=True,
                              purpose="risk"))
     state.update(status="current", over=sorted(over), last_good_at=now.isoformat())

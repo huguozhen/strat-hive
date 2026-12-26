@@ -92,7 +92,7 @@ strathive remote service status
 
 ### 前提，由用户完成
 
-1. 已安装 OpenClaw，已完成 `openclaw onboard`，主 Agent 能正常对话。模型、鉴权和飞书设置会原样保留。
+1. 已安装 OpenClaw，已完成 `openclaw onboard`，主 Agent 能正常对话。保留模型和鉴权，先核实[飞书回复与插件升级](#飞书回复与插件升级)。
 2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取用户私聊消息和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。若要在投资经理群里免 @ 对话，还需开通接收群内全部消息的权限（敏感权限，通常要管理员审批），默认不需要。指令加急需要开通并发布 `im:message.urgent`，并允许机器人在指令群加急自己发出的消息。仅使用应用内加急，目标固定为交易员。加急失败时保留普通通知和日志，禁止重发交易指令来测试。
 3. 用户创建“指令中台”私有群，群内仅保留指定用户和机器人。
 
@@ -144,7 +144,7 @@ strathive remote notify add desk --agent desk --url http://127.0.0.1:8644/webhoo
 
 ### 安装到 OpenClaw
 
-先预演，把 `changes` 列表展示给用户确认。主要变更包括：飞书只允许指定用户私聊、群里需 @ 机器人、私聊按人分会话、新增指令中台 Agent、加载 StratHive 插件。
+先预演，核对 `changes` 和 `feishu_replies`。飞书只允许指定用户私聊，默认群里需 @ 机器人，私聊按人分会话。安装新增指令中台 Agent、加载 StratHive 插件并检查飞书引用行为。只汇报脱敏变更，勿贴出完整配置或路由。
 
 ```sh
 strathive-bridge install --config "$D/config.json" --dry-run
@@ -159,7 +159,23 @@ strathive-bridge register-service --config "$D/config.json"
 openclaw gateway restart
 ```
 
-安装会先备份 OpenClaw 配置到 `$D/backups/`，再写入改动。之后它把管家 Skill 和运维 Skill 复制到主 Agent 工作区，把指令中台 Skill 复制到中台工作区。
+安装会准备飞书插件，将管家 Skill 和运维 Skill 复制到主 Agent 工作区，将指令中台 Skill 复制到中台工作区。OpenClaw 配置有变化时，写入前会把原配置备份到 `$D/backups/`。升级前另行备份各工作区的个性化内容。
+
+### 飞书回复与插件升级
+
+普通对话和引用留在原会话，用户已进入话题时可继续讨论。安装为当前账号关闭自动开话题和额外分块投递，保留流式卡片模式、原群、原会话及直接引用。旧群确认 `chat_mode=group`、`group_message_type=chat`。若有通配或逐群覆盖，先核对有效配置，勿强行改群模式或按话题切分策略会话。
+
+部分官方飞书插件把普通引用的 `root_id` 当成话题标记，单关配置仍会开话题，见 [OpenClaw #193140](https://github.com/openclaw/openclaw/issues/193140)。Bridge 用同一 profile 的 `openclaw plugins inspect feishu --json` 核实来源。识别到受影响实现时，安装在 `$D/feishu-compat/` 下生成按内容区分的独立副本。仅将群聊判定改为有 `thread_id` 或话题群中有根消息。保留原安装包，使用 `plugins.load.paths` 选择副本。该插件作用于本 profile 的所有飞书账号。不要把它与其他业务共用。已识别的原生修复不需要改写。未知实现会停止安装，须核对新版本后更新适配，不要硬套旧补丁。
+
+**单独维护飞书插件。** [OpenClaw 更新命令](https://docs.openclaw.ai/cli/plugins/uninstall-and-update)会跳过显式路径选中的插件。更新宿主前核对配套插件版本和安全更新。在隔离目录准备来源已核实、包含依赖的官方 `@openclaw/feishu` 完整安装目录，令 `FEISHU_SOURCE` 指向该目录。不要直接替换正在加载的副本。
+
+```sh
+strathive-bridge install --config "$D/config.json" --feishu-source "$FEISHU_SOURCE" --dry-run
+```
+
+预演核对版本、加载路径和其他变更。在授权空闲窗口做好配置、程序、Skill 和投递状态备份，停止 Bridge 后去掉 `--dry-run` 安装。执行 `openclaw config validate`，用同一 profile 的 `openclaw plugins inspect feishu --runtime --json` 核实选中的目录、版本、`loaded` 状态。确认 Gateway 重载并连上飞书，再启动 Bridge，运行 `strathive-bridge check`。CLI 检查不能证明运行中的 Gateway 已重载。隔离群验证普通引用不产生话题、已有话题能延续、模拟确认单直接引用可核验。不得在真实群试发。
+
+回退时恢复原飞书加载路径及相关展示配置，保留其他变更，按上述流程重载并复验。保留旧副本和投递回执，不回拨游标。研究卡只允许托管经理在约定的本群直发，使用卡片 JSON 2.0，需飞书客户端 7.20 或更高版本。若还要退回旧 Bridge，先停用研究卡入口并核实 `watch.db` 中没有待投递、发送中或结果未知的研究卡，旧程序不能消费新格式。切勿将结果未知的卡片转换成文字补发。
 
 ### 安排策略
 
@@ -261,6 +277,7 @@ strathive-bridge check --config "$D/config.json"
 |---|---|
 | `file.*` | 文件缺失或权限过宽。用 `chmod 600` 修正，不要查看文件内容 |
 | `feishu.credentials` | 见上文 `feishu.env` 的说明 |
+| `openclaw.feishu_replies` | 核实有效账号和群覆盖、选中的飞书插件、兼容副本完整性。见[飞书回复与插件升级](#飞书回复与插件升级) |
 | `openclaw.validate`、`openclaw.plugin`、`openclaw.agents` | 重新执行 `install --dry-run` 查看差异。`stale_paths` 列出旧版本插件路径，需请用户确认后移除。`wrong_account` 列出没有指明飞书账号的群绑定，这些群的消息会被主 Agent 接走；`ownership` 表示多 Agent 配置缺少归属规则，OpenClaw 会拒绝加载。这两种情况重新执行 `install` 即可修正，经理群在下一轮同步时修正 |
 | `mcp.assistant`、`mcp.instruction` | 业务服务未运行或凭证角色不对。用 `remote status`、`remote agent list` 核对 |
 | `mcp.owner` | 核对用户确认凭证的路径、文件权限、独立授权和实际工具。未配置且没有投资助理时显示警告 |

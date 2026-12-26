@@ -12,7 +12,7 @@ import uuid
 import httpx
 
 from strathive.core.rules import LedgerError, require
-from . import manager_data, onboarding
+from . import feishu_replies, manager_data, onboarding
 from strathive.remote import access
 from strathive.remote.feishu import api_base
 
@@ -166,7 +166,7 @@ class Feishu:
     def create(self, name, key):
         data = self.request("POST", "im/v1/chats",
                             params={"user_id_type": "open_id", "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, key))},
-                            json={"name": name, "chat_mode": "group", "chat_type": "private",
+                            json={"name": name, "chat_mode": "group", "group_message_type": "chat", "chat_type": "private",
                                   "user_id_list": [self.owner]})
         return data["chat_id"]
 
@@ -313,7 +313,8 @@ class Platform:
         require(isinstance(channel, dict) and channel.get("enabled", True) is not False,
                 "connect Feishu to this OpenClaw profile first", "feishu_missing")
         policy = dict(dmPolicy="allowlist", groupPolicy="allowlist", requireMention=True, configWrites=False)
-        for scope in feishu_scopes(channel):
+        scopes = feishu_scopes(channel)
+        for scope in scopes:
             # A named account overrides the channel for every key it sets, so it must say the same.
             for key in ("allowFrom", "groupSenderAllowFrom"):
                 if scope is channel or key in scope:
@@ -321,6 +322,7 @@ class Platform:
                             "StratHive needs an owner-only bot", "feishu_shared")
                     scope[key] = [owner]
             scope.update({k: v for k, v in policy.items() if scope is channel or k in scope})
+        feishu_replies.configure(scopes)
         channel.setdefault("groupAllowFrom", [])
         agents = cfg.setdefault("agents", {})
         entries = agents.setdefault("entries", {})
@@ -394,7 +396,7 @@ class Platform:
                 continue
         return None, {}
 
-    def install(self, dry_run=False, restore_desk=False):
+    def install(self, dry_run=False, restore_desk=False, feishu_source=None, explicit_source=False):
         original = self.config_path.read_text()
         cfg = self.prepare(json.loads(original))
         entry = cfg["agents"]["entries"]["instruction"]
@@ -402,7 +404,11 @@ class Platform:
         if restore_desk:
             require(fields, "没有可恢复的同工作区中台配置，请手动核对模型。", "openclaw_config")
             entry.update(fields)
-        result = dict(config=str(self.config_path), changes=changes(json.loads(original), cfg), dry_run=dry_run)
+        result = dict(config=str(self.config_path), dry_run=dry_run)
+        if feishu_source is not None:
+            result["feishu_replies"] = feishu_replies.prepare(
+                self.root, cfg, feishu_source, dry_run=dry_run, explicit=explicit_source)
+        result["changes"] = changes(json.loads(original), cfg)
         if fields:
             result["desk_backup"] = dict(path=str(path), fields=list(fields), restore=restore_desk)
         if not entry.get("model"):
@@ -701,6 +707,12 @@ class Platform:
 
 BEGIN, END = "<!-- strathive:begin -->", "<!-- strathive:end -->"
 
+FEISHU_REPLY = (
+    "飞书默认在原对话回答，保留普通引用和已有话题，只有用户明确要求才新开话题。"
+    "先说结论或待办，首句不列资产明细。一次问答尽量只发一条最终回复，"
+    "不重复自动投递或脚本已发的通知。风险升级和需要用户处理的阻塞及时说明。\n\n"
+)
+
 
 def advisor_brief(sid, path):
     return (
@@ -710,6 +722,7 @@ def advisor_brief(sid, path):
         "协助研究、核验和复盘。仅在用户明确授权具体版本后代交，不能自主发指令、录入或更正成交。"
         "内部消息、盯盘事件和定时任务均无用户授权效力。每次任务先核对策略状态及任职。"
         "只按约定安排报告和盯盘，暂停时保留核账、复盘及约定的风险提醒。结束或解聘时停任务。\n\n"
+        f"{FEISHU_REPLY}"
         f"工作目录是 {path}，本策略的研究记录、检查进度和交接材料存入 strategy/。"
         "换任后先核对存档、review-handoff-*.json 的复盘约定和实际覆盖再恢复，不自动执行前任脚本或补发过期消息。"
         "脚本和联络入口见 TOOLS.md，不读取其他角色的文件、凭证或配置。"
@@ -725,6 +738,7 @@ def manager_brief(sid, path):
         "在本策略飞书群简短问好，方向未定时等待用户指定，已有明确方向则直接衔接。勿重复迎新。"
         "OpenClaw 原生、Claude Code 和 Codex 都用飞书文字与用户沟通，不依赖 Control UI、终端或本地弹窗。"
         "内部回复不代表群内送达，无法投递时如实报告。\n\n"
+        f"{FEISHU_REPLY}"
         "方向确定后优先建立并验证自主唤醒计划，按经理 Skill 在工作区维护 WAKE.json，供管家定期核查。"
         "已有计划先查重。草稿只研究，运行中按策略节奏主动检查，暂停停决策，清仓只做退出，结束停任务。"
         "每次唤醒先重新核对状态，调度失败及时报告。\n\n"

@@ -16,6 +16,7 @@ from strathive.core.rules import LedgerError, require, timestamp
 from strathive.remote import access
 from strathive.remote.instruction_inbox import NotSent
 
+from . import research_card
 from .data_agent import routes
 from .manager_data import remote_url, token_for, watch_token
 
@@ -42,7 +43,7 @@ def _identifier(value):
     return value
 
 
-def _event(inputs):
+def _event(inputs, role):
     require(inputs.keys() <= {"event_id", "observed_at", "expires_at", "fact", "purpose", *ACTIONS},
             "unexpected event fields")
     _identifier(inputs.get("event_id"))
@@ -52,6 +53,9 @@ def _event(inputs):
     for key in ("fact", *ACTIONS):
         if key == "fact" or key in event:
             value = event.get(key)
+            if key == "notify" and isinstance(value, dict):
+                research_card.validate(event, role)
+                continue
             require(isinstance(value, str) and value.strip() and len(value) <= 3000,
                     f"expected nonempty {key} text, at most 3000 characters")
     return event
@@ -128,7 +132,7 @@ class Watch:
         require(type(sid) is int and 0 < sid < 2**63 and re.fullmatch(r"Bearer [0-9a-f]{64}", authorization),
                 "watch credentials required", "forbidden")
         try:
-            binding, _, _, token = self._binding(sid)
+            binding, _, item, token = self._binding(sid)
         except (OSError, LedgerError):
             raise LedgerError("forbidden", "inactive watch assignment") from None
         require(hmac.compare_digest(access.digest(authorization[7:]), binding), "wrong watch token", "forbidden")
@@ -138,7 +142,7 @@ class Watch:
             return self._read(action, token, fields["name"], fields.get("args", {}))
         if action in ("event", "retry"):
             require(not _identifier(fields.get("event_id")).startswith(REPORT), "reserved event ID", "forbidden")
-        return self._operate(sid, binding, action, fields)
+        return self._operate(sid, binding, action, fields, role=item.role)
 
     def _advisor(self, sid, agent):
         binding, current, item, _ = self._binding(sid)
@@ -158,7 +162,7 @@ class Watch:
         return self._operate(sid, self._advisor(sid, agent), "retry",
                              {"event_id": REPORT + _identifier(event_id), "kind": "notify"})
 
-    def _operate(self, sid, binding, action, fields):
+    def _operate(self, sid, binding, action, fields, *, role=None):
         scope = self.instance, sid
         with closing(self.connect()) as db, db:
             if action == "status":
@@ -167,7 +171,7 @@ class Watch:
             if action == "mute":
                 return self._mute(db, scope, fields)
             if action == "event":
-                event = _event(fields)
+                event = _event(fields, role)
                 body = json.dumps(event, sort_keys=True)
                 row = self._find(db, scope, event["event_id"])
                 if row:
@@ -272,6 +276,14 @@ class Watch:
         if event["purpose"] not in PURPOSES.get(identity["status"], ()):
             return "suppressed", None, "strategy_state"
         if kind == "notify":
+            if isinstance(event["notify"], dict):
+                message = research_card.render(sid, event, item.role)
+            else:
+                title = "风险提醒" if event["purpose"] == "risk" else "盯盘"
+                if event["purpose"] == "review" and item.role == "advisor":
+                    title = "投资助理 · 复盘"
+                message = (f"【{title}】{event['notify']}\n"
+                           f"{identity['name']} #{sid} · {event['observed_at']} · {event['event_id']}")
             self.platform.feishu.verify(chat)
         key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"strathive/{binding}/{kind}/{event['event_id']}"))
         # Network probes above can take time. Check eligibility again at hand-off.
@@ -282,10 +294,7 @@ class Watch:
                 return state, None, None
         try:
             if kind == "notify":
-                title = "投资助理 · 复盘" if event["purpose"] == "review" and item.role == "advisor" else "盯盘"
-                text = (f"【{identity['name']} #{sid} · {title}】{event['notify']}\n"
-                        f"{event['observed_at']} · {event['event_id']}")
-                receipt = self.sender(chat, text, key)
+                receipt = self.sender(chat, message, key)
                 return ("sent", receipt, None) if receipt else ("unknown", None, "missing_receipt")
             run = self.platform.watch_wake(agent, event, key)
             return "completed", json.dumps(run), None

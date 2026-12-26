@@ -54,10 +54,13 @@ def main():
     parser.add_argument("--require-mention", choices=["on", "off"],
                         help="mention: off lets the owner talk in the strategy group without @")
     parser.add_argument("--restore-desk", action="store_true", help="install: restore missing desk settings from backup")
+    parser.add_argument("--feishu-source", type=Path,
+                        help="install: rebuild from a verified @openclaw/feishu package instead of the selected copy")
     parser.add_argument("--dry-run", action="store_true", help="install/permissions: list config changes only")
     args = parser.parse_args()
     try:
         require(not args.dry_run or args.action in ("install", "permissions"), "dry run unsupported for this action")
+        require(not args.feishu_source or args.action == "install", "--feishu-source requires install")
         cfg, root = load(args.config)
         if args.action == "check":
             from .check import run
@@ -77,9 +80,12 @@ def main():
                 except BlockingIOError:
                     raise LedgerError("busy", "another coordinator process holds this directory; stop it first")
             if args.action == "install":
+                from .feishu_replies import selected
+                source = args.feishu_source or selected(host)
                 if not args.dry_run and not (root / "bridge.token").exists():
                     atomic(root / "bridge.token", secrets.token_urlsafe(32))
-                result = host.install(dry_run=args.dry_run, restore_desk=args.restore_desk)
+                result = host.install(dry_run=args.dry_run, restore_desk=args.restore_desk, feishu_source=source,
+                                      explicit_source=args.feishu_source is not None)
                 if not args.dry_run and cfg.get("issue_credentials") is True:
                     from .ownership import install_owner
                     install_owner(host)

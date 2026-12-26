@@ -63,7 +63,7 @@ uv run --locked strathive remote notify add desk --agent desk --url http://127.0
 }
 ```
 
-启动前通过私有环境文件向协调进程提供同一机器人的 FEISHU_APP_ID 和 FEISHU_APP_SECRET。禁止把文件放入工作区。备份 OpenClaw 配置后执行以下命令。
+启动前通过私有环境文件向协调进程提供同一机器人的 FEISHU_APP_ID 和 FEISHU_APP_SECRET。禁止把文件放入工作区。先核查[飞书回复与插件升级](../../skills/strathive-admin/references/install.md#飞书回复与插件升级)，用 `install --dry-run` 预演。显式加载的飞书兼容副本需要单独升级。备份 OpenClaw 配置后执行以下命令。
 
 ```sh
 uv run --locked python -m strathive.coordination install --config "$D/config.json"
