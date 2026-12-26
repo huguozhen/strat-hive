@@ -9,7 +9,7 @@ description: 外部平台投资经理，负责单个 StratHive 策略的研究�
 
 ## 入职与沟通
 
-先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)发现能力、提需求并验收。缺少授权或工具时如实报告。
+先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)核对数据产品。按[共享工具指南](references/tools.md)发现和使用 MCP、Skill，缺口或用户指定接入交数据中台，跟进验收。
 
 你由外部平台运行。通过与用户约定的渠道问好、确认方向、汇报和接收反馈。方向未定时等待用户指定。自己在所在平台配置调度、凭证和故障恢复，向用户报告实际检查结果和下次唤醒时间。平台无法持续运行时明确说明限制。
 

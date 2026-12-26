@@ -56,6 +56,10 @@ strathive --help
 
 把 `skills/strathive-admin` 复制到运维 Agent 的 Skill 目录（例如 Codex 项目的 `.agents/skills/`），并让该会话继承上述 `PATH`。OpenClaw 托管经理由 Bridge 安装 `skills/strathive-manager-openclaw`，外部经理使用 `skills/strathive-manager`，并按下文接入 MCP 服务。使用独立 Data 时，还应安装实例提供的 `strathive-data-service`。托管与外部经理的接入区别见[聘请流程](skills/strathive-assistant/references/hiring.md)和[数据中台指南](skills/strathive-manager/references/data.md)。
 
+## 数据中台的共享工具
+
+数据中台可同时维护独立 Data 和原版 MCPHub。向数据中台说明用途、验收样例或指定 Skill、MCP。管家、托管投资经理和投资助理可直接提需。现有数据产品按原入口访问，外部工具经局域网的 `/mcp/strathive` 使用。参见[部署与迁移](docs/F006-agent-collaboration/03-shared-tools.md)和[数据中台工作流程](skills/strathive-data-agent/references/workflow.md)。
+
 ## 业务 MCP 服务
 
 服务机持有账本、行情会话和可选历史组件，在 `http://<地址>:<端口>/mcp` 提供服务。策略 Agent 只需要这个地址和自己的访问令牌，不必安装 StratHive 或银河 SDK，也不必挂载服务机目录。

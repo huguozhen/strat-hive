@@ -283,7 +283,11 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     repo = tmp_path / "source"
     (repo / ".git").mkdir(parents=True)
     monkeypatch.setattr(data_agent, "validate", lambda *a: None)
-    skill = tmp_path / "data-skill"
+    skill = tmp_path / "data-skill/SKILL.md"
+    (skill.parent / "scripts").mkdir(parents=True)
+    (skill.parent / "references").mkdir()
+    (skill.parent / "scripts/hub.py").write_text("client")
+    (skill.parent / "references/hub.md").write_text("guide")
     skill.write_text("role")
 
     def run(**args):
@@ -296,7 +300,12 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     existing = tmp_path / "main/AGENTS.md"
     existing.write_text("operator context")
     cfg = run()
+    installed = p.root / "workspaces/data/skills/strathive-data-agent"
+    assert (installed / "scripts/hub.py").read_text() == "client"
+    assert (installed / "references/hub.md").read_text() == "guide"
+    (installed / "local.md").write_text("personal")
     assert cfg == run() and len(p.feishu.groups) == 1
+    assert (installed / "local.md").read_text() == "personal"
     assert "operator context" in existing.read_text()
     assert existing.read_text().count(data_agent.BEGIN) == 1
     assert check._desk_tools(cfg)[0]
