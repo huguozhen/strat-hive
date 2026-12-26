@@ -1,0 +1,47 @@
+pid /tmp/nginx.pid;
+worker_processes 1;
+error_log /dev/stderr warn;
+events { worker_connections 256; }
+http {
+  access_log off;
+  server_tokens off;
+  client_body_temp_path /tmp/client;
+  proxy_temp_path /tmp/proxy;
+  uwsgi_temp_path /tmp/uwsgi;
+  fastcgi_temp_path /tmp/fastcgi;
+  scgi_temp_path /tmp/scgi;
+  client_max_body_size 1m;
+  limit_req_zone $binary_remote_addr zone=lan:1m rate=10r/s;
+  resolver 127.0.0.11 ipv6=off valid=10s;
+  server {
+    listen 8080;
+    server_name @HOST@;
+    if ($http_host != "@HOST@:@PORT@") { return 421; }
+    if ($http_origin !~ "^$|^http://@HOSTREGEX@:@PORT@$") { return 403; }
+    location ~ ^/mcp/@ROUTES@$ {
+      allow @LAN@;
+      deny all;
+      if ($request_method !~ ^(POST|GET|DELETE)$) { return 405; }
+      if ($request_uri !~ ^/mcp/@ROUTES@$) { return 404; }
+      limit_req zone=lan burst=25 nodelay;
+      limit_req_status 429;
+      set $service hub;
+      proxy_http_version 1.1;
+      proxy_set_header Host $http_host;
+      proxy_set_header Connection "";
+      proxy_set_header X-Forwarded-Proto http;
+      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_set_header X-Forwarded-Host $http_host;
+      proxy_set_header Cookie "";
+      proxy_set_header X-Auth-Token "";
+      proxy_set_header X-MCP-Authorization "";
+      proxy_set_header Authorization "Bearer @KEY@";
+      proxy_pass http://$service:3000/mcp/strathive;
+      proxy_hide_header Set-Cookie;
+      proxy_buffering off;
+      proxy_read_timeout 300s;
+      add_header Cache-Control "no-store" always;
+    }
+    location / { return 404; }
+  }
+}
