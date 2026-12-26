@@ -11,7 +11,7 @@ Remote 的 `remote serve` 和 `remote service register` 支持 `--performance-st
 | 阶段 | 启用范围 | 进入下一阶段前的核对 |
 |---|---|---|
 | `archive`（默认） | 保留原业务接口、研究及约定登记、日终任务、离线补档和历史查询。暂不生成新版期间报告 | 在隔离副本验证首日档、跨日调资、交接和订正。比较账户及各策略的数量、现金、成本与价格来源 |
-| `review` | 开放期间复盘、比较、保存、离线导出和按约静默的排程。分项只列观察值 | 核对报告更正、任期和权限。用模拟渠道验收中断、旧队列和发前核验 |
+| `review` | 开放期间复盘、比较、保存和按约静默的排程。分项只列观察值 | 核对报告更正、任期和权限。用模拟渠道验收中断、旧队列和发前核验 |
 | `delivery` | 有效订阅可以投递。仍不出正式达标结论 | 核对样本范围、门槛、生效时点、周期和待核事项 |
 | `assessment` | 按事前约定逐项给出有证据的结论 | 定期核对覆盖率和未决事项 |
 
@@ -19,11 +19,11 @@ Remote 的 `remote serve` 和 `remote service register` 支持 `--performance-st
 
 ## 一周复盘如何做
 
-1. 经理查 `position_history` 和 `position_cycles` 了解各证券及每轮的贡献，通过交易编号回查执行。查 `hypothesis_query(due_only=true)`，包括空仓后仍要验证的判断。无交易日无需为每个持仓重复填写理由。
-2. 用 `performance_period` 读资料。按交易日给首末日期，或按实际发生时间给 `start` 和 `as_of`。下例取北京时间周六 10 时的七天窗口，首端加一微秒以避免重复统计。预先约定的周期必须匹配，不能用近似天数替代整月。
+1. 先按[日常复盘说明](08-review-evidence.md)查摘要，再按问题展开。管家用 `performance_compare(view="summary")` 比较共同区间。经理用 `performance_period(view="summary")` 复盘本策略。无交易日无需为每个持仓重复填写理由。
+2. 需要保存时，用 `performance_period` 省略 `view` 读完整原稿。按交易日给首末日期，或按实际发生时间给 `start` 和 `as_of`。下例取北京时间周六 10 时的七天窗口，首端加一微秒以避免重复统计。预先约定的周期必须匹配，不能用近似天数替代整月。
 3. 先看 `blocked`、`trust_flags`、`assets.status`、`assets.reasons`，再对照 `assets.period` 和 `assets.since_start`。逐笔看 `execution`，按决定看 `research`，检查 `assessment` 和 `outstanding`。普通经理通过原协作通道提交结论，保存报告仍使用管家权限。用户自主策略的当任助理可用 `advisory_review_save`。
 4. 管家调用 `review_save` 时原样回传 `window`，将结果的 `signature` 作为 `expected_signature`，附上新请求号和结论。签名冲突先重读。相同身份、请求号、原参数可安全重试。下期使用同一 `series` 带出未完成项。助理的 `advisor_schedule` 自动使用任职身份与任务名区分系列。
-5. 查 `review_query(strategy_id, review_id)` 得到固定原报以及当前 `stale`、`blocked` 和 `changed_sections`。修订传同一窗口、最新 `previous_id`、新签名和 `content.correction_reason`。新旧编号可用 `compare_id` 对照。列表可传 `limit`（1–100），按编号倒序，用 `next_before_id` 作为下一页的 `before_id`。兼容旧调用，省略分页时仍按创建顺序返回全部原稿。长历史请明确传入页大小。用 `review_visualization` 提取 `html`，离线查看净值、贡献、分项考核、执行、跟进和每日明细。页面无脚本及外部资源，导出后仍含策略私有材料。
+5. 查 `review_query(strategy_id, review_id)` 得到固定原报以及当前 `stale`、`blocked` 和 `changed_sections`。修订传同一窗口、最新 `previous_id`、新签名和 `content.correction_reason`。新旧编号可用 `compare_id` 对照。列表可传 `limit`（1–100），按编号倒序，用 `next_before_id` 作为下一页的 `before_id`。兼容旧调用，省略分页时仍按创建顺序返回全部原稿。长历史请明确传入页大小。需要图表时由 Agent 在授权范围内按原稿生成。
 
 `performance_period` 的一组入参如下。
 
@@ -56,7 +56,7 @@ Remote 的 `remote serve` 和 `remote service register` 支持 `--performance-st
 | 粒度 | 系统自动保留 | 需要当事人提供 | 事后可重算 |
 |---|---|---|---|
 | 每个交易日、策略、证券 | 已采用的现金、数量、未复权价格来源和日期、仓位、费用、资产事件、方法及状态变更、缺口和版本 | 有凭据的成交、更正、资金变动、权益、缺价订正和待核事项 | 单日及区间损益、资金流调整收益、每日净值、收盘回撤和波动 |
-| 每轮持仓 | 策略、证券、起始事件、逐笔变动、交接来源、轮次日贡献和结束事件 | 无需手工开轮。已清空后收到的分红仍需提供登记日、登记数量和真实回单 | 期内与整轮贡献、持有日数、加减仓、成交金额、费用、收盘峰值敞口与回吐 |
+| 每轮持仓 | 策略、证券、起始事件、逐笔变动、交接来源、轮次日贡献和结束事件 | 无需手工开轮。已清空后收到的分红仍需提供登记日、登记数量和真实回单 | 期内与整轮贡献、持有日数、买卖成交笔数、成交金额、费用、收盘峰值敞口与回吐 |
 | 一次明确决定及修订 | 来源、发生和接收时间、方法版本、已知资金和持仓、可用行情、指令修订、执行及关联缺口 | 对象、动作、理由。首次建仓和重大变化补充判断及失效条件。程序策略可以提供规则、批次及实际采用的输入 | 首次决定、变化、拆单实成、总目标超量、执行偏离、当前轮次和失效引用 |
 | 可选的独立假设 | 修订、采用或质疑关系、历史判据、跟踪及验证记录 | 论点、判据、范围、最迟复查日、事件与证据。新论点另建并引用前项 | 到期、待查发布、验证覆盖及事前登记的样本分布 |
 
@@ -87,13 +87,13 @@ Remote 的 `remote serve` 和 `remote service register` 支持 `--performance-st
 |---|---|
 | 收益与风险 | `min_return`、`max_drawdown`、`max_position_weight` 用小数。最大跌幅门槛为正值 |
 | 同期基准 | 约定代码、市场、币种、价格或全收益口径、日历与来源。用 `benchmark_record` 登记有依据的同源点位，首末收盘一致才计算 `min_excess_pp`，单位为百分点 |
-| 执行与材料 | `max_deviations` 按关联指令的偏离成交计，`max_decision_overruns` 比整项决定的目标与实成，`max_missing_evidence` 查首次决定缺证。偏离分析不重复扣款 |
-| 履约 | `service_record` 先登记任务、责任人和应执行时间，再附证据追加状态。已送达及按约静默计入履约。仅启动、未核实或与任期冲突均不当作达标。只对已登记机会计算 `min_service_rate` |
+| 执行 | `max_deviations` 按关联指令的偏离成交计，`max_decision_overruns` 比整项决定的目标与实成。偏离分析不重复扣款 |
+| 记录与服务 | 复盘按原因核实缺口，服务看调度和送达证据。已移除人工履约登记，历史记录只读。旧约定与原稿核验见[兼容与退役](08-review-evidence.md#兼容与退役) |
 
 只给分项结果，不接受综合权重，不合成经理总分，不自动排名、奖惩或下单。`performance_compare` 对授权范围内至多 30 条策略核对共同首末时点，列出样本与排除理由，不将平均收益率当作账户收益。没有来源覆盖的指数点位和外部任务回执需要另行提供，系统不会推测。
 
 - 逐笔按当时已知且有效的目标核实累计实成。事后调整目标不能抹去历史超量。按成交时的有效表态区分撤回、暂缓、过期和事后关联。看 `research.target_coverage` 的成交编号及 `assessment.samples.targets` 的分母。缺目标、决策无效、关联冲突或未关联时超量分项为 `unknown`。
-- 独立假设可轻量建档。判据需在到期前登记，已有结果才补登记的判断不能计入事前样本。看 `criteria_status` 和 `unscored_hypotheses`。停止跟踪不删除历史。
+- 独立假设可轻量建档。日常查到期编号与原始证据，说明复核范围。旧原稿中的 `criteria_status` 和 `unscored_hypotheses` 只描述历史样本口径。停止跟踪不删除历史。
 - `cycle=window` 按指定窗口和实际存续期评价。明确约定日、周、月或季时，首尾残期为 `partial_cycle`，保留实际收益，不判整期达标。日期查询按周一至周五的交易周或周一至周日的自然周核对，排程按相邻运行时间的互斥窗口核对。约定中途改变时看 `assessment.segments`。按生效时间分开列示各段的样本与门槛，有可靠收盘边界才计算该段金额。切换无估值时保留整期事实，不按比例拆分。
 
 ## 部署、恢复与验证

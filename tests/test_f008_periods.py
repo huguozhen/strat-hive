@@ -91,11 +91,7 @@ def test_mandates_benchmark_and_outcome(weekly, ledger):
     run("tenure_record", role="manager", subject="manager A", scope="assets", confirmation="agreement",
         expected_revision=0, request_id="tenure")
     ledger.record_trade(sid, SYMBOL, "buy", 200, "10", clock.advance())
-    run("service_record", task="review", due_at=D2+"T10:00:00", subject="A", evidence="schedule",
-        expected_revision=0, state="expected", request_id="schedule")
     advance(D2+"T15:01:00")
-    run("service_record", task="review", due_at=D2+"T10:00:00", subject="A", evidence="run with no changes",
-        expected_revision=1, state="silent", request_id="checked")
     close_job.run(ledger, aid, D1, D2)
     def read():
         return run("performance_period", start_date=D2, end_date=D2)
@@ -107,7 +103,7 @@ def test_mandates_benchmark_and_outcome(weekly, ledger):
     facts = result["assessment"]
     assert facts["evaluated_manager"] == "manager A"
     assert facts["checks"]["min_excess_pp"]["status"] == "met"
-    assert "weighted_score" not in facts and facts["service"]["met"] == 1
+    assert "weighted_score" not in facts
     assert facts["checks"]["min_return"]["status"] == facts["checks"]["max_drawdown"]["status"] == "met"
     old = save(run, result, "old")
     run("benchmark_record", session=D2, point="1040", assessment_id=policy["id"], source="paper",
@@ -149,20 +145,15 @@ def test_two_topics_and_save_before_enqueue_recovery(scheduled, ledger, monkeypa
     assert len(ledger.reviews(s.sid)) == 2
 
 
-def test_visualization_and_comparison_are_read_only(weekly, ledger):
+def test_comparison_respects_scope_and_exact_valuation_boundaries(weekly, ledger):
     clock, aid, sid, run, advance = weekly
     ledger.record_trade(sid, SYMBOL, "buy", 200, "10", clock.advance())
     advance(D3 + "T15:02:00")
     close_job.run(ledger, aid, D1, D3)
     data = run("performance_period", start_date=D1, end_date=D3)
     assert data["attribution"]["methods"][0]["profit"] == data["assets"]["period"]["profit"]
-    old = save(run, data, "published", content=dict(conclusion="<script>oops</script>"))
-    visual = run("review_visualization", review_id=old["id"])
-    assert "<polyline" in visual["html"] and "&lt;script&gt;" in visual["html"]
-    assert "<script>" not in visual["html"]
     d = ledger.create_strategy("draft")["id"]
     public = Business(ledger, agent("strategy_read", accounts=[aid]), KEY).call
-    assert code(lambda: public("review_visualization", dict(strategy_id=sid, review_id=old["id"]))) == "forbidden"
     args = dict(strategy_ids=[sid, d], start_date=D1, end_date=D3)
     assert code(lambda: public("performance_compare", args)) == "forbidden"
     private = Business(ledger, agent(*ROLES["assistant"], all_objects=True), KEY).call
@@ -221,7 +212,7 @@ def test_common_window_starts_after_partial_launch_in_either_order(weekly, ledge
         assert not short["included"] and len(short["excluded"]) == 2
 
 
-def test_missing_middle_close_does_not_score_or_draw_a_curve(weekly, ledger, monkeypatch):
+def test_missing_middle_close_preserves_gap_in_saved_review(weekly, ledger, monkeypatch):
     clock, aid, sid, run, advance = weekly
     ledger.record_trade(sid, SYMBOL, "buy", 200, "10", clock.advance())
     quote = ledger.data.close_prices
@@ -233,7 +224,9 @@ def test_missing_middle_close_does_not_score_or_draw_a_curve(weekly, ledger, mon
     assert data["assets"]["period"]["profit"] == "155.00"
     assert data["attribution"]["methods"][0]["return_rate"] is None
     old = save(run, data, "gap")
-    assert "<polyline" not in run("review_visualization", review_id=old["id"])["html"]
+    saved = run("review_query", review_id=old["id"])["snapshot"]
+    assert saved["assets"]["daily"][1]["return_rate"] is None
+    assert saved["assets"]["period"]["drawdown"]["maximum"] is None
 
 
 def test_exact_window_uses_capital_before_simultaneous_round_trip(weekly, ledger):
@@ -322,9 +315,10 @@ def test_full_three_day_review_with_five_decisions_and_split_fills(weekly, ledge
                    followups=[dict(id="sell-receipt-3", question="核对第二笔卖出回单",
                                    owner="中台", condition="下次核对券商回单时")])
     report = save(run, view, "week", content=content)
-    page = run("review_visualization", review_id=report["id"])["html"]
-    assert "未达标" in page and "核对第二笔卖出回单" in page and "三日合计盈利 210 元" in page
     return_value = run("review_query", review_id=report["id"])
+    assert return_value["content"] == content
+    assert return_value["snapshot"]["assessment"]["checks"] == checks
+    assert return_value["snapshot"]["items"] == [dict(content["followups"][0], state="open")]
     assert not return_value["stale"] and return_value["snapshot"] == report["snapshot"]
 
 

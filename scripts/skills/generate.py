@@ -6,7 +6,8 @@ chapters = Path(__file__).with_name("inputs.md").read_text().split("\n## ")
 for role, topics in {
     "assistant": {"投资记录和期间复盘", "策略调资", "佣金费率", "期初持仓", "调资与收益", "活动、监督与复盘", "结束与持仓交接", "券商快照", "自动取价与估值"},
     # The instruction agent has its own structured OpenClaw tools, not the raw MCP inputs.
-    "manager": {"投资记录和期间复盘", "策略定义", "交易指令", "调资与收益", "活动、监督与复盘"},
+    "manager": {"投资记录和期间复盘", "策略定义", "交易指令", "调资与收益", "活动记录"},
+    "advisor": {"投资记录和期间复盘", "调资与收益"},
 }.items():
     selected = [part for part in chapters[1:] if part.splitlines()[0] in topics]
     assert len(selected) == len(topics)
@@ -38,6 +39,7 @@ def data_request(managed):
 
 # Use the same client for acceptance checks by the publisher and the consuming roles.
 tools = Path(__file__).with_name("tools.py").read_bytes()
+review = Path(__file__).with_name("review.py").read_bytes()
 guide = Path(__file__).with_name("tools.md").read_text()
 publisher = root / "skills/strathive-data-agent"
 for bundle in (external, internal, root / "skills/strathive-advisor", root / "skills/strathive-assistant", publisher):
@@ -49,6 +51,7 @@ for bundle in (external, internal, root / "skills/strathive-advisor", root / "sk
                    "交付时给出实际名称、参数、调用样例、结果和已知限制。向提出方索取使用端验收反馈，"
                    "区分本机验证与对方实际收到、可用。")
     else:
+        (bundle / "scripts/review.py").write_bytes(review)
         request = data_request(bundle != external)
     (bundle / "references/tools.md").write_text(guide.replace("{request}", request))
 

@@ -171,7 +171,7 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 Remote 的 `--performance-stage` 默认使用 `archive` 留存日档。核对旧账和日档后，按需依次开放 `review` 期间复盘、`delivery` 订阅投递和 `assessment` 正式分项考核。用 `strathive remote status` 确认运行阶段。升级前已有助理复盘任务的环境需安排停送窗口并核对旧队列，默认阶段不会外发复盘。
 
-Remote 在收盘后按账户留存估值与输入版本。通过 `position_history`、`position_cycles` 查证券贡献和每轮持有结果。通过 `decision_query`、`hypothesis_query` 追溯研究和决定，`performance_period` 区分区间与累计，`review_save` 可固定已读版本。旧接口仍按原口径提供参考值。具体字段、权限、回填和验收见 [F008 使用说明](docs/F008-investment-records/07-implementation.md)。
+Remote 在收盘后按账户留存估值与输入版本。通过 `position_history`、`position_cycles` 查证券贡献和每轮持有结果。通过 `decision_query`、`hypothesis_query` 追溯研究和决定，`performance_period` 区分区间与累计，`review_save` 可固定已读版本。旧接口仍按原口径提供参考值。具体字段、权限、回填和验收见 [F008 使用说明](docs/F008-investment-records/07-implementation.md)。日常用 `performance_period` 或管家的 `performance_compare` 传 `view="summary"`，按需查[执行、持仓、方法换版和盘后证据](docs/F008-investment-records/08-review-evidence.md)。
 
 ## 升级与回滚
 

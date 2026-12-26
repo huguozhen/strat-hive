@@ -84,6 +84,9 @@ def test_weekly_appointment_retries_receipt_and_disable(scheduled, ledger):
     assert code(lambda: s.run("finish", **old)) == "revision_conflict"
     current = s.run("due", name="weekly")
     assert current["totals"]["fills"] == 1
+    brief = current["period_result"]
+    assert "advisory" not in brief and "daily" not in brief["assets"]
+    assert "assessment" not in brief and brief["window"]["as_of"] == current["as_of"]
     fields = dict(old, signature=current["signature"])
     saved = s.run("finish", **fields)
     assert saved["delivery"]["state"] == "queued" and len(ledger.reviews(s.sid)) == 1

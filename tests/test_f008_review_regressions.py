@@ -113,8 +113,7 @@ def test_midperiod_terms_keep_separate_outcomes(weekly, ledger, boundary):
         assert all(p["coverage"] == "missing_change_valuation" and p["profit"] is None for p in parts)
         assert all(p["checks"]["min_return"]["status"] == "unknown" for p in parts)
     row = save(run, view, "changed")
-    page = run("review_visualization", review_id=row["id"])["html"]
-    assert "约定第 1 版" in page and "约定第 2 版" in page
+    assert run("review_query", review_id=row["id"])["snapshot"]["assessment"]["segments"] == parts
 
 
 def test_new_strategy_is_not_assessed_for_whole_week(weekly, ledger):

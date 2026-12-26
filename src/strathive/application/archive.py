@@ -187,31 +187,35 @@ def _cycle_stats(parts, rows):
                 fees=format(sum(Decimal(e["fees"]) for e in buys + sales), ".2f"))
 
 
-def cycles(rows):
+def cycles(rows, *, summary=False):
     """Collapse each cycle using interval endpoints, never summing across an unknown day."""
     grouped = defaultdict(list)
     for row in rows:
         for p in row["positions"]:
             for c in p["cycles"]:
-                grouped[c["id"]].append(dict(c, date=row["date"]))
+                grouped[c["id"]].append(c if summary else dict(c, date=row["date"]))
     result = []
     for ident, parts in grouped.items():
         first, last = parts[0], parts[-1]
         observed = [first["opening_value"], last["ending_value"], *(p["net"] for p in parts)]
         profit = None if None in observed else format(Decimal(observed[1]) - Decimal(observed[0]) +
                                                        sum(Decimal(n) for n in observed[2:]), ".2f")
-        result.append(dict(id=ident, symbol=first["symbol"], origin=first["origin"],
-                           started_at=first["started_at"], ending_at=last["ending_at"], ended_by=last["ended_by"],
-                           initial_quantity=first["initial_quantity"], opening_quantity=first["opening_quantity"],
-                           quantity=last["quantity"], period_profit=profit, cycle_profit=last["cycle_profit"],
-                           cycle_revision=last["cycle_revision"], days=parts, **_cycle_stats(parts, rows)))
+        item = dict(id=ident, symbol=first["symbol"], origin=first["origin"],
+                    started_at=first["started_at"], ending_at=last["ending_at"], ended_by=last["ended_by"],
+                    initial_quantity=first["initial_quantity"], opening_quantity=first["opening_quantity"],
+                    quantity=last["quantity"], period_profit=profit, cycle_profit=last["cycle_profit"],
+                    cycle_revision=last["cycle_revision"])
+        if not summary:
+            item.update(days=parts, **_cycle_stats(parts, rows))
+        result.append(item)
     return result
 
 
-def _positions(rows):
+def _positions(rows, *, summary=False):
     by_symbol = defaultdict(list)
-    for entry in cycles(rows):
-        by_symbol[entry["symbol"]].append({k: v for k, v in entry.items() if k != "days"})
+    for entry in cycles(rows, summary=summary):
+        entry.pop("days", None)
+        by_symbol[entry["symbol"]].append(entry)
     items = []
     for symbol, groups in sorted(by_symbol.items()):
         profits = [g["period_profit"] for g in groups]
@@ -241,7 +245,7 @@ def coverage(tx, strategy_id, start_date, end_date, rows):
     return gaps, missing
 
 
-def period(tx, strategy_id, start_date, end_date):
+def period(tx, strategy_id, start_date, end_date, *, summary=False):
     """Calculate an interval using one consistent set of published strategy revisions."""
     rows = history(tx, strategy_id, start_date, end_date)
     refs = [dict(date=r["date"], revision=r["revision"], signature=r["signature"], stale=r["stale"])
@@ -269,7 +273,7 @@ def period(tx, strategy_id, start_date, end_date):
         metrics.update(fees=format(sum(Decimal(r["fees"]) for r in rows), ".2f"),
                        independent_cash=format(sum(Decimal(r["independent_cash"]) for r in rows), ".2f"),
                        drawdown=drawdown, max_position_weight=maximum)
-        positions = _positions(rows)
+        positions = _positions(rows, summary=summary)
         if metrics["profit"] is not None and all(p["contribution"] is not None for p in positions):
             require(Decimal(metrics["profit"]) == sum(Decimal(p["contribution"]) for p in positions)
                     + Decimal(metrics["independent_cash"]), "interval attribution differs", "ledger_conflict")

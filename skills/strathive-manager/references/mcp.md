@@ -28,7 +28,7 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 
 需要连续看盘时，用 `market_watch_set` 登记一份自己的清单：`items` 每项给 `security` 和 `kinds`（`snapshot`、`1m`，5m 由 1m 聚合）。默认在当个交易日收盘到期；续期或修改要带 `expected_revision`，`items=[]` 释放。`quota_exceeded` 时旧清单保持有效，按返回的剩余名额缩减。用 `market_watch_status` 查看首帧时间和分钟覆盖。没登记的证券也能直接查询，只是首次会回源、较慢。
 
-## 记录判断与成交
+## 记录判断与核对成交
 
 - 每笔新操作生成并保留独立的 `request_id`。超时或断线先查回执。确认未生效且授权、时效仍有效，才可用同一编号和完全相同的参数重试。拒绝不重试，结果不明先报告。`request_conflict` 表示编号被不同参数用过，`revision_conflict` 表示对象已变化，需要重新读取。
 - 无信号或判断依据用 `strategy_activity_add` 记录，`evidence` 里写明所用行情的 `as_of`、来源和覆盖。策略 Agent 用 `instruction_submit` 提交需要用户执行的交易，提交即生效，服务会通知用户；结果用 `event_feed` 读取。
@@ -37,10 +37,18 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 
 1. 开盘前：`strategy_query` 确认策略状态与版本；`market_watch_set` 登记计划跟踪的证券。
 2. 盘中每轮：批量 `market_snapshot`（同一轮的证券放在一次请求里），在分钟边界后用 `intraday_bars` 取最近已收 K 线。数据为 `stale`、缺分钟或来源报错时记为"数据不足"，不据此下结论。
-3. 有判断就记录：`strategy_activity_add`（无信号或观察）或 `instruction_submit`（计划），附行情时点。之后用 `event_feed` 读取成交、完结、不做或到期。
-4. 收盘后用 `strategy_performance` 查看收益并向管家提交复盘材料。
+3. 无信号登记巡检。有决定时用下节的成组或单笔方式留痕。之后用 `event_feed` 读取成交、完结、不做或到期。
+4. 收盘后先查本策略的 `performance_period(view="summary")`，按需核对[持仓轮次、执行与决策依据](inputs.md#投资记录和期间复盘)。需要归档或跨策略比较时，把时段、依据、缺口和下一步交管家。
 
 ## 决策、证据与假设
+
+单笔在 `instruction_submit` 的正常参数中附以下 `decision` 示例。换成真实判断和当时实际采用的输入。若只写活动摘要，系统不会创建决定。把私有理由和输入放在 `decision` 中，指令的公开 `reason` 和普通 `evidence` 对执行方可见。内嵌输入与 `evidence.data_v1` 二选一。用到参考价时，留一条 `reference_price`，填同标的未复权元价，`scope` 填完整代码，`unit` 填 `CNY`。区分观察、可见和实际取得时间。
+
+```json
+{"symbol":"SZ.159915","action":"buy","target_quantity":100,"thesis":"趋势延续","invalidation":"回落至突破点以下","rule":"trend-v2","inputs":[{"key":"reference_price","scope":"SZ.159915","unit":"CNY","value":"2.45","source":"snapshot","version":"sample-01","observed_at":"2026-11-02T09:31:00+08:00","available_at":"2026-11-02T09:31:01+08:00","acquired_at":"2026-11-02T09:31:03+08:00"}]}
+```
+
+按回执 `decision.decision_id` 与 `decision.revision` 核对，引用时用 `decision_id` 与 `decision_revision`。一次决定分两单时目标是两单合计，不能分别加总两份相同目标。逻辑变化传 `logic_changed=true` 并写新判断和失效条件。下一次复核条件写 `next_check`。
 
 `strategy_activity_add` 可一次提交一组决定。同策略同来源的外部事件号须稳定。重试保持原内容，改单项传该项 `decision_id` 和 `expected_revision`。
 
@@ -48,6 +56,6 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 {"strategy_id":7,"kind":"decision","request_id":"review-25","external_event_id":"model-25","decisions":[{"symbol":"SZ.159915","action":"buy","target_quantity":100,"reason":"满足建仓阈值","thesis":"需求有望改善","invalidation":"回款连续两季恶化","inputs":[{"key":"rank","value":2,"version":"v1","source":"model-25","available_at":"2026-11-02T09:30:00+08:00"}]}]}
 ```
 
-- 指令提交或修订可用 `decision_id`、`decision_revision` 引已有决定，或随附单个 `decision` 同时建档。目标总量、单条指令累计量和实际剩余量分开核对。成交时累计超量单独保留，后续调整目标不抹去此前超量。通过 `decision_link` 给直录成交补关联，核对同策略、证券和方向。暂停时不新建交易决定。
+- 指令提交或修订可用 `decision_id`、`decision_revision` 引已有决定，或随附单个 `decision` 同时建档。目标总量、单条指令累计量和实际剩余量分开核对。成交时累计超量单独保留，后续调整目标不抹去此前超量。仅在有证据时通过 `decision_link` 把直录成交关联到已有决定，核对同策略、证券和方向。保留事后关联时间。暂停时不新建交易决定。
 - 假设用 `hypothesis_record`。新建传 `operation=create` 和 `record` 中的 `thesis`、`invalidation`、`due_at`。可附验证条件、来源、标的和触发事件。提取旧决定用 `extract` 并传决定编号及修订。后续传假设编号和 `expected_revision`，用 `evidence` 补证，`observe` 登记事件，`verify` 验证，`track` 变更跟踪状态。原判据有实质变化时新建关联假设。期限或发布事件本身不能作为达成判据，事后才补充的判断须在验证样本之外列示。
 - 每次调用以当前 `tools/list` 为准。系统同期行情和事后重建不能证明当时采用。经理不代录真实成交、改考核约定或处理账本核销。

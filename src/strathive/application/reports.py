@@ -180,7 +180,7 @@ class ReportUseCases:
     def strategy_performance(self, strategy_id, *, as_of=None, offline=False):
         return self._performance(strategy_id, as_of, offline)[0]
 
-    def _execution_summary(self, tx, strategy_id, at, start=None, *, trades=None, plan_views=None):
+    def _execution_summary(self, tx, strategy_id, at, start=None, *, trades=None, plan_views=None, activities=True):
         if trades is None:
             trades = self._trade_list(tx, strategy_id=strategy_id, start=start, end=at)
         instructions = [self._instruction_view(tx, row, at) for row in
@@ -205,7 +205,9 @@ class ReportUseCases:
                 "completion_rate": format(Decimal(completed) / decided, ".8f") if decided else None,
                 "deviations": [fill for row in plans.values() for fill in row["fills"]
                                if fill["trade_id"] in trade_ids and fill["deviations"]],
-                "activities": [row for row in tx.find("strategy_activity", strategy_id=strategy_id) if (start is None or start <= row["occurred_at"]) and row["occurred_at"] <= at]}
+                "activities": [row for row in tx.find("strategy_activity", strategy_id=strategy_id)
+                               if (start is None or start <= row["occurred_at"]) and row["occurred_at"] <= at]
+                              if activities else []}
 
     def save_review(self, strategy_id, *, kind="review", as_of=None, content=None, offline=False,
                     previous_id=None, request_id=None):
