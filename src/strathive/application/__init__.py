@@ -202,9 +202,33 @@ class Application(ReportUseCases, Ledger):
             'incoming_valuations': [e['details']['valuations'] for e in incoming]}
 
     def liquidation_plan(self, strategy_id):
-        return self.capital_plan(strategy_id)
+        return self.capital_plan(strategy_id, funding=False)
 
-    def capital_plan(self, strategy_id):
+    def _flow_prices(self, symbols, at, ticks):
+        """Outside the session use only a calendar-confirmed completed close. Never project it intraday."""
+        try:
+            day = self.data.boundary_date(at)
+        except LedgerError:
+            instant = datetime.fromisoformat(at).astimezone(SHANGHAI)
+            if not "09:15" <= instant.strftime("%H:%M") < "15:00":
+                return {}
+            return {s: {**p, "valuation_rule": "cash_flow_tick_v1"} for s, p in ticks.items()
+                    if s in symbols and p.get("as_of") and p.get("kind", "last") == "last" and
+                    p.get("adjustment", "none") == "none" and
+                    0 <= (instant - datetime.fromisoformat(timestamp(p["as_of"]))).total_seconds() <= 300}
+        close_at = timestamp(day + "T15:00:00")
+        if close_at > at:
+            return {}
+        try:
+            prices = self.data.close_prices(sorted(symbols), day)["prices"]
+        except LedgerError:
+            return {}
+        return {s: {**p, "valuation_rule": "cash_flow_close_v1", "close_at": close_at}
+                for s, p in prices.items() if s in symbols and p.get("session_date") == day and
+                p.get("adjustment") == "none" and p.get("kind", "close") == "close" and
+                (not p.get("as_of") or timestamp(p["as_of"]) <= at)}
+
+    def capital_plan(self, strategy_id, *, funding=True):
         with self.store.transaction() as tx:
             strategy = tx.get("strategy", strategy_id)
             require(strategy["account_id"] is not None, "not started", "ledger_conflict")
@@ -217,6 +241,8 @@ class Application(ReportUseCases, Ledger):
         # A provider can observe another tick while the request is in flight.
         at = self.now()
         prices = self._current_prices(quotes, at)
+        if funding and positions:
+            prices = self._flow_prices({p["symbol"] for p in positions}, at, prices)
         return dict(at=at, prices=prices, ledger_revision=account["ledger_revision"])
 
     def strategy_cash_flow(self, strategy_id, kind, amount, reason, expected_revision, request_id=None):
@@ -250,7 +276,7 @@ class Application(ReportUseCases, Ledger):
             for key, strategy in account["current"]["strategies"].items():
                 if strategy["opening_unpriced"]:
                     pending.add(int(key))
-                missing_marks.extend(dict(strategy_id=int(key), effective_at=f["effective_at"])
+                missing_marks.extend(dict(strategy_id=int(key), effective_at=f["effective_at"], funding=True)
                                      for f in strategy.get("cash_flows", []) if f["missing"])
         with self.store.transaction() as tx:
             exits = [event for event in tx.find("strategy_state_event", status="liquidating")
@@ -259,16 +285,18 @@ class Application(ReportUseCases, Ledger):
         for event in exits + missing_marks:
             instant = datetime.fromisoformat(event["effective_at"])
             local = instant.astimezone(SHANGHAI)
-            # Give the 15-minute worker two scans for late cached ticks. Only a
-            # same-session close can be retrieved historically after that.
+            # Allow late cached ticks for 30 minutes. Funding marks outside the
+            # session can still recover the last completed close on a later day.
             if (now - instant).total_seconds() <= 1800:
                 pending.add(event["strategy_id"])
-            elif local.hour >= 15:
+            elif event.get("funding") or local.hour >= 15:
                 try:
-                    if self.data.boundary_date(event["effective_at"]) == local.date().isoformat():
+                    day = self.data.boundary_date(event["effective_at"])
+                    if event.get("funding") or day == local.date().isoformat():
                         pending.add(event["strategy_id"])
-                except LedgerError:
-                    pending.add(event["strategy_id"])  # calendar temporarily unavailable
+                except LedgerError as exc:
+                    if exc.code != "invalid_input":
+                        pending.add(event["strategy_id"])  # calendar temporarily unavailable
         return sorted(pending)
 
     def boundary_plan(self, strategy_id, *, incoming_only=False):
@@ -301,9 +329,13 @@ class Application(ReportUseCases, Ledger):
         # Never substitute yesterday's close for an intraday valuation.
         at = mark["effective_at"]
         instant = datetime.fromisoformat(at).astimezone(SHANGHAI)
-        prices = {}
         try:
             prices = self.data.recent_prices(mark["missing"], at)["prices"]
+        except LedgerError:
+            prices = {}
+        if mark.get("kind") in {"allocate", "release"}:
+            return self._flow_prices(set(mark["missing"]), at, prices)
+        try:
             missing = set(mark["missing"]) - prices.keys()
             if missing and instant.hour >= 15 and self.data.boundary_date(at) == instant.date().isoformat():
                 prices.update(self._prices_for(sorted(missing), at, live=False, offline=False))
@@ -324,9 +356,12 @@ class Application(ReportUseCases, Ledger):
         for event_id, updates in plan["flow_prices"].items():
             if updates:
                 details = tx.get("ledger_event", event_id)["details"]
-                details["prices"].update(updates)
-                tx.update("ledger_event", event_id, details=details)
-                changed = True
+                updates = self._verified_flow_prices(tx, account["id"], strategy["id"], updates)
+                updates = {symbol: price for symbol, price in updates.items() if symbol not in details["prices"]}
+                if updates:
+                    details["prices"].update(updates)
+                    tx.update("ledger_event", event_id, details=details)
+                    changed = True
         for row in opening:
             price = prices.get(strategy['started_at'], {}).get(row['symbol'])
             if row['valuation_price'] is None and price:

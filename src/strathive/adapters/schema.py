@@ -142,3 +142,28 @@ notification_deliveries = table("notification_delivery", key("id", primary_key=T
                                 value("attempts", Integer), Column("last_status", Integer),
                                 Column("last_error", String), value("first_attempt_at"), value("updated_at"),
                                 Column("delivered_at", String), UniqueConstraint("subscriber", "event_id"))
+
+# Revision 1000/1001 share one schema. Later tables are added atomically by 1002.
+BASE_TABLES = frozenset(metadata.tables)
+from . import adjustments_schema, archive_schema, research_schema
+
+for module in (adjustments_schema, archive_schema, research_schema):
+    module.register(table, key, value)
+
+assessments = table("assessment", key("id", primary_key=True), key("strategy_id", "strategy.id", index=True),
+                    value("revision", Integer), value("effective_at"), value("actor"), value("confirmation"),
+                    value("terms", JSON), UniqueConstraint("strategy_id", "revision"))
+
+points = table("benchmark_point", key("id", primary_key=True), key("strategy_id", "strategy.id", index=True),
+               value("benchmark"), value("session"), value("revision", Integer), value("point"), value("source"),
+               value("recorded_at"), value("actor"), value("reason"),
+               UniqueConstraint("strategy_id", "benchmark", "session", "revision"))
+
+observations = table("service_observation", key("id", primary_key=True), key("strategy_id", "strategy.id", index=True),
+                     value("task"), value("due_at"), value("recorded_at"), value("actor"), value("state"),
+                     value("evidence"), value("subject"), value("revision", Integer),
+                     UniqueConstraint("strategy_id", "task", "due_at", "revision"))
+
+mandates = table("mandate", key("id", primary_key=True), key("strategy_id", "strategy.id", index=True),
+                 value("role"), value("subject"), value("scope"), value("effective_at"), value("actor"),
+                 value("confirmation"), value("revision", Integer), UniqueConstraint("strategy_id", "role", "revision"))

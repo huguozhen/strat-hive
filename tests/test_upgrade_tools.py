@@ -70,7 +70,7 @@ def test_unattended_setup_selects_only_current_ledgers(tmp_path):
     assert refused["error"]["code"] == "migration_required" and "convert" in refused["error"]["message"]
     assert "ledger" not in settings.settings()
     new = tmp_path / "data" / "ledger.sqlite3"
-    assert cli("setup", "--ledger", str(new), "--new")["data"]["ledger"]["revision"] == "1001"
+    assert cli("setup", "--ledger", str(new), "--new")["data"]["ledger"]["revision"] == "1002"
     assert settings.ledger_path() == new
     assert cli("setup", "--ledger", str(new), "--new")["error"]["code"] == "already_exists"
     assert cli("setup", "--ledger", str(new), "--source", "keep")["ok"]

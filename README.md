@@ -163,9 +163,13 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 升级时卸载旧通用 Skill，按角色安装完整目录。公共参数由 `python scripts/skills/generate.py` 从同一来源生成。四套 Skill 均可独立复制。
 
+## 投资记录、考核与复盘
+
+Remote 在收盘后按账户留存估值与输入版本。通过 `position_history`、`position_cycles` 查证券贡献和每轮持有结果。通过 `decision_query`、`hypothesis_query` 追溯研究和决定，`performance_period` 区分区间与累计，`review_save` 可固定已读版本。旧接口仍按原口径提供参考值。具体字段、权限、回填和验收见 [F008 使用说明](docs/F008-investment-records/07-implementation.md)。
+
 ## 升级与回滚
 
-单策略账本格式为 1001。格式 1000 停服备份后，用新版执行 `strathive db init`，自动生成升级前备份并更新格式标记，核对 `db inspect --summary` 后再启用服务。旧版无法识别调资流水，升级后有新增写入时切勿直接换回旧库。
+单策略账本格式为 **1002**。格式 1000、1001 先按[升级指南](skills/strathive-admin/references/upgrade.md)停写并保全账本和 Bridge 的一致副本，在隔离副本演练。用新版显式执行 `strathive db init`，核对升级前自动备份和 `db inspect --summary` 后再启用服务。向导和业务查询不自动迁移。旧版无法识别权益事件。日终任务也会写库，出现新写入或投递后切勿直接换回旧库。
 
 升级时，用旧版停服、停写并备份，然后安装新版。用 `strathive db inspect --file 备份` 识别格式：0.4.x 账本（0007）先用 `db convert-strategies --dry-run` 预演，再转换到新文件。更早的账本先用 v0.4.3 安装包在隔离目录里升级副本。格式无法识别时停止切换。
 

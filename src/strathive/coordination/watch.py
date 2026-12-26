@@ -286,6 +286,15 @@ class Watch:
                            f"{identity['name']} #{sid} · {event['observed_at']} · {event['event_id']}")
             self.platform.feishu.verify(chat)
         key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"strathive/{binding}/{kind}/{event['event_id']}"))
+        if event["event_id"].startswith(REPORT):
+            number = event["event_id"][len(REPORT):]
+            if number.isdecimal():
+                from .advisor_reviews import eligible
+                try:
+                    if not eligible(self, sid, agent, int(number)):
+                        return "suppressed", None, "review_changed"
+                except Exception:
+                    return "suppressed", None, "review_unverified"
         # Network probes above can take time. Check eligibility again at hand-off.
         require(self._binding(sid)[0] == binding, "watch assignment changed", "forbidden")
         with closing(self.connect()) as db:

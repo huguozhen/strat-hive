@@ -105,7 +105,7 @@ def _terms(terms):
 def proposal_text(ticket, code):
     action, data, facts = ticket["action"], ticket["data"], ticket["facts"]
     require(data.keys() <= {"definition", "reason", "intent_id", "revision", "decision", "exception", "valid_until",
-                            "trade_id", "expected_link_id", "terms", "instruction_id"}, "未知确认内容，请核对版本")
+                            "trade_id", "expected_link_id", "terms", "instruction_id", "record", "operation", "adoption"}, "未知确认内容，请核对版本")
     title = TITLES[action]
     if action == "link":
         require((data["intent_id"] is None) == (data["revision"] is None),
@@ -114,6 +114,14 @@ def proposal_text(ticket, code):
             title = "解除成交关联（不删除成交）"
     rows = [f"【待你确认 · {title}】", "本单尚未办理。请核对下列内容，10 分钟内在原会话确认。时间均为北京时间。",
             "", f"策略 #{ticket['strategy_id']}　{_quote(facts['name'])}"]
+    if action == "decision":
+        rows.extend(_method_rows("本人非交易决定", data["decision"]))
+    if action == "hypothesis":
+        rows.extend(_method_rows("假设操作", data))
+    if data.get("adoption"):
+        rows.extend(_method_rows("本次明确采纳的依据", data["adoption"]))
+    if facts.get("research"):
+        rows.extend(_method_rows("引用版本原文", facts["research"]))
     if action == "claim":
         rows.append("沿用原资产与历史，不自动启停。请先核对原授权、待认领成交和券商在途。")
     if action == "publish":

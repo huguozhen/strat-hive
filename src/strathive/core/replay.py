@@ -1,5 +1,6 @@
 """从不可变的资金边界与成交事实重算账户及运行状态。"""
 
+from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 
@@ -17,12 +18,18 @@ class StrategyAssets:
     closing: dict | None = None
     legacy_funding: bool = False
     flows: list = field(default_factory=list)
+    # Compact references are sufficient to validate entitlement after a backdated correction.
+    cycles: dict = field(default_factory=dict)
+    last_change: dict = field(default_factory=dict)
 
     def fund(self, event, delta, strategies):
         # Revalue at the event's exact place in replay, including earlier same-timestamp fills.
         details = event["details"]
         positions = self.balance.positions
-        marks = {k: v for k, v in details["prices"].items() if k in positions}
+        # A late fill or corporate action may invalidate a carried close on replay.
+        marks = {k: v for k, v in details["prices"].items() if k in positions and
+                 (v.get("valuation_rule") != "cash_flow_close_v1" or
+                  self.last_change.get(k, "") <= v["close_at"])}
         missing = sorted(positions.keys() - marks.keys())
         value = self.balance.cash
         for symbol, mark in marks.items():
@@ -76,6 +83,7 @@ def close(event, strategies, unallocated):
             mark = details["valuations"].get(symbol)
             price = mark["price"] if mark else None
             target.add_opening(symbol, position.quantity, position.basis, price)
+            target.cycles[symbol] = f"handoff:{event['id']}"
             if price is None:
                 missing.append(symbol)
             else:
@@ -83,6 +91,7 @@ def close(event, strategies, unallocated):
             positions.append({"symbol": symbol, "quantity": position.quantity,
                               "book_cost": format(position.basis, "f"), "valuation": mark})
         source.balance.positions.clear()
+        source.cycles.clear()
     source.closing = {"returned_cash": money_text(cash), "successor_strategy_id": successor_id,
                       "positions": positions, "unpriced": missing,
                       "ending_value": None if missing else money_text(cash + to_cents(outgoing_value))}
@@ -94,14 +103,61 @@ def rebuild(tx, account_id):
     return tx.update("account", account_id, current=current)
 
 
-def snapshot_at(tx, account_id, as_of=None):
-    """Project business facts up to an inclusive timestamp without writing."""
+def snapshot_at(tx, account_id, as_of=None, *, event_id=None, observer=None, known_at=None):
+    """Project through (as_of, event_id). Observers see live balances at opening and after each event."""
+    require(event_id is None or as_of is not None, "an event cutoff needs a timestamp")
     with localcontext() as ctx:
         ctx.prec = 50
-        return _snapshot(tx, account_id, timestamp(as_of) if as_of is not None else None)
+        return _snapshot(tx, account_id, timestamp(as_of) if as_of is not None else None, event_id, observer,
+                         timestamp(known_at) if known_at is not None else None)
 
 
-def _snapshot(tx, account_id, as_of):
+def holding_at(tx, account_id, strategy_id, symbol, as_of, *, event_id=None):
+    """Return the cycle origin and actual share count at a business boundary."""
+    result = None, 0
+
+    def observe(event, trade, account, unallocated, strategies):
+        nonlocal result
+        holder = strategies.get(strategy_id)
+        position = holder.balance.positions.get(symbol) if holder else None
+        result = (holder.cycles[symbol], position.quantity) if position else (None, 0)
+
+    snapshot_at(tx, account_id, as_of, event_id=event_id, observer=observe)
+    return result
+
+
+def cycle_at(tx, account_id, strategy_id, symbol, as_of, *, event_id=None):
+    return holding_at(tx, account_id, strategy_id, symbol, as_of, event_id=event_id)[0]
+
+
+def _visible(tx, account_id, as_of, event_id, known_at):
+    """Reconstruct cash and share movements for a broker reconciliation, before any later corrections."""
+    def included(row):
+        return (as_of is None or row["effective_at"] < as_of or
+                (row["effective_at"] == as_of and (event_id is None or row["id"] <= event_id)))
+    events = {e["id"]: e for e in tx.range("ledger_event", "effective_at", None, as_of, account_id=account_id)
+              if included(e)}
+    trades = {t["id"]: t for t in tx.find("trade", id=[i for i, e in events.items() if e["kind"] == "trade"])}
+    if known_at is not None:
+        for row in tx.range("adjustment_void", "recorded_at", known_at, None, account_id=account_id):
+            if row["recorded_at"] > known_at and included(row["previous"]):
+                events[row["event_id"]] = row["previous"]
+        audits = tx.range("trade_audit", "recorded_at", known_at, None, account_id=account_id)
+        for row in reversed(audits):
+            if row["recorded_at"] > known_at:
+                old = row["previous"]
+                ident = row["trade_id"]
+                events.pop(ident, None)
+                if included(old):
+                    trades[ident] = old
+                    events[ident] = dict(id=ident, kind="trade", amount=0,
+                                         strategy_id=row["strategy_id"], effective_at=old["effective_at"],
+                                         details=old.get("event_details", {}))
+        events = {i: e for i, e in events.items() if e["details"].get("recorded_at", "") <= known_at}
+    return list(events.values()), trades
+
+
+def _snapshot(tx, account_id, as_of, event_id, observer, known_at):
     account = tx.get("account", account_id)
     if as_of is not None:
         require(as_of >= account["opened_at"], "snapshot precedes the account opening", "ledger_conflict")
@@ -114,13 +170,27 @@ def _snapshot(tx, account_id, as_of):
         symbol, count = row["symbol"], row["quantity"]
         basis = Decimal(row["unit_cost"]) * count
         account_balance.buy(symbol, count, basis)
-        strategies[row["strategy_id"]].add_opening(symbol, count, basis, row["valuation_price"])
-    events = [event for event in tx.find("ledger_event", account_id=account_id)
-              if as_of is None or event["effective_at"] <= as_of]
-    trades = {row["id"]: row for row in tx.find("trade", id=[e["id"] for e in events if e["kind"] == "trade"])}
+        opening = strategies[row["strategy_id"]]
+        opening.add_opening(symbol, count, basis, row["valuation_price"])
+        opening.cycles[symbol] = f"opening:{row['id']}"
+    if observer:
+        observer(None, None, account_balance, unallocated, strategies)
+    events, trades = _visible(tx, account_id, as_of, event_id, known_at)
+    # Validate entitlements at each record-date close, including corrections made after payout.
+    checkpoints = deque(sorted((e["details"]["record_at"], e["id"], e)
+                               for e in events if e["kind"] == "adjustment" and e["details"]["record_at"]))
     # 同一时刻沿用原始记账顺序；先启动、后成交、再交接的顺序可重放。
     for event in sorted(events, key=lambda row: (row["effective_at"], row["id"])):
+        while checkpoints and checkpoints[0][0] < event["effective_at"]:
+            _, _, payout = checkpoints.popleft()
+            details = payout["details"]
+            holder = strategies[payout["strategy_id"]]
+            symbol = details["symbol"]
+            require(holder.cycles.get(symbol) == details["cycle_start"] and
+                    holder.balance.positions[symbol].quantity == details["entitled_quantity"],
+                    "record-date holdings changed; review the original entitlement", "ledger_conflict")
         kind, amount = event["kind"], event["amount"]
+        trade = None
         if kind in {"deposit", "withdraw"}:
             delta = amount if kind == "deposit" else -amount
             account_balance.change_cash(delta)
@@ -143,13 +213,31 @@ def _snapshot(tx, account_id, as_of):
             strategy.fund(event, delta, strategies)
         elif kind == "close":
             close(event, strategies, unallocated)
+        elif kind == "adjustment":
+            details = event["details"]
+            strategy = strategies[event["strategy_id"]]
+            require(not strategy.closing, "adjustment after close", "ledger_conflict")
+            if details["symbol"]:
+                strategy.last_change[details["symbol"]] = event["effective_at"]
+            if details["quantity_delta"]:
+                symbol = details["symbol"]
+                require(strategy.cycles.get(symbol) == details["cycle_start"],
+                        "review quantity change after cycle end", "ledger_conflict")
+                for balance in (strategy.balance, account_balance):
+                    balance.adjust_quantity(symbol, details["quantity_delta"])
+            else:
+                strategy.balance.change_cash(amount)
+                account_balance.change_cash(amount)
         elif kind == "trade":
             trade = trades[event["id"]]
             strategy = strategies[event["strategy_id"]]
             require(strategy.closing is None, "trade cannot follow the close event", "ledger_conflict")
             count, symbol = trade["quantity"], trade["symbol"]
+            strategy.last_change[symbol] = event["effective_at"]
             gross = to_cents(Decimal(trade["price"]) * count)
             fees = sum(trade["fees"].values())
+            if trade["side"] == "buy" and symbol not in strategy.balance.positions:
+                strategy.cycles[symbol] = f"trade:{event['id']}"
             for balance in (account_balance, strategy.balance):
                 if trade["side"] == "buy":
                     balance.change_cash(-gross - fees)
@@ -157,7 +245,11 @@ def _snapshot(tx, account_id, as_of):
                 else:
                     balance.sell(symbol, count)
                     balance.change_cash(gross - fees)
+            if symbol not in strategy.balance.positions:
+                strategy.cycles.pop(symbol)
         else:
             require(False, f"unsupported ledger event: {kind}", "ledger_conflict")
+        if observer:
+            observer(event, trade, account_balance, unallocated, strategies)
     return {**account_balance.snapshot(), "unallocated_cash": money_text(unallocated.cash),
                "strategies": {str(key): strategy.snapshot() for key, strategy in strategies.items()}}

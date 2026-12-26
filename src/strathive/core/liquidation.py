@@ -24,6 +24,11 @@ def exit_mark(tx, strategy_id, at=None):
     event = events[0]
     row = tx.find("strategy_exit_snapshot", state_event_id=event["id"])[-1]
     value = None
+    if not tx.find("exit_cutoff", id=event["id"]) and tx.find(
+            "ledger_event", strategy_id=strategy_id, effective_at=event["effective_at"]):
+        # On a legacy ledger an event with the same instant may be on either side.
+        return {**row, "value": None, "effective_at": event["effective_at"], "reason": event["reason"],
+                "order_unknown": True}
     if not row["missing"]:
         market = sum((Decimal(row["prices"][p["symbol"]]["price"]) * p["quantity"]
                       for p in row["positions"]), Decimal(0))
@@ -50,8 +55,13 @@ class Liquidation:
                 "only active or paused strategies may enter liquidation", "ledger_conflict")
         account = tx.get("account", strategy["account_id"])
         require(account["ledger_revision"] == ledger_revision, "ledger changed during pricing", "busy")
+        events = tx.find("ledger_event", account_id=account["id"])
+        require(all(row["effective_at"] <= at for row in events), "future ledger events", "ledger_conflict")
         assets = account["current"]["strategies"][str(strategy_id)]
         event = self._state(tx, strategy_id, "liquidating", at, self.now(), reason)
+        # State IDs and ledger-event IDs are unrelated. Persist the last included event
+        # even if it is later voided. A later same-instant sale belongs to liquidation.
+        tx.add("exit_cutoff", id=event["id"], event_id=events[-1]["id"] if events else 0)
         updated = tx.update("strategy", strategy_id, status="liquidating", revision=strategy["revision"] + 1)
         save_exit(tx, event, assets, prices, self.actor, self.now(), ledger_revision)
         cancelled, suspended = self._limit_exit_orders(tx, updated, assets, cancel_all=strategy["status"] == "paused")
@@ -92,9 +102,12 @@ class Liquidation:
             mark = exit_mark(tx, ident)
             if not mark:
                 continue
-            boundary = snapshot_at(tx, account_id, mark["effective_at"])["strategies"][str(ident)]
-            if any(mark[k] != boundary[k] for k in ("cash", "positions")):
-                save_exit(tx, {"id": mark["state_event_id"]}, boundary, mark["prices"],
-                          self.actor, self.now(), account["ledger_revision"])
+            if not mark.get("order_unknown"):
+                cutoff = tx.find("exit_cutoff", id=mark["state_event_id"])
+                boundary = snapshot_at(tx, account_id, mark["effective_at"],
+                                       event_id=cutoff[0]["event_id"] if cutoff else None)["strategies"][str(ident)]
+                if any(mark[k] != boundary[k] for k in ("cash", "positions")):
+                    save_exit(tx, {"id": mark["state_event_id"]}, boundary, mark["prices"],
+                              self.actor, self.now(), account["ledger_revision"])
             if strategy["status"] == "liquidating":
                 self._limit_exit_orders(tx, strategy, account["current"]["strategies"][str(ident)])

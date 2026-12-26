@@ -135,11 +135,15 @@ def test_shared_cash_not_spent_twice(ledger):
 def test_format_upgrade_backup_and_old_reader(ledger, tmp_path):
     clock, account, sid = setup_strategy(ledger)
     store = ledger.store
-    with sqlite3.connect(store.path) as db:
-        db.execute("UPDATE alembic_version SET version_num='1000'")
+    from strathive.adapters.schema import metadata, BASE_TABLES
+    with store.engine.begin() as db:
+        for table in reversed(list(metadata.tables.values())):
+            if table.name not in BASE_TABLES:
+                table.drop(db)
+        db.exec_driver_sql("UPDATE alembic_version SET version_num='1000'")
     backup = Path(store.initialize(existing=True)["migration_backup"])
     assert inspect(backup)["revision"] == "1000"
-    assert inspect(store.path)["revision"] == "1001"
+    assert inspect(store.path)["revision"] == "1002"
     ledger.strategy_cash_flow(sid, "release", "1000", "调资", ledger.strategies(sid)["revision"])
     reader, old_store = build(store.path)
     old_store.head = "1000"

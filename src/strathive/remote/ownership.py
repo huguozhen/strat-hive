@@ -7,12 +7,13 @@ import json
 import re
 from typing import Literal
 
-from strathive.core import ownership
+from strathive.core import ownership, research
 from strathive.core.instructions import instruction_terms
 from strathive.core.rules import SHANGHAI, require, timestamp
 from strathive.core.strategies import method_digest
 from . import access
 from .schemas import InstructionTerms, StrategyDefinition, arguments
+from .research_inputs import Adoption, Decision, HypothesisOperation, HypothesisRecord
 
 
 # Parameter-only callables share the MCP argument validator and JSON schema generator.
@@ -25,7 +26,7 @@ def _publish(definition: StrategyDefinition, reason: str):
 
 
 def _respond(intent_id: int, revision: int, decision: Literal["accept", "defer", "decline", "withdraw", "exception"],
-             reason: str = "", exception: str = "", valid_until: str | None = None):
+             reason: str = "", exception: str = "", valid_until: str | None = None, adoption: Adoption | None = None):
     pass
 
 
@@ -33,11 +34,21 @@ def _link(trade_id: int, intent_id: int | None, revision: int | None, expected_l
     pass
 
 
-def _submit(intent_id: int, revision: int, terms: InstructionTerms, reason: str, exception: str = ""):
+def _submit(intent_id: int, revision: int, terms: InstructionTerms, reason: str, exception: str = "",
+            adoption: Adoption | None = None):
     pass
 
 
-def _revise(instruction_id: int, intent_id: int, revision: int, terms: InstructionTerms, reason: str, exception: str = ""):
+def _revise(instruction_id: int, intent_id: int, revision: int, terms: InstructionTerms, reason: str, exception: str = "",
+            adoption: Adoption | None = None):
+    pass
+
+
+def _decision(decision: Decision):
+    pass
+
+
+def _hypothesis(operation: HypothesisOperation, record: HypothesisRecord):
     pass
 
 
@@ -45,9 +56,10 @@ def _cancel(instruction_id: int, reason: str):
     pass
 
 
-ACTIONS = dict(claim=_claim, publish=_publish, respond=_respond, link=_link,
+ACTIONS = dict(decision=_decision, hypothesis=_hypothesis, claim=_claim, publish=_publish, respond=_respond, link=_link,
                submit=_submit, revise=_revise, cancel=_cancel)
-TITLES = dict(claim="认领原策略，由用户决策", publish="发布新方法", respond="记录用户表态（不发指令）",
+TITLES = dict(decision="记录本人决定（不发指令）", hypothesis="记录投资假设（不代表采纳或授权交易）",
+              claim="认领原策略，由用户决策", publish="发布新方法", respond="记录用户表态（不发指令）",
               link="关联原成交（不记新成交）", submit="提交可执行指令", revise="修订可执行指令", cancel="撤回剩余指令（仍需核实券商撤单）")
 
 
@@ -74,6 +86,10 @@ def _facts(app, tx, sid, agent, action, data):
         facts["open_instructions"] = open_orders(app, tx, tx.find("instruction", strategy_id=sid), app.now())
         return facts
     require(owner == "user", "strategy is not user-managed", "forbidden")
+    if action in {"decision", "respond"}:
+        require(row["status"] != "paused" or data.get("decision") == "withdraw", "strategy paused", "ledger_conflict")
+    if action in {"decision", "hypothesis"} or data.get("adoption"):
+        facts["research"] = research.approval_facts(tx, sid, action, data)
     if action in ("submit", "revise", "cancel"):
         require(agent == advisor and agent != "main", "delegate via the assigned advisor", "forbidden")
     if action == "publish":
@@ -158,7 +174,7 @@ class OwnerTools:
         at = timestamp(confirmed_at)
         action, data, target = _direct_action(text, at)
         proof = dict(message_ref=message_ref, confirmed_at=at)
-        def apply(app, tx):
+        def apply(app, tx, prices):
             now = app.now()
             require(at <= now and datetime.fromisoformat(now) - datetime.fromisoformat(at) <= timedelta(minutes=2),
                     "消息已过时，请重新核对。", "revision_conflict")
@@ -172,14 +188,15 @@ class OwnerTools:
                 require((intent["symbol"], intent["side"]) == target and
                         set(intent["checks"].values()) <= {"pass", "provided", "not_applicable"},
                         "请先核对标的、方向和未决事项。")
-            result = self._owner_apply(app, tx, strategy_id, agent, action, data, facts, proof)
+            result = self._owner_apply(app, tx, strategy_id, agent, action, data, facts, proof, prices)
             ownership.record(tx, strategy_id, now, agent, "owner_action", TITLES[action], action=action,
                              intent_id=data["intent_id"], revision=data["revision"],
                              order_id=result.get("id") if action == "submit" else None, **proof)
             return dict(action=action, strategy_id=strategy_id, result=result)
         inputs = dict(strategy_id=strategy_id, agent=agent, text=text, **proof)
-        return self._write("owner.message", "owner-" + message_ref, inputs, apply)
-
+        return self._write("owner.message", "owner-" + message_ref, inputs, apply,
+                           lambda: self._research_prices(strategy_id, [target[0]] if target else []),
+                           catalog=action == "submit")
 
     def owner_assignment(self, strategy_id: int, agent: str, active: bool, request_id: str):
         """Bind or retire an advisor term. Only the trusted Bridge holds this grant."""
@@ -218,33 +235,47 @@ class OwnerTools:
         sid, agent, action, data = (ticket[k] for k in ("strategy_id", "agent", "action", "data"))
         self.principal.edit_scope(sid)
         proof = dict(message_ref=message_ref, confirmed_at=timestamp(confirmed_at), proposal=method_digest(ticket))
-        def apply(app, tx):
+        def prepare():
+            if action not in {"submit", "revise", "respond", "decision"}:
+                return dict(prices={})
+            symbol = data["decision"]["symbol"] if action == "decision" else ticket["facts"].get("intent", {}).get("symbol")
+            return self._research_prices(sid, [symbol] if symbol else [])
+
+        def apply(app, tx, prices):
             start = datetime.fromisoformat(ticket["issued"])
             now = app.now()
             require(ticket["issued"] <= proof["confirmed_at"] <= now and
                     datetime.fromisoformat(now) < start + timedelta(minutes=10), "proposal expired", "revision_conflict")
             facts = _facts(app, tx, sid, agent, action, data)
             require(ticket["facts"] == facts, "条款、任职、决定或执行情况有变化，请重新核对", "revision_conflict")
-            result = self._owner_apply(app, tx, sid, agent, action, data, facts, proof)
+            result = self._owner_apply(app, tx, sid, agent, action, data, facts, proof, prices)
             ownership.record(tx, sid, app.now(), agent, "owner_action", TITLES[action], action=action,
                              intent_id=data.get("intent_id"), revision=data.get("revision"),
                              order_id=result.get("id") if action in {"submit", "revise"} else None, **proof)
             return dict(action=action, strategy_id=sid, result=result)
-        return self._write("owner.confirm", "owner-" + message_ref, dict(ticket=ticket, **proof), apply)
+        return self._write("owner.confirm", "owner-" + message_ref, dict(ticket=ticket, **proof), apply, prepare,
+                           catalog=action in {"submit", "revise"})
 
-    def _owner_apply(self, app, tx, sid, agent, action, data, facts, proof):
+    def _owner_apply(self, app, tx, sid, agent, action, data, facts, proof, prices):
         if action == "claim":
             ownership.record(tx, sid, app.now(), agent, "decision_owner", TITLES[action], owner="user", **proof)
             return dict(decision_owner="user")
         if action == "publish":
             return app.edit_strategy(sid, expected_revision=facts["revision"], **data)
-        if action in ("respond", "link"):
-            from strathive.core import advisory
-            return getattr(advisory, action)(app, tx, sid, agent, proof, **data)
+        if action == "hypothesis":
+            return research.hypothesis(app, tx, sid, agent, proof=proof, **data)
+        if action == "link":
+            from strathive.core.advisory import link
+            return link(app, tx, sid, agent, proof, **data)
         if action == "cancel":
             return app.change_instruction(data["instruction_id"], "cancel", expected_revision=facts["current_order"]["revision"],
                                           source=agent, reason=data["reason"])
         from strathive.core.advisory import respond
+        env = research.environment(app, tx, tx.get("strategy", sid), app.now(), prices)
+        if action == "decision":
+            return research.user_decision(app, tx, sid, agent, data["decision"], proof, env=env)
+        if action == "respond":
+            return respond(app, tx, sid, agent, proof, environment=env, **data)
         intent = facts["intent"]
         args = dict(terms=data["terms"], reason=data["reason"], source=agent,
                     evidence={"user_decision": dict(proof, intent_id=data["intent_id"], revision=data["revision"])})
@@ -255,5 +286,5 @@ class OwnerTools:
                                            expected_revision=facts["current_order"]["revision"], **args)
         respond(app, tx, sid, agent, proof, intent_id=data["intent_id"], revision=data["revision"], decision="accept",
                 reason=data["reason"], exception=data.get("exception", ""), instruction_id=order["id"],
-                valid_until=data["terms"]["valid_until"])
+                valid_until=data["terms"]["valid_until"], adoption=data.get("adoption"), environment=env)
         return order

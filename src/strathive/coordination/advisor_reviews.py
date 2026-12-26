@@ -1,5 +1,6 @@
 """An advisor's own isolated OpenClaw jobs. Save and verify before separate delivery."""
 from datetime import datetime, timedelta
+import hmac
 import json
 import re
 from typing import Literal
@@ -19,7 +20,8 @@ def _request(op: Literal["list", "add", "pause", "resume", "due", "finish", "rec
              at: str | None = None, day: int | None = None, topic: str = "",
              delivery: Literal["notify", "changes", "silent"] = "notify", as_of: str | None = None,
              signature: str | None = None, conclusion: str | None = None, next_action: str = "",
-             needs_attention: bool = False, review_id: int | None = None):
+             needs_attention: bool = False, review_id: int | None = None,
+             followups: list[dict[str, str]] | None = None):
     """投资助理的北京时间复盘任务。add 用唯一 name、period、at 和可选 day、topic、delivery。
     每周 day=1..7，每月 day=1..28，分别表示星期或日期。once 的 at 用完整 ISO，其他用 HH:MM。
     到期用 due 读取材料，再用 finish 提交 as_of、signature、conclusion、next_action 和 needs_attention。
@@ -136,21 +138,71 @@ def _setup(platform, agent, args, now):
     return current
 
 
+def _active(platform, agent, review):
+    content = review["content"]
+    job = _jobs(platform, agent).get(content.get("schedule"))
+    return bool(job and job["enabled"] and content.get("scheduled_by") == agent
+                and job["plan"] == content.get("subscription"))
+
+
+def _authorization(watch, sid, agent, signature, content):
+    """Bind the saved dispatch decision to this assignment without exposing the route or token."""
+    fields = {k: v for k, v in content.items() if k not in ("authorization", "start", "period")}
+    data = json.dumps([watch.instance, sid, agent, signature, fields], sort_keys=True).encode()
+    return hmac.digest(watch._advisor(sid, agent).encode(), data, "sha256").hex()
+
+
+def _authorized(watch, sid, agent, review):
+    content = review["content"]
+    proof = content.get("authorization")
+    return bool(isinstance(proof, str) and proof.isascii() and
+                hmac.compare_digest(proof, _authorization(watch, sid, agent, review["signature"], content)))
+
+
+def eligible(watch, sid, agent, review_id):
+    """Check the saved, current revision and the subscription at the final dispatch boundary."""
+    review = watch.host.call("review_query", dict(strategy_id=sid, review_id=review_id))
+    return bool(review and not review["stale"] and review["snapshot"].get("notify")
+                and _active(watch.platform, agent, review) and _authorized(watch, sid, agent, review))
+
+
+def _enqueue(watch, sid, agent, review):
+    snapshot, saved = review["snapshot"], review["content"]
+    if not snapshot["notify"]:
+        return {"state": "silent"}
+    require(_authorized(watch, sid, agent, review), "review assignment changed", "forbidden")
+    end = datetime.fromisoformat(review["as_of"]).astimezone(SHANGHAI)
+    totals = snapshot["advisory"]["totals"]
+    text = (f"复盘 #{review['id']} · 截至 {end:%Y-%m-%d %H:%M} 北京时间\n"
+            f"明确决定 {totals['decisions']} 次，放弃 {totals['declined']} 次，实成 {totals['fills']} 笔。\n"
+            + saved["conclusion"] + ("\n" + saved["next_action"] if saved["next_action"] else ""))
+    return watch.report(sid, agent, str(review["id"]), end.isoformat(),
+                        (end + timedelta(hours=12)).isoformat(), text)["actions"]["notify"]
+
+
 def _receipt(watch, sid, agent, call, args):
     review_id = args.get("review_id")
     require(review_id and review_id > 0, "review_id required")
     review = call("review_query", {"strategy_id": sid, "review_id": review_id})
     require(review and review["content"].get("scheduled_by") == agent and
             "advisory" in review["snapshot"], "unknown scheduled review", "not_found")
-    if args["op"] == "retry":
-        require(not review["stale"], "review needs rechecking", "revision_conflict")
-        return watch.report_retry(sid, agent, str(review_id))
     try:
         status = watch.report_status(sid, agent, str(review_id))["actions"]["notify"]
     except LedgerError as exc:
         if exc.code != "not_found":
             raise
-        status = {"state": "not_enqueued"}
+        status = {"state": "silent" if review["snapshot"].get("notify") is False else "not_enqueued"}
+    if args["op"] == "retry":
+        require(not review["stale"] and _active(watch.platform, agent, review),
+                "review or subscription changed", "revision_conflict")
+        require(_authorized(watch, sid, agent, review), "review assignment changed", "forbidden")
+        if status["state"] == "not_enqueued":
+            require(review["snapshot"].get("notify") and not review["previous_id"]
+                    and watch.clock() < datetime.fromisoformat(review["as_of"]).timestamp() + 43200,
+                    "no current delivery authorization", "forbidden")
+            return dict(actions=dict(notify=_enqueue(watch, sid, agent, review)))
+        require(status["state"] == "failed", "only definite failures can be retried", "ledger_conflict")
+        return watch.report_retry(sid, agent, str(review_id))
     return dict(review_id=review_id, stale=review["stale"], delivery=status)
 
 
@@ -177,16 +229,19 @@ def invoke(bridge, item, agent, call, fields, trusted, *, clock=None):
     start, end = window(plan, now)
     require(datetime.fromisoformat(plan["created"]) <= end <= now < end + timedelta(hours=12),
             "outside this review window", "ledger_conflict")
-    timing = dict(strategy_id=sid, start=start.isoformat(), as_of=end.isoformat())
+    timing = dict(strategy_id=sid, start=start.isoformat(), as_of=end.isoformat(), series=f"{agent}.{key}")
     if op == "due":
-        return dict(topic=plan["topic"], **call("advisory_query", timing))
+        view = call("performance_period", timing)
+        return dict(**view["advisory"], topic=plan["topic"], signature=view["signature"], period_result=view)
     require(timestamp(args.get("as_of")) == timestamp(timing["as_of"]) and args.get("signature"),
             "read the current review with due first", "revision_conflict")
     summary = args.get("conclusion") or ""
     followup = args.get("next_action", "")
     require(summary.strip() and len(summary) + len(followup) < 2600, "provide a concise review")
     content = dict(conclusion=summary, next_action=followup, needs_attention=args.get("needs_attention", False),
-                   scheduled_by=agent, schedule=key)
+                   scheduled_by=agent, schedule=key, delivery=plan["delivery"], subscription=plan,
+                   followups=args.get("followups") or [])
+    content["authorization"] = _authorization(bridge.watch, sid, agent, args["signature"], content)
     period = "ad_hoc" if plan["period"] == "once" else plan["period"]
     result = call("advisory_review_save", dict(**timing, period=period, content=content,
                                                expected_signature=args["signature"],
@@ -195,16 +250,5 @@ def invoke(bridge, item, agent, call, fields, trusted, *, clock=None):
     review = call("review_query", dict(strategy_id=sid, review_id=ident))
     require(review and not review["stale"] and review["content"].get("scheduled_by") == agent
             and review["content"].get("schedule") == key, "review changed or belongs to another plan", "revision_conflict")
-    snapshot, saved = review["snapshot"], review["content"]
-    facts = snapshot["advisory"]
-    changed = bool(saved["needs_attention"] or facts["activities"] or facts["trades"])
-    delivery = {"state": "silent"}
-    if plan["delivery"] == "notify" or (plan["delivery"] == "changes" and changed):
-        totals = facts["totals"]
-        text = (f"复盘 #{ident} · 截至 {end:%Y-%m-%d %H:%M} 北京时间\n"
-                f"明确决定 {totals['decisions']} 次，放弃 {totals['declined']} 次，实成 {totals['fills']} 笔。\n"
-                + saved["conclusion"] + ("\n" + saved["next_action"] if saved["next_action"] else ""))
-        receipt = bridge.watch.report(sid, agent, str(ident), timing["as_of"],
-                                      (end + timedelta(hours=12)).isoformat(), text)
-        delivery = receipt["actions"]["notify"]
-    return dict(review_id=ident, as_of=timing["as_of"], delivery=delivery)
+    require(_active(bridge.platform, agent, review), "schedule changed", "revision_conflict")
+    return dict(review_id=ident, as_of=timing["as_of"], delivery=_enqueue(bridge.watch, sid, agent, review))

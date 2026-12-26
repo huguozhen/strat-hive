@@ -38,7 +38,7 @@ def choose_ledger(catalog):
             typer.echo(legacy, err=True)
             continue
         try:
-            result = SQLiteStore(path, catalog).initialize(existing=choice == 1)
+            result = SQLiteStore(path, catalog).initialize(upgrade=False, existing=choice == 1)
         except (LedgerError, OSError, SQLAlchemyError) as exc:
             typer.echo(f"无法打开或创建账本。{exc}", err=True)
             continue
@@ -153,7 +153,7 @@ def unattended(catalog, ledger, *, new=False, source="keep", history=False):
         require(path.is_file(), f"ledger file does not exist: {path}", "not_found")
         found = inspect(path)
         require(found["format"] == "strategy", legacy_message(path), "migration_required")
-    result = {"ledger": SQLiteStore(path, catalog).initialize(existing=not new)}
+    result = {"ledger": SQLiteStore(path, catalog).initialize(upgrade=False, existing=not new)}
     with catalog.refresh_lock():
         values = settings.settings()
         values["ledger"] = result["ledger"]["path"]

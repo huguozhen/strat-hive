@@ -80,4 +80,6 @@ class TradeFactUseCases:
                         posted["external_trade_id"] in {None, ident} and posted["external_source"] in {None, source},
                         "external trade identity conflict", "request_conflict")
                 tx.update("trade", trade_id, external_source=source, external_trade_id=ident)
+        tx.add("trade_fact_link", account_id=fact["account_id"], fact_id=fact_id,
+               trade_id=trade_id, recorded_at=self.now())
         return tx.update("trade_fact", fact_id, resolved_trade_id=trade_id)

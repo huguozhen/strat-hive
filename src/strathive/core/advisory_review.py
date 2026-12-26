@@ -108,7 +108,7 @@ def save(app, tx, strategy_id, start, as_of, period, content, offline, previous_
          signature, expected_signature):
     user_strategy(tx, strategy_id)
     saved = [r for r in tx.find("strategy_review", strategy_id=strategy_id, as_of=as_of)
-             if "advisory" in r["snapshot"] and r["content"]["period"] == period and r["content"]["start"] == start]
+             if r["snapshot"].get("format_version") != 2 and "advisory" in r["snapshot"] and r["content"]["period"] == period and r["content"]["start"] == start]
     if saved and previous_id is None:
         return dict(saved[-1], already_saved=True)
     require(expected_signature is None or signature == expected_signature,

@@ -8,3 +8,13 @@
    - **对账与估值**。用户提供券商快照时用 `reconciliation_compare` 比对；需要留存证据时用 `reconciliation_record` 保存带时间的快照，格式见[券商快照](inputs.md#券商快照)。现金和数量差异与成本不可比项分开报告。估值见[自动取价与估值](inputs.md#自动取价与估值)。
    - **监督与复盘**。按需要使用 `strategy_query(view="monitoring")`、`daily_report`、`strategy_performance` 或 `review_save`，见[活动、监督与复盘](inputs.md#活动监督与复盘)。报告状态时附上依据和估值覆盖，绩效时间线中标出版本切换点。
 3. 写入结果未知时，用同一个 `request_id` 和完全相同的参数重试。带 `expected_revision` 的工具使用用户看过的修订号；返回 `revision_conflict` 时重新读取对象及其当前状态，再请用户确认。
+
+## 期间绩效与待核
+
+管家根据用户明确委托，用 `assessment_record` 登记完整约定，用 `tenure_record` 分别登记决策、经理、执行或服务任期。留 `confirmation` 和当前 `expected_revision`，初次登记传 0。两者均从服务器登记时间生效。约定基准使用 `benchmark_record` 记录同口径收盘点位和来源。履约按 `service_record` 先记预期，再追加运行、静默或投递证据。未接入不得判断漏报。
+
+收盘档案按账户用 `account_history` 核对，回填先 `archive_preview`，再持原签名和请求号 `archive_apply`，每批最多 20 个交易日。明确授权的价格订正用 `archive_correct`。需要跨策略比较时只取 `performance_compare` 报出的共同区间，并列排除原因。
+
+`performance_period` 读出材料，传原样 `window` 和 `expected_signature` 给 `review_save`。复查冲突时先重读。更正须新请求号、最新 `previous_id` 和 `content.correction_reason`。跟进项放 `content.followups`，每项用稳定 id、question、owner、condition，完成附 state=done、result、evidence。修订历史不自动重发。
+
+按原始凭据逐行登记 `asset_adjustment_record`，回单引用必须唯一，金额和变化数量均为正数。分红以登记日持仓归属、收付日入账。补税引用原分红。送转拆合按真实增减量办理。错误回单依权限用 `asset_adjustment_void` 保留作废记录。无法重放时用 `issue_record` 留凭据，不得模拟成交调平。用 `issue_query` 查待核，核清后用 `issue_resolve` 附证据解除。本人未聘助理时，可协助本人通过受信入口管理假设和非交易决定。

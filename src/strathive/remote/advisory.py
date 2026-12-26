@@ -24,13 +24,13 @@ class AdvisoryTools:
                        thesis: str = "", invalidation: str = "", counterargument: str = "",
                        evidence: list[str] | None = None, valid_until: Time | None = None, offline: bool = False):
         """按情景价留存一次复核。重算须带 intent_id 和 expected_revision。试算价不代表限价，不发指令。"""
-        self._strategy(strategy_id)
         args = dict(strategy_id=strategy_id, source=self.principal.name, security=security, side=side, count=quantity,
                     price=price, intent_id=intent_id, expected_revision=expected_revision, thesis=thesis,
                     invalidation=invalidation, counterargument=counterargument, evidence=evidence or [],
                     valid_until=valid_until)
 
         def eligible(tx):
+            self._research_scope(tx, strategy_id)
             strategy = advisory.user_strategy(tx, strategy_id)
             if "strategy_assist" not in self.principal.grants:
                 require(self.principal.all_objects and not ownership.incumbent(tx, strategy_id),
@@ -45,7 +45,11 @@ class AdvisoryTools:
                 if strategy["account_id"] is None:
                     return {"prices": {}}
                 assets = tx.get("account", strategy["account_id"])["current"]["strategies"][str(strategy_id)]
-                symbols = [p["symbol"] for p in assets["positions"] if p["symbol"] != security]
+                symbols = [p["symbol"] for p in assets["positions"]]
+                if security not in symbols:
+                    from strathive.core.research import security as is_symbol
+                    if is_symbol(security):
+                        symbols.append(security)
             try:
                 prices = self.app.data.quotes(symbols, offline=offline)["prices"] if symbols else {}
             except LedgerError:
@@ -56,25 +60,34 @@ class AdvisoryTools:
             eligible(tx)
             return advisory.check(app, tx, **args, prices=prices)
 
+        # A matching request can return a private receipt before either prepare or commit runs.
+        with self.app.store.transaction() as tx:
+            eligible(tx)
         return self._write("advisory.check", request_id, {**args, "offline": offline}, commit, prepare)
 
     def advisory_query(self, strategy_id: int, intent_id: int | None = None, start: Time | None = None,
                        as_of: Time | None = None):
         """查研究、意图修订、用户表态、执行及成交关联。期间按发生时间统计，迟报和补述单列。"""
         with self.app.store.transaction() as tx:
-            self.principal.strategy(tx, strategy_id)
+            self._research_scope(tx, strategy_id)
             return review(self.app, tx, strategy_id, timestamp(start) if start else None,
                           timestamp(as_of) if as_of else self.app.now(), intent_id)
 
     def advisory_review_save(self, strategy_id: int, start: Time, as_of: Time, request_id: str,
                              period: Literal["daily", "weekly", "monthly", "ad_hoc"] = "weekly",
                              content: ReviewContent | None = None, previous_id: int | None = None, offline: bool = False,
-                             expected_signature: str | None = None):
+                             expected_signature: str | None = None, series: str | None = None):
         """保存期间复盘和截至期末的累计绩效。按固定起止时间防重。更正时引用上次报告 previous_id。"""
         strategy = self._strategy(strategy_id)
         start, end = timestamp(start), timestamp(as_of)
         require(start <= end <= self.app.now(), "invalid or future review period")
         require(not content or not set(content) & {"start", "period", "advisory"}, "use top-level review period")
+        if series is not None:
+            from strathive.application.periods import window
+            require(expected_signature, "read performance_period first")
+            scope = window(self.app.now(), start, end, series=series)
+            return self._period_save(strategy_id, request_id, scope, dict(content or {}, start=start, period=period),
+                                     previous_id, expected_signature, advisory=True)
         args = dict(strategy_id=strategy_id, start=start, as_of=end, period=period, content=content or {},
                     previous_id=previous_id, offline=offline, expected_signature=expected_signature)
 

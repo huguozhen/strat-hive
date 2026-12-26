@@ -447,12 +447,14 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
         market = Proxy(app.data) if isinstance(app.data, Loopback) else market_service(app.data, access.load().get("market"))
         notifier = None
         valuations = None
+        closes = None
         try:
             if ledger:
                 from .notify import Notifier
-                from .valuations import ValuationWorker
+                from .valuations import CloseWorker, ValuationWorker
                 notifier = Notifier(app)
                 valuations = ValuationWorker(app)
+                closes = CloseWorker(app)
             asgi, _ = build_app(app, listen=addresses, allowed_hosts=allowed_hosts, market=market,
                                 networks=allowed, record=record, ledger=ledger, notifier=notifier)
             if not isinstance(market, Proxy):
@@ -460,10 +462,13 @@ def serve(app, *, listen, allowed_hosts=(), networks=(), ledger=True):
             if notifier is not None:
                 notifier.start()
                 valuations.start()
+                closes.start()
             # On SIGTERM uvicorn stops accepting, lets running calls finish, then closes idle streams.
             config = uvicorn.Config(asgi, log_level="info", timeout_graceful_shutdown=20)
             _Server(config).run(sockets=sockets)
         finally:
+            if closes is not None:
+                closes.stop()
             if valuations is not None:
                 valuations.stop()
             if isinstance(market, Proxy):
