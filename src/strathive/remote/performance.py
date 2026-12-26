@@ -5,7 +5,6 @@ from pydantic import Field, with_config
 
 from strathive.application import archive, assessment, periods, review_benchmark
 from strathive.core.rules import decimal, require, timestamp
-from strathive.core.review_format import is_period
 from .research import can_research
 from .schemas import Amount, Day, STRICT, Time
 
@@ -141,29 +140,8 @@ class PerformanceTools:
                                 **({"evidence": evidence} if evidence is not None else {})),
                            apply, catalog=False)
 
-    def service_record(self, strategy_id: int, task: str, due_at: Time, subject: str, evidence: str,
-                       state: Literal["expected", "ran", "silent", "delivered", "late", "missed", "unknown"],
-                       expected_revision: int, request_id: str):
-        """兼容旧履约记录。日常复盘直接核对调度与送达回执，未知时不判断漏报。"""
-        self._steward(strategy_id)
-        fields = dict(strategy_id=strategy_id, task=task, due_at=timestamp(due_at), subject=subject,
-                      evidence=evidence, state=state)
-        require(task.strip() and subject.strip() and evidence.strip(), "task, subject and evidence required")
-        def apply(app, tx):
-            rows = tx.find("service_observation", strategy_id=strategy_id, task=task, due_at=fields["due_at"])
-            revision = _next_revision(rows, expected_revision)
-            require(bool(rows) != (state == "expected"), "register expectation before its outcome")
-            if not rows:
-                require(fields["due_at"] >= app.now(), "cannot backdate a service commitment")
-            else:
-                require(rows[0]["subject"] == subject, "wrong service subject")
-                require(state not in {"missed", "late"} or fields["due_at"] < app.now(), "not yet due")
-            return tx.add("service_observation", **fields, actor=app.actor, recorded_at=app.now(), revision=revision)
-        return self._write("service.record", request_id, dict(**fields, expected_revision=expected_revision),
-                           apply, catalog=False)
-
     def assessment_query(self, strategy_id: int, as_of: Time | None = None):
-        """查策略考核约定、任期、服务履约以及已登记基准点位。"""
+        """查策略考核约定、任期、已登记基准点位和历史履约记录。"""
         end = timestamp(as_of) if as_of else self.app.now()
         with self.app.store.transaction() as tx:
             self._research_scope(tx, strategy_id)
@@ -280,13 +258,3 @@ class PerformanceTools:
                         row["reference"] = review_benchmark.describe(reference, assets, facts["known_at"])
                     result["included"].append(row)
             return result
-
-    def review_visualization(self, strategy_id: int, review_id: int):
-        """兼容旧版私有 HTML 导出。新复盘使用 review_query 读取已存原稿。"""
-        from strathive.application.review_page import render
-        with self.app.store.transaction() as tx:
-            self._research_scope(tx, strategy_id)
-            rows = tx.find("strategy_review", strategy_id=strategy_id, id=review_id)
-            require(rows and is_period(rows[0]["snapshot"]), "period review not found", "not_found")
-            row = periods.status(self.app, tx, rows[0])
-            return dict(review_id=review_id, stale=row["stale"], mime_type="text/html", html=render(row))

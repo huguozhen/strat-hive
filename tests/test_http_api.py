@@ -77,7 +77,6 @@ def every_http_tool(clock, account, strategy):
                                  "view": "summary"}),
         ("performance_compare", {"strategy_ids": [strategy], "start_date": "2026-11-01", "end_date": "2026-11-01"}),
         ("assessment_query", {"strategy_id": strategy}),
-        ("review_visualization", {"strategy_id": strategy, "review_id": 1}),
         ("position_history", {"strategy_id": strategy, "start_date": "2026-11-01", "end_date": "2026-11-01"}),
         ("position_cycles", {"strategy_id": strategy, "start_date": "2026-11-01", "end_date": "2026-11-01"}),
         ("account_history", {"account_id": account, "start_date": "2026-11-01", "end_date": "2026-11-01"}),
@@ -135,6 +134,17 @@ def test_http_and_mcp_return_identical_results_and_errors(service):
                 assert len(right["result"]["items"]) <= 1
         successes += sum("result" in r for r in over_http)
     assert successes >= 18
+
+
+def test_removed_review_tools_are_unknown_even_with_former_grants(service):
+    ledger, url = service
+    _, _, strategy = setup_strategy(ledger)
+    token = access.grant(access.load(), "steward", ["strategy_read", "strategy_manage"], strategies=[strategy])
+    removed = ("review_visualization", "service_record")
+    assert access.TOOLS.isdisjoint(removed)
+    calls = [(name, {"strategy_id": strategy}) for name in removed]
+    for results in (mcp_calls(url, token, calls), http_calls(url.removesuffix("/mcp"), token, calls)):
+        assert [r["error"]["code"] for r in results] == ["not_found", "not_found"]
 
 
 def test_http_serves_reads_and_strategy_decisions_and_keeps_mcp_defences(service):

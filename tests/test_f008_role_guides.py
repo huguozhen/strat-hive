@@ -32,7 +32,7 @@ def test_review_guide_uses_the_roles_tools(bundle, role):
         assert set(re.findall(r'instruction_transition\(action="(\w+)"', guide)) == {"cancel"}
     assert 'performance_period(view="summary")' in guide
     assert 'position_cycles(view="summary")' in guide
-    assert not {"review_visualization", "service_record"} & named
+    assert "review_visualization" not in guide and "service_record" not in guide
 
 
 def test_review_script_is_standalone_and_only_shipped_to_reviewers(tmp_path):

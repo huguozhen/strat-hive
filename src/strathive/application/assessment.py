@@ -90,7 +90,8 @@ def period_benchmark(tx, sid, policy, assets):
                      assets.get("period", {}).get("return_rate"))
 
 
-def services(tx, sid, start, end, tenures):
+def _historical_service(tx, sid, start, end, tenures):
+    """Reproduce the signed v2 section from past observations, including empty periods."""
     rows = tx.range("service_observation", "due_at", start, end, strategy_id=sid)
     current = {(r["task"], r["due_at"]): r for r in rows}
     opportunities = list(current.values())
@@ -217,7 +218,7 @@ def _agreement_segments(tx, strategy, terms, roles, start, end, assets, research
         else:
             coverage = "missing_change_valuation"
         samples = _samples(research, execution, begin, stop)
-        service = services(tx, sid, begin, stop, roles.get("service", []))
+        service = _historical_service(tx, sid, begin, stop, roles.get("service", []))
         result = _evaluate_terms(tx, sid, policy, part, samples, service, coverage)
         # A policy can cover the opening close only, before the behavior window begins.
         results.append(dict(revision=policy["revision"], start=begin if begin <= stop else None,
@@ -232,7 +233,7 @@ def evaluate(tx, strategy, start, end, assets, research, execution, verified, *,
     first = assets.get("opening_at") or start
     terms, roles = timeline(tx, sid, min(start, first), end)
     policy = terms[0] if len(terms) == 1 and terms[0]["effective_at"] <= first else None
-    service = services(tx, sid, start, end, roles.get("service", []))
+    service = _historical_service(tx, sid, start, end, roles.get("service", []))
     samples = _samples(research, execution, start, end)
     coverage = _coverage(policy, strategy, start, end, by_date, assets, verified, formal)
     parts = []
