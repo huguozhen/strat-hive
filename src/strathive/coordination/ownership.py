@@ -11,13 +11,14 @@ import threading
 import time
 import uuid
 
-from strathive.core.rules import require, SHANGHAI
+from strathive.core.rules import require
 from strathive.core.strategies import method_digest
 from strathive.remote import access
-from strathive.remote.ownership import ACTIONS, TITLES
+from strathive.remote.ownership import ACTIONS
 from strathive.remote.schemas import _model
 
 from .platform import atomic, verify_owner_token
+from .proposal import proposal_text
 
 
 def token_path(platform):
@@ -42,52 +43,6 @@ def _json(value):
 
 def _digest(text):
     return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
-
-
-def _time(value):
-    time = datetime.fromisoformat(value)
-    if time.tzinfo is None:
-        time = time.replace(tzinfo=SHANGHAI)
-    return time.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def proposal_text(ticket, code):
-    action, data, facts = ticket["action"], ticket["data"], ticket["facts"]
-    rows = [f"【用户确认 · {TITLES[action]}】", f"策略 #{ticket['strategy_id']} {_json(facts['name'])}"]
-    if action == "claim":
-        rows.append("沿用原资产与历史，不自动启停。请先核对原授权、待认领成交和券商在途。")
-    if facts.get("open_instructions"):
-        rows.append("相关未结和在途 " + _json(facts["open_instructions"]))
-    if "previous_method" in facts:
-        rows.append("原方法 " + _json(facts["previous_method"]))
-    if "intent" in facts:
-        intent = facts["intent"]
-        side = "买入" if intent["side"] == "buy" else "卖出"
-        rows.append(f"D{data['intent_id']} 第 {data['revision']} 版 · {side} {intent['symbol']} "
-                    f"{intent['quantity']} 股/份，试算价 {intent['price']}")
-        rows.append("复核（北京时间 " + _time(intent["ledger_as_of"]) + "）" + _json(intent["checks"]))
-    if "trade" in facts:
-        rows.append("实际成交 " + _json(facts["trade"]))
-    if "current_order" in facts:
-        rows.append("现有执行情况 " + _json(facts["current_order"]))
-    if "terms" in data:
-        terms = data["terms"]
-        rows.extend([f"累计数量 {terms['quantity_min']} 至 {terms['quantity_max']}，"
-                     f"价格下限 {terms.get('price_min') or '不限'}，上限 {terms.get('price_max') or '不限'}",
-                     f"北京时间 {_time(terms['valid_from'])} 至 {_time(terms['valid_until'])}（不含结束时刻）",
-                     "加急" if terms.get("urgent") else "普通通知"])
-        for key, label in (("trigger_condition", "触发条件"), ("watch_id", "盯盘预约")):
-            if key in terms:
-                rows.append(label + " " + _json(terms[key]))
-    if action == "respond":
-        rows.append({"accept": "决定采用", "defer": "暂缓", "withdraw": "撤回决定",
-                     "decline": "放弃", "exception": "仅批准例外"}[data["decision"]])
-    if data:
-        rows.append("完整内容 " + _json({k: v for k, v in data.items() if k != "terms"}))
-    rows.append(f"10 分钟内回复「确认 {code}」生效。未确认不办理。")
-    text = "\n".join(rows)
-    require(len(text.encode()) < 19000, "确认内容过长，请拆分或精简")
-    return text
 
 
 TOOLS = ("owner_prepare", "owner_confirm", "owner_message")

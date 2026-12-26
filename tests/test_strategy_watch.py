@@ -24,6 +24,7 @@ from strathive.core.rules import LedgerError
 from strathive.market_spi import Loopback
 from strathive.remote import access
 from strathive.remote.data_proxy import Proxy
+from strathive.remote.feishu import FeishuSender
 from strathive.remote.instruction_inbox import NotSent
 from test_advisor_hosting import hire
 from test_hosting import host
@@ -34,6 +35,9 @@ from test_strategy_management import setup_strategy
 AT = datetime.fromisoformat("2026-11-02T10:00:00+08:00")
 EVENT = dict(action="event", event_id="E17", observed_at=AT.isoformat(),
              expires_at=(AT + timedelta(minutes=5)).isoformat(), fact="10.02 → 9.98")
+RESEARCH = dict(EVENT, purpose="research", notify={"report": {
+    "conclusion": "暂不调整。", "next": "收盘复核。", "evidence": "<at id=all>**模拟**</at>", "risks": "缺少收盘数据。",
+}})
 
 
 def auth(host, sid):
@@ -92,11 +96,93 @@ def test_independent_routes_concurrency_references_and_replay(live, host):
         assert len(sent) == (0, 0, 1, 2)[i] and len(turns) == (0, 1, 1, 2)[i]
     assert len(call(action="status")["recent"]) == 4
     assert sent[-1][0] == host.registry.get(sid).chat and "e3" in sent[-1][1]
+    assert sent[-1][1].startswith("【盯盘】放量\n") and f"#{sid}" in sent[-1][1]
     assert "notify" in turns[-1]["message"] and sent[-1][2] != turns[-1]["idempotencyKey"]
     with pytest.raises(LedgerError, match="already used"):
         call(**dict(event, fact="different"))
     with pytest.raises(LedgerError, match="unexpected"):
         call(**dict(EVENT, chat="oc_desk"))
+
+
+def test_research_card_delivery_and_replay(live, host, monkeypatch):
+    watch, sid, _, turns = live
+    key = auth(host, sid)
+    event = dict(RESEARCH, strategy_id=sid)
+    calls = []
+
+    def post(url, *, json, **options):
+        calls.append((url, json))
+        return httpx.Response(200, request=httpx.Request("POST", url),
+                              json={"code": 0, "data": {"message_id": "om_report"}})
+
+    monkeypatch.setattr(httpx, "post", post)
+    watch.sender = FeishuSender(lambda: "simulated")
+    assert watch.handle(key, event)["actions"]["notify"]["state"] == "queued"
+    watch.recover()
+    assert watch.process("notify") and not watch.process("wake") and not turns
+    result = watch.handle(key, event)
+    assert result["actions"]["notify"]["state"] == "sent"
+    assert watch.handle(key, dict(action="status", message_id="om_report", strategy_id=sid)) == result
+    assert not watch.process("notify") and len(calls) == 1
+    url, body = calls[0]
+    assert url.endswith("/im/v1/messages") and "reply_in_thread" not in body
+    assert body["receive_id"] == host.registry.get(sid).chat and body["msg_type"] == "interactive"
+    card = json.loads(body["content"])
+    assert card["schema"] == "2.0" and card["config"]["enable_forward"] is False
+    assert card["config"]["summary"]["content"] == "投资经理 · 11-02 10:00 研究报告"
+    assert "非交易指令" in card["header"]["subtitle"]["content"] and EVENT["fact"] not in str(card)
+    report = event["notify"]["report"]
+    conclusion, followup, evidence, risks, reference = card["body"]["elements"]
+    assert conclusion["text"]["content"] == report["conclusion"] and report["next"] in followup["text"]["content"]
+    for panel, field in ((evidence, "evidence"), (risks, "risks")):
+        assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
+        assert panel["elements"] == [dict(tag="div", text=dict(tag="plain_text", content=report[field]))]
+    assert event["event_id"] in reference["text"]["content"] and "behaviors" not in str(card)
+    with pytest.raises(LedgerError, match="already used"):
+        watch.handle(key, dict(event, notify="改用文字"))
+
+
+def test_research_card_scope_shape_and_mute(live, host, ledger):
+    watch, sid, sent, _ = live
+    key = auth(host, sid)
+    report = RESEARCH["notify"]["report"]
+    for changes in ({"purpose": "risk"}, {"wake": "多发一次"}, {"notify": {"schema": "2.0"}},
+                    {"notify": {"report": report, "chat": "other"}},
+                    {"notify": {"report": dict(report, callback="confirm")}},
+                    {"notify": {"report": dict(report, risks=" ")}},
+                    {"notify": {"report": dict(report, next="超" * 301)}},
+                    {"notify": {"report": dict(report, evidence={"tag": "button"})}}):
+        with pytest.raises(LedgerError):
+            watch.handle(key, dict(RESEARCH, strategy_id=sid, **changes))
+    watch.handle(key, dict(action="mute", kind="notify", strategy_id=sid, until=EVENT["expires_at"]))
+    assert watch.handle(key, dict(RESEARCH, strategy_id=sid))["actions"]["notify"]["state"] == "muted"
+    watch.handle(key, dict(action="mute", kind="notify", strategy_id=sid, until=None))
+    event = dict(RESEARCH, strategy_id=sid, event_id="E18")
+    watch.handle(key, event)
+    ledger.transition(sid, "paused")
+    assert watch.process("notify") and watch.handle(key, event)["actions"]["notify"]["state"] == "suppressed"
+    assert not watch.process("notify") and not sent
+
+
+def test_research_card_retry_keeps_uuid_and_never_falls_back_on_uncertainty(live, host):
+    watch, sid, sent, _ = live
+    key = auth(host, sid)
+    event = dict(RESEARCH, strategy_id=sid)
+    retry = dict(action="retry", kind="notify", strategy_id=sid, event_id=event["event_id"])
+
+    def reject_then_timeout(*args):
+        sent.append(args)
+        if len(sent) == 1:
+            raise NotSent()
+        raise TimeoutError()
+
+    watch.sender = reject_then_timeout
+    watch.handle(key, event)
+    assert watch.process("notify") and watch.handle(key, event)["actions"]["notify"]["state"] == "failed"
+    watch.handle(key, retry)
+    assert watch.process("notify") and watch.handle(key, retry)["actions"]["notify"]["state"] == "unknown"
+    assert not watch.process("notify") and len(sent) == 2 and sent[0] == sent[1]
+    assert isinstance(sent[0][1], dict)
 
 
 def test_retry_only_definite_failure_and_recover_unknown(live, host):
@@ -237,6 +323,8 @@ def test_rehired_advisor_can_read_history_but_not_redispatch_old_work(host):
     watch.recover()
     key = auth(host, sid)
     event = dict(EVENT, notify="研究", strategy_id=sid, purpose="research")
+    with pytest.raises(LedgerError, match="manager research"):
+        watch.handle(key, dict(RESEARCH, strategy_id=sid))
     watch.handle(key, event)
     host.dismiss(sid, expected_agent=old["agent"])
     new = hire(host, sid)
@@ -462,7 +550,10 @@ def test_synthetic_strategy_samples(monkeypatch):
         rows = [dict(availability="current", snapshot=dict(symbol=symbol, as_of=now.isoformat(), last=value))]
         return evaluate(state, assets, rows, now, Decimal("0.1"))
 
-    assert not assess(0, "10") and assess(3, "11")[0]["wake"] and not assess(4, "11")
+    assert not assess(0, "10")
+    risk = assess(3, "11")[0]
+    assert risk["wake"] and not assess(4, "11")
+    assert symbol in risk["notify"] and symbol not in risk["notify"][:50]
     assert not assess(5, None) and state["status"] == "unknown"
     assert assess(65, None)[0]["notify"] and not assess(66, None)
     assert "缺口" in assess(70, "11")[0]["notify"]

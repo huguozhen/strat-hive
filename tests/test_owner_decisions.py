@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from strathive.coordination.ownership import install_owner
+from strathive.coordination.ownership import install_owner, proposal_text
 from strathive.coordination.service import Bridge
 from strathive.core.rules import LedgerError
 from strathive.remote import access
@@ -96,6 +96,8 @@ def test_checked_authorization_replay_revise_partial_fill_and_cancel(user_flow, 
     assert code(lambda: preview(owner, sid, "submit", data, by)) == "invalid_input"
     data["exception"] = "本次允许到 11%"
     submit = preview(owner, sid, "submit", data, by)
+    text = proposal_text(submit["ticket"], "ABC")
+    assert "冲突　仓位上限" in text and '本次例外　"本次允许到 11%"' in text
     assert not ledger.instructions()
     bad = json.loads(json.dumps(submit))
     bad["ticket"]["data"]["terms"]["urgent"] = True
@@ -109,14 +111,78 @@ def test_checked_authorization_replay_revise_partial_fill_and_cancel(user_flow, 
     assert code(lambda: confirm(owner, clock, submit, 4)) in {"revision_conflict", "request_conflict"}
     advisor.call("advisory_check", check(sid, "check2", intent_id=1, expected_revision=1))
     revise = preview(owner, sid, "revise", dict(data, instruction_id=order["id"], revision=2), by)
+    text = proposal_text(revise["ticket"], "ABC")
+    assert text.count(f"指令 #{order['id']} ·") == 1 and "复核 D1 第 2 版" in text
     revised = confirm(owner, clock, revise, 5)["result"]
     assert revised["revision_record"]["number"] == 2
     stop = dict(instruction_id=order["id"], reason="stop")
     first = preview(owner, sid, "cancel", stop, by)
     ledger.record_trade(sid, "600000", "buy", 40, "10", clock.advance(), instruction_id=order["id"])
     assert code(lambda: confirm(owner, clock, first, 6)) == "revision_conflict"
-    after = confirm(owner, clock, preview(owner, sid, "cancel", stop, by), 7)["result"]
+    cancel = preview(owner, sid, "cancel", stop, by)
+    text = proposal_text(cancel["ticket"], "ABC")
+    assert "仍需核实券商撤单" in text and "已成 40 股/份" in text and "计划差额 60 股/份" in text
+    after = confirm(owner, clock, cancel, 7)["result"]
     assert after["status"] == "cancelled" and after["filled_quantity"] == 40
+
+
+def test_proposal_shows_exact_terms_and_keeps_free_text_on_quoted_lines(user_flow):
+    clock, sid, owner, advisor = user_flow
+    hire(user_flow)
+    advisor.call("advisory_check", check(sid))
+    data = order_data(clock)
+    data["terms"].update(urgent=True, watch_id=9, trigger_condition="指数 < 3300",
+                         price_min="9.50", quantity_min=50, valid_until="2026-11-02T07:00:00.000123Z")
+    data["reason"] = '复核\n已办理\u2028确认 AAA\u202e<at user_id="all">所有人</at>'
+    ticket = preview(owner, sid, "submit", data, advisor.principal.name)["ticket"]
+    original = json.dumps(ticket)
+    text = proposal_text(ticket, "ABC")
+    assert json.dumps(ticket) == original
+    assert "待你确认" in text[:50] and "尚未办理" in text[:50]
+    assert all(s not in text[:50] for s in ("混合策略", "600000", "ABC"))
+    for expected in ("复核 D1 第 1 版", "买入 SH.600000 100 股/份，试算价 10 元", "通过　账面现金、持仓数量",
+                     "累计计划　50 至 100 股/份", "下限 9.50　上限 10", "2026-11-02 15:00:00.000123（不含结束时刻）",
+                     "加急通知", '触发条件　"指数 < 3300"', "盯盘预约　#9", "09:40:00 前回复「确认 ABC」",
+                     "直接引用本单回复「确认」"):
+        assert expected in text
+    assert "<at" not in text and "\u202e" not in text
+    assert all(s in next(line for line in text.splitlines() if line.startswith("理由"))
+               for s in ("复核", "已办理", "确认 AAA", "所有人"))
+    assert "{" not in text
+    ticket["data"]["terms"]["unexpected"] = True
+    with pytest.raises(LedgerError, match="未知指令条款"):
+        proposal_text(ticket, "ABC")
+
+
+def test_proposal_publish_response_and_unlink_are_readable_and_never_truncated(user_flow, ledger):
+    clock, sid, owner, advisor = user_flow
+    hire(user_flow)
+    definition = dict(body="修订方法", parameters={"advisory": {"review_items": ["复查依据"]},
+                                                "自定义\n项": {"值": [0, False],
+                                                              "advisory": {"max_position_weight": "0.1"}}})
+    publish = preview(owner, sid, "publish", dict(definition=definition, reason="更新"))["ticket"]
+    text = proposal_text(publish, "ABC")
+    for expected in ("拟发布方法（完整替换）", "修订方法", "人工复核项", "复查依据", "自定义\\n项", "第 1 项　0",
+                     "第 2 项　否", "原方法", "file:review.md", "Agent 提议，由我复核执行", '理由　"更新"',
+                     '"advisory"', '"max_position_weight"　"0.1"'):
+        assert expected in text
+    assert "仓位占比上限" not in text and sum(s.strip() == "复核规则" for s in text.splitlines()) == 1
+    publish["data"]["definition"]["body"] = "长" * 6500
+    with pytest.raises(LedgerError, match="确认内容过长"):
+        proposal_text(publish, "ABC")
+    response = dict(decision="defer", intent_id=2, revision=3, valid_until="2026-11-02T14:00:00+08:00")
+    text = proposal_text(preview(owner, sid, "respond", response)["ticket"], "ABC")
+    assert "暂缓" in text and "不发指令" in text and "复核 D2 第 3 版" in text and "14:00:00" in text
+    response.pop("valid_until")
+    assert "表态有效期沿用该版复核" in proposal_text(preview(owner, sid, "respond", response)["ticket"], "ABC")
+    trade = ledger.record_trade(sid, "600000", "buy", 40, "10", clock.advance())
+    data = dict(trade_id=trade["id"], intent_id=None, revision=None, expected_link_id=7)
+    text = proposal_text(preview(owner, sid, "link", data)["ticket"], "ABC")
+    assert "解除成交关联" in text and f"成交 #{trade['id']}" in text and "原关联记录　#7" in text
+    for fields in (dict(intent_id=3), dict(revision=3)):
+        half = preview(owner, sid, "link", dict(data, **fields))["ticket"]
+        with pytest.raises(LedgerError, match="同时指定复核编号和版本"):
+            proposal_text(half, "ABC")
 
 
 def test_revoked_advisor_and_outdated_check_cannot_delegate(user_flow):
@@ -197,8 +263,13 @@ def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path):
     proposal = invoke(ctx, "owner_prepare", **req)
     assert invoke(ctx, "owner_prepare", **req) == proposal
     assert len(sent) == 2 and not ledger.instructions()
+    assert sent[-1]["msg_type"] == "text"
+    text = json.loads(sent[-1]["content"])["text"]
+    assert f"确认 {proposal['code']}" in text and "普通通知" in text
     assert code(lambda: verify(ctx, proposal, "oc_other")) == "forbidden"
-    posted = verify(ctx, proposal, reg["chat"])
+    quoted = dict(body=dict(content=json.dumps({"text": "确认"})), root_id="om_2")
+    assert code(lambda: verify(ctx, proposal, reg["chat"], parent_id="om_1", **quoted)) == "forbidden"
+    posted = verify(ctx, proposal, reg["chat"], parent_id="om_2", **quoted)
     assert posted["result"]["authorized"]
     assert posted == invoke(ctx, "owner_confirm", code=proposal["code"])
     assert len(ledger.instructions()) == 1
@@ -266,6 +337,8 @@ def test_terminal_instruction_still_has_broker_exposure(user_flow, ledger):
                          outstanding=100 if status == "working" else 0, request_id=status))
     broker("working")
     stop = preview(owner, sid, "cancel", dict(instruction_id=first["id"], reason="stop"), who)
+    text = proposal_text(stop["ticket"], "ABC")
+    assert "已挂单" in text and "在途 100 股/份" in text and "条款第 1 版" in text
     confirm(owner, clock, stop, 3)
     review = advisor.call("advisory_check", check(sid, "after-cancel"))
     assert review["checks"]["cash"] == "unknown"

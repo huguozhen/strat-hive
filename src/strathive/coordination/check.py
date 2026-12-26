@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from strathive import schedule
 from strathive.core.rules import LedgerError, require
 from strathive.remote import access, notify
-from . import manager_data
+from . import feishu_replies, manager_data
 from .data_agent import group_key, routes
 from .hosting import Registry
 from .platform import desk_tools, feishu_account, feishu_credentials, openclaw_command, verify_owner_token
@@ -55,6 +55,7 @@ def run(cfg, root, platform):
     report.guard("openclaw.validate", lambda: _validate(cfg))
     oc = _read(cfg["openclaw_config"])
     report.guard("openclaw.plugin", lambda: _plugin(cfg, root, oc))
+    report.guard("openclaw.feishu_replies", lambda: feishu_replies.check(platform, oc))
     report.guard("openclaw.agents", lambda: _agents(cfg, root, oc))
     report.guard("openclaw.desk_tools", lambda: _desk_tools(oc))
     report.guard("openclaw.main_tools", lambda: _main_tools(oc), warn=True)

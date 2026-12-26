@@ -6,7 +6,7 @@
 
 1. 先问谁做投资决定。用户决策时，创建或派生草稿传 `decision_owner=user`。自主经理传 `decision_owner=manager`。即使不聘助理，用户授权后也可启动人工草稿。启动与聘请、调资分别办理。
 2. 已有人工策略包括开账生成的存量承接。核对 `strategy_query` 的 identity、`strathive_host` 的 list、待认领成交、未结指令和已知在途，询问券商侧缺口。用户已是决策人时不重复认领。旧版 `decision_owner=legacy` 未明确归属，先征得用户确认，禁止仅根据无人登记或人工监督推断。有经理、在途交接或越权凭证时先处理冲突，不代用户撤权。自主经理转人工须另行交接。
-3. 仅在用户私聊用 `strathive_call` 的 `owner_prepare`，传 `{"strategy_id":3,"action":"claim","request_id":"claim-3-1","data":{}}`，按实际编号替换。Bridge 向用户发送摘要。用户在 10 分钟内回复“确认 核对码”，用 `owner_confirm` 传 `code`，优先附上用户本条回复的真实飞书 `message_id`。工具按原文核验，超时查原请求。成功只确立用户决策，原策略状态、资金、仓位、日期和业绩不变。禁止重复启动、拆仓或重建策略。
+3. 仅在用户私聊用 `strathive_call` 的 `owner_prepare`，传 `{"strategy_id":3,"action":"claim","request_id":"claim-3-1","data":{}}`，按实际编号替换。Bridge 向用户发确认单。用户在 10 分钟内回复“确认 核对码”或直接引用原单回复“确认”，用 `owner_confirm` 传 `code`，优先附上用户本条回复的真实飞书 `message_id`。工具按原文核验，超时查原请求。成功只确立用户决策，原策略状态、资金、仓位、日期和业绩不变。禁止重复启动、拆仓或重建策略。
 4. 按用户要求增聘时调用 `strathive_host`，传 `{"op":"register","strategy":3,"mode":"managed","role":"advisor"}`。模型、运行时、思考档位和显示名按用户选择。首版仅支持托管。登记已存在按原任期续办，分别报告就绪和接手盘点进度。委派到本策略群，要求先核对持仓、来源、方法、在途与缺口。不要代助理交指令。
 5. 未聘时可通过 `advisory_check` 协助留意图。用 `tools/list` 查看 `owner_prepare` 的 action_inputs。发布规则用 publish，记录决定用 respond，添加或更正成交与意图的关联用 link。同样须核对用户确认。研究和例外保留原始依据。已聘时请用户到相应群核验与交办，管家不能提交交易指令。
 6. 解聘前核对未结指令、在途和定时任务，向用户提示未结指令不会自动取消。用户明确要求后用 `strathive_host` 传 op=dismiss、strategy 和刚刚从 list 取得的 expected_agent。停旧调度及任职后再聘，沿用原群和 strategy/ 记录。接手核对后再恢复订阅，不重放过期任务。

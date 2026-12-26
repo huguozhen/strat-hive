@@ -194,6 +194,8 @@ strathive remote status
 
 ## 9. OpenClaw 与旧任务
 
+先按[飞书回复与插件升级](install.md#飞书回复与插件升级)核对当前选中的飞书插件、兼容副本和回退路径。显式加载的插件须单独跟进升级。重载后检查 `openclaw.feishu_replies`。
+
 按[安装指南](install.md)第 4 步配置管家、指令中台和投资经理。升级时还要处理以下事项：
 
 - 盘点中与 StratHive 相关的旧 OpenClaw 定时任务、crontab 条目和旧接收脚本，逐一请用户决定删除或保留，并确保同一策略只有一个调度来源。`strathive-bridge check` 的 `openclaw.cron` 会列出残留任务。
