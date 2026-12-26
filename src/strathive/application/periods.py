@@ -269,8 +269,7 @@ def status(app, tx, row):
     snap = row["snapshot"]
     strategy = tx.get("strategy", row["strategy_id"])
     if snap.get("format_version") != 2:
-        return dict(row, verification="legacy_signature",
-                    stale=row["signature"] != app._report_signature(tx, strategy, row["as_of"]))
+        return dict(row, stale=row["signature"] != app._report_signature(tx, strategy, row["as_of"]))
     updated = analysis(app, tx, strategy, snap["window"])
     changed = changes(snap, updated)
     superseded = bool(tx.find("strategy_review", strategy_id=row["strategy_id"], previous_id=row["id"]))
