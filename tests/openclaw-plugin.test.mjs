@@ -59,6 +59,9 @@ test("only the owner's assistant session can delegate, and desk tools require th
   assert.equal(tools.trade_record({...desk,backgroundRun:{}}),null);
   assert.equal(tools.trade_record({...desk,requesterSenderId:"stranger"}),null);
   const run = {...desk,requesterSenderId:"ou_a"};
+  assert.equal(tools.trade_fee_preview(manager),null);
+  assert.equal(tools.trade_fee_preview(owner),null);
+  assert.equal(tools.trade_fee_preview(run).parameters.properties.trade_ids.items.minimum,1);
   assert.equal(tools.trade_record({...run,backgroundRun:{}}),null);
   assert.equal(tools.trade_record({...run,sessionKey:manager.sessionKey}),null);
   assert.equal(tools.trade_record({...desk,runId:"unverified"}),null);

@@ -117,6 +117,9 @@ strategy_query 的 assets.cash_flows 提供本策略调资流水。用 event_fee
 ## 投资记录和期间复盘
 
 - 有本策略研究权限时在 `performance_period` 传 `supplement={}` 看只读附录。`orders` 按指令编号去重，承接、新发、有成交、终结可能重叠。最低缺口看 `minimum_shortfall`，上限空间 `headroom` 不代表还有交易授权。`evidence` 区分有指令、已关联、事前有效、可核目标和事后关联。无样本时比例为空。
+- `supplement.include_html=true` 可在返回的 `supplement.html` 查看私有离线附录。`methods` 只对能证明空仓现金未动的盘后切换补分段。`holdings` 并列原仓不动与实际贡献，情景差额不能再计入损益。退出标的缺期末价时，`exit_prices` 可传同日有来源的未复权收盘价。
+- `costs` 按费项列实付和估算，缺入账或接收时间不推断时延。`adverse_bps` 为相对实际采用的参考价的偏离，正值不利，费用另计。缺依据时不要改用限价或当日收盘价。
+- 事后横向参照用 `benchmark_preview` 按实际估值的首末收盘准备点位，需行情和策略私有权限。结果的 `points` 可传 `performance_compare.reference` 或 `performance_period.supplement.reference`。不得把事后参照当作已约定的正式基准。
 - 日期查询默认补充末日收盘后至当天结束、且不晚于现在的材料。可传 `supplement.materials_until` 提前截止。巡检的 `evidence.topic` 填主题，盘后活动的 `evidence.review_section` 用 `summary`、`followup` 或 `next_plan`。附录只供查阅，不进原报告签名、自动投递或正式考核。
 
 - 先用 `position_history`、`position_cycles` 按 `strategy_id`、`start_date`、`end_date` 查实际交易日及持仓轮次。含首尾日。用完整 `symbol` 筛选证券。翻页回传 `next_cursor` 到 `cursor`。改量后以当前成交归属为准，旧编号和判断仍留在旧稿。

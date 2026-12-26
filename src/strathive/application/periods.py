@@ -262,8 +262,8 @@ def analysis(app, tx, strategy, scope, *, formal=None, supplement=None):
         methods=segments(assets, timeline["methods"], "version_id"))
     signatures = {k: digest(v) for k, v in material.items()}
     result = dict(format_version=PERIOD_VERSION, strategy_id=sid, window=scope, known_at=known, **material,
-                signature=digest([PERIOD_VERSION, sid, scope, signatures]), sections=signatures,
-                blocked=bool(trust_flags or assets["status"] in {"stale", "provisional"}))
+                  signature=digest([PERIOD_VERSION, sid, scope, signatures]), sections=signatures,
+                  blocked=bool(trust_flags or assets["status"] in {"stale", "provisional"}))
 
     # Keep optional, unsaved analysis outside every v2 signature and stale check.
     if supplement is not None:

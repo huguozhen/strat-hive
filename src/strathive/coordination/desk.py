@@ -70,7 +70,7 @@ class Desk:
             return item["assets"] if tool == "position_query" else item["identity"]
         if tool == "security_lookup":
             return self.lookup(tool, {"query": fields.get("query")})
-        if tool in ("instruction_query", "pending_fill_query"):
+        if tool in ("instruction_query", "pending_fill_query", "trade_fee_preview"):
             return self.call(tool, fields)
         if tool == "trade_query":
             return self._trades(fields.copy())

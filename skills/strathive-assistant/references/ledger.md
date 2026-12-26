@@ -20,3 +20,11 @@
 按原始凭据逐行登记 `asset_adjustment_record`，回单引用必须唯一，金额和变化数量均为正数。分红以登记日持仓归属、收付日入账。补税引用原分红。送转拆合按真实增减量办理。错误回单依权限用 `asset_adjustment_void` 保留作废记录。无法重放时用 `issue_record` 留凭据，不得模拟成交调平。用 `issue_query` 查待核，核清后用 `issue_resolve` 附证据解除。本人未聘助理时，可协助本人通过受信入口管理假设和非交易决定。
 
 考核约定不得填综合权重。只有 Remote 已启用 `assessment` 且分项有完整证据时才可引用达标结果。约定变化查 `assessment.segments`，盘中切换无估值时保留整期事实。核实目标覆盖和已登记履约任务范围，未知不计作达标或违规。旧仓估值冲突或交接价格失效时核对凭据，不能用原收盘价调平。
+
+## 期间、参照与权限
+
+先通过 `performance_period` 读实际资产边界，核对首个开端是否为前一收盘。需要横向参照时由有行情和本策略研究权限的身份单独用 `benchmark_preview`，传策略号、完整 `benchmark` 及 `opening_date`、`ending_date`。把 `points` 原样用于 `performance_compare.reference` 或 `performance_period.supplement.reference`。缺点位、口径冲突或边界不齐不得按邻日补值。事后参照不得参与达标判定。
+
+本人明确确认后才用 `assessment_record` 和 `tenure_record` 登记约定与相应职责。固定期间用 `terms.cycle=fixed` 及 `terms.fixed` 下的 `start_date`（含）、`end_exclusive`（不含）、`required_roles` 和 `fees`。在起始日前最后一个收盘前完成登记，区分自然季度、任意三个月及是否包含末日。约定手续费按账本用 `booked`，按全部实付用 `actual`。固定期间的 `min_net_profit` 用元，`min_return` 用小数，`min_excess_pp` 用百分点。现金计入净值，按调资分段，收盘回撤不能代替盘中风控。
+
+确认基准代码、市场、价格或全收益口径、币种、来源和日历后，获授权再通过 `benchmark_record` 逐日留存点位，可将对应 `points` 项传给 `evidence`。核对当前修订和写入回执。跨任期、改约、真实费用不全或周期未完时说明缺口。附录、参考点位、登记约定和开启正式考核是不同操作，保持已授权的服务阶段和排程。

@@ -1,12 +1,13 @@
 """Private, read-only execution cohorts. The signed review keeps its original definitions."""
 from collections import Counter, defaultdict
+from decimal import Decimal
 
 from strathive.core.instructions import OPEN, STATUS
 from strathive.core.ownership import decision_owner
 
 
 def coverage(count, total):
-    return dict(count=count, total=total, rate=format(count / total, ".8f") if total else None)
+    return dict(count=count, total=total, rate=format(Decimal(count) / total, ".8f") if total else None)
 
 
 def orders(app, tx, report, views):
@@ -58,6 +59,7 @@ def orders(app, tx, report, views):
                          open_at_end=view["status"] in OPEN | {"suspended"},
                          first_decision_revision_id=links.get(first[key]["id"]),
                          instruction_revision_id=rev["id"], decision_revision_id=links.get(rev["id"]),
+                         broker=view["broker"], check_orders=view["check_orders"],
                          progress=view["progress"], quantity_min=lo, quantity_max=hi,
                          minimum_shortfall=max(0, lo - qty), headroom=max(0, hi - qty),
                          filled_quantity=qty, authorized_quantity=view["authorized_quantity"],
@@ -104,4 +106,3 @@ def evidence(report):
                            received_at=d["received_at"], occurred_at=d["occurred_at"],
                            gaps=d["payload"]["gaps"]) for d in decisions if d["payload"]["gaps"]],
                 due_hypotheses=research["due"])
-

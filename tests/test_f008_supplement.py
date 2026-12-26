@@ -69,10 +69,12 @@ def test_private_after_close_does_not_move_cutoff(weekly, ledger):
     advance(D1+"T20:10:00")
     close_job.run(ledger, aid, D1, D1)
     late = ledger.add_activity(sid, "no_signal", occurred_at=D1+"T14:01:00", evidence={"topic": "risk"})
-    extra = ledger.add_activity(sid, "finished", execution_id="e", evidence={"review_section": "summary"})
+    extra = ledger.add_activity(sid, "finished", execution_id="e", summary="<script>x</script>", evidence={"review_section": "summary"})
     client(ledger, sid)("strategy_activity_add", dict(strategy_id=sid, kind="decision", request_id="wait",
           decisions=[decision(action="defer")]))
-    result = read(run)
+    result = read(run, include_html=True)
+    assert "&lt;script&gt;x&lt;/script&gt;" in result["html"]
+    assert "<script>" not in result["html"] and "未存档" in result["html"]
     assert result["evidence"]["linked"]["rate"] is None
     materials = result["materials"]
     assert materials["late_activity_ids"] == [late["id"]]
@@ -150,9 +152,89 @@ def test_declared_reference_mixed_fees_and_reporting_clocks(weekly, ledger):
     advance(D1+"T15:10:00")
     close_job.run(ledger, aid, D1, D1)
     costs = read(run)["costs"]
+    assert costs["by_instruction"] == [dict(instruction_id=plan["id"], actual="3.00", estimated="5.00", total="8.00")]
+    assert costs["by_security"][0]["total"] == "8.00"
     assert costs["estimated"] == "5.00" and costs["actual"] == "3.00"
     assert costs["items"][0]["booking_seconds"] == 5 and costs["items"][0]["receipt_seconds"] == 6
     assert costs["items"][1]["receipt_seconds"] is None
     row, = costs["prices"]["items"]
     assert row["adverse_bps"] == "40.0000" and row["vwap"] == "10.04000000"
 
+
+
+def test_post_link_is_distinct_from_a_late_decision(weekly, ledger):
+    clock, aid, sid, run, advance = weekly
+    call = client(ledger, sid)
+    def decide(key):
+        record = call("strategy_activity_add", dict(strategy_id=sid, kind="decision", request_id=key,
+                                                    decisions=[decision()]))
+        return record["decisions"][0]["decision_id"]
+    prior = decide("prior")
+    fills = [ledger.record_trade(sid, SYMBOL, "buy", 100, "4", clock.advance()) for _ in range(2)]
+    clock.advance()
+    late = decide("late")
+    for t, d in zip(fills, [prior, late]):
+        call("decision_link", dict(strategy_id=sid, decision_id=d, decision_revision=1, trade_id=t["id"],
+                                   reason="verified later", request_id=f"link-{d}"))
+    # Simulate a migrated event which predates recording of the booking clock.
+    with ledger.store.transaction(write=True) as tx:
+        row = tx.get("ledger_event", fills[0]["id"])
+        tx.update("ledger_event", row["id"], details={k:v for k,v in row["details"].items() if k != "recorded_at"})
+    advance(D1+"T16:00:00")
+    close_job.run(ledger, aid, D1, D1)
+    report = read(run)
+    evidence = report["evidence"]
+    assert evidence["linked"]["count"] == 2 and evidence["prior"]["count"] == 1
+    assert all(t["linked_after_fill"] for t in evidence["items"])
+    assert report["costs"]["items"][0]["booking_seconds"] is None
+    assert report["costs"]["prices"]["unknown_trade_ids"] == [t["id"] for t in fills]
+
+
+def test_trade_correction_retracts_verified_completion_without_rebooking(weekly, ledger):
+    clock, aid, sid, run, advance = weekly
+    plan = submit(ledger, clock, sid, "complete", 100, 100)
+    trade = ledger.record_trade(sid, SYMBOL, "buy", 100, "10", clock.advance(), instruction_id=plan["id"])
+    advance(D2+"T10:00:00")
+    ledger.edit_trade(trade["id"], {"quantity": 60}, correction_reason="corrected quantity")
+    advance(D2+"T15:30:00")
+    close_job.run(ledger, aid, D1, D2)
+    original = read(run)
+    assert original["blocked"] and original["orders"]["items"][0]["completion_needs_review"]
+    assert original["orders"]["items"][0]["minimum_shortfall"] == 40
+    receipt = read(run, D2)
+    item, = receipt["orders"]["items"]
+    assert item["correction_ids"] and not item["carry_in"] and item["window_quantity"] == 0
+    assert receipt["costs"]["total"] == "0.00"
+
+
+def test_outstanding_broker_order_prevents_cash_inference(weekly, ledger):
+    clock, aid, sid, run, advance = weekly
+    plan = submit(ledger, clock, sid, "overnight", day=D2)
+    with ledger.store.transaction(write=True) as tx:
+        ledger.report_order(tx, plan["id"], plan["revision"], plan["execution_ref"], "working", 100, "open")
+    advance(D1+"T16:00:00")
+    ledger.edit_strategy(sid, definition=dict(body="new"), reason="cash switch")
+    advance(D2+"T15:05:00")
+    close_job.run(ledger, aid, D1, D2)
+    extra = read(run, D2)
+    assert extra["methods"]["boundaries"][0]["reason"] == "outstanding_order"
+    assert extra["methods"]["segments"][0]["version_id"] is None
+
+
+
+def test_sell_below_reference_is_adverse_and_day_close_is_never_substituted(weekly, ledger):
+    clock, aid, sid, run, advance = weekly
+    original = ledger.record_trade(sid, SYMBOL, "buy", 100, "9", clock.advance())
+    advance(D2+"T09:30:00")
+    ref = dict(key="reference_price", value="10", source="book", version="1", unit="CNY", scope=SYMBOL,
+               observed_at=clock.at, available_at=clock.at)
+    terms = dict(valid_from=clock.at, valid_until=D2+"T14:00:00", quantity_min=100, quantity_max=100)
+    order = client(ledger, sid)("instruction_submit", dict(strategy_id=sid, security=SYMBOL, side="sell",
+        request_id="sell", terms=terms, decision=decision(action="sell", inputs=[ref])))
+    ledger.record_trade(sid, SYMBOL, "sell", 100, "9.90", clock.advance(), instruction_id=order["id"])
+    advance(D2+"T15:10:00")
+    close_job.run(ledger, aid, D1, D2)
+    costs = run("performance_period", start_date=D1, end_date=D2, supplement={})["supplement"]["costs"]
+    assert costs["prices"]["unknown_trade_ids"] == [original["id"]]
+    assert costs["prices"]["items"][0]["adverse_bps"] == "100.0000"
+    assert sum(Decimal(t["total"]) for t in costs["by_instruction"]) == Decimal(costs["total"])

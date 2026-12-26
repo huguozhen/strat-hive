@@ -35,6 +35,8 @@ def methods(tx, report, rows):
         label = v["definition"].get("parameters", {}).get("method_label")
         names.append(dict(version_id=v["id"], number=v["number"],
                           method_label=label if isinstance(label, str) else None))
+    brokers = [r for r in tx.find("event_log", strategy_id=report["strategy_id"], name="instruction.noted")
+               if r["data"].get("broker")]
     proof, aligned = [], {}
     for row in rows:
         left, right = row["opening_at"], row["ending_at"]
@@ -43,6 +45,12 @@ def methods(tx, report, rows):
             continue
         times = [e["effective_at"] for e in cuts]
         reason = _cash_boundary(row, times, report["blocked"])
+        if not reason:
+            for at in times:
+                known = {r["instruction_id"]: r["data"]["broker"] for r in brokers if r["occurred_at"] <= at}
+                if any(b["status"] in {"working", "cancelling"} for b in known.values()):
+                    reason = "outstanding_order"
+                    break
         prior = next((e["version_id"] for e in reversed(events) if e["effective_at"] <= left), None)
         if prior not in versions or any(e["version_id"] not in versions for e in cuts):
             reason = "unknown_version"

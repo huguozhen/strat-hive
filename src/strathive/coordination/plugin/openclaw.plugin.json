@@ -17,6 +17,7 @@
       "position_query",
       "instruction_query",
       "trade_query",
+      "trade_fee_preview",
       "trade_record",
       "trade_correct",
       "trade_void",

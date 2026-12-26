@@ -1,15 +1,39 @@
 """Account-side receipt writes and independently authorized, non-financial evidence."""
 
-from typing import Literal
+from typing import Literal, TypedDict
 
+from pydantic import with_config
+
+from strathive.application.review_costs import receipt_preview
 from strathive.core.adjustments import issue_history, present
 from strathive.core.rules import require, timestamp
 
 from .pagination import page
-from .schemas import Amount, Count, Day, Security, Time
+from .research_inputs import Number
+from .schemas import Amount, Count, Day, Security, Time, STRICT
+
+
+@with_config(STRICT)
+class ReceiptFees(TypedDict, total=False):
+    commission: Amount
+    stamp_duty: Amount
+    transfer_fee: Amount
+
+
+@with_config(STRICT)
+class Allocation(TypedDict):
+    trade_id: Number
+    fees: ReceiptFees
 
 
 class AdjustmentTools:
+    def trade_fee_preview(self, strategy_id: int, broker_order: str, reference: str,
+                          trade_ids: list[Number], totals: ReceiptFees, allocations: list[Allocation] | None = None):
+        """核对一张脱敏券商委托的成交和分项费用。未指定分摊时按成交额试分，不作订正。"""
+        with self.app.store.transaction() as tx:
+            self.principal.strategy(tx, strategy_id)
+            return receipt_preview(tx, strategy_id, trade_ids, broker_order, reference, totals, allocations)
+
     def asset_adjustment_record(self, strategy_id: int,
                                 kind: Literal["dividend", "tax", "income", "fee", "bonus", "split", "consolidation"],
                                 effective_at: Time, source: str, reference: str, expected_revision: int, request_id: str,
