@@ -2,7 +2,8 @@
 from collections import defaultdict
 
 from strathive.core.rules import require, timestamp
-from .assessment import close, local_day
+from . import archive, review_attribution, review_costs
+from .assessment import local_day
 from .review_execution import evidence, orders
 
 
@@ -46,7 +47,14 @@ def materials(tx, report, options):
 
 
 def build(app, tx, report, views, trades, options):
+    assets = report["assets"]
+    rows = (archive.history(tx, report["strategy_id"], assets["start_date"], assets["end_date"])
+            if assets["daily"] else [])
+    proof = evidence(report)
     return dict(version=1, saved=False, base_signature=report["signature"],
                 blocked=report["blocked"], orders=orders(app, tx, report, views),
-                evidence=evidence(report), materials=materials(tx, report, options))
+                evidence=proof, costs=review_costs.fees(tx, report, trades, proof),
+                methods=review_attribution.methods(tx, report, rows),
+                holdings=review_attribution.static_positions(report, rows, options),
+                materials=materials(tx, report, options))
 

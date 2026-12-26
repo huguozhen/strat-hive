@@ -85,3 +85,74 @@ def test_private_after_close_does_not_move_cutoff(weekly, ledger):
     assert code(lambda: public("performance_period", dict(strategy_id=sid, start_date=D1, end_date=D1,
                                                          supplement={}))) == "forbidden"
 
+
+
+def test_only_proven_after_close_method_boundary_is_recovered(weekly, ledger):
+    clock, aid, sid, run, advance = weekly
+    advance(D1+"T18:00:00")
+    changed = ledger.edit_strategy(sid, definition=dict(body="new", parameters=dict(method_label="v6")),
+                                   reason="cash switch")
+    advance(D2+"T10:00:00")
+    ledger.record_trade(sid, SYMBOL, "buy", 100, "10", clock.advance())
+    advance(D2+"T16:00:00")
+    ledger.edit_strategy(sid, definition=dict(body="third"), reason="holding")
+    advance(D3+"T16:00:00")
+    close_job.run(ledger, aid, D1, D3)
+    report = run("performance_period", start_date=D1, end_date=D3, supplement={})
+    assert report["attribution"]["methods"][-1]["reason"] == "missing_change_valuation"
+    methods = report["supplement"]["methods"]
+    assert methods["versions"][1]["method_label"] == "v6"
+    first, second = methods["boundaries"]
+    assert first["profit"] == "0.00" and first["cash"] == "10000.00"
+    assert second["reason"] == "opening_positions"
+    parts = methods["segments"]
+    assert parts[1]["version_id"] == changed["version"]["id"]
+    assert parts[1]["start"] == first["end"] and parts[1]["profit"] == "195.00"
+    assert parts[-1]["reason"] == "missing_change_valuation"
+    assert sum(Decimal(p["profit"]) for p in parts) == Decimal(report["assets"]["period"]["profit"])
+    assert sum(p["days"] for p in parts) == 3
+
+
+def test_static_original_lots_and_exited_price(weekly, ledger):
+    clock, aid, sid, run, advance = weekly
+    ledger.record_trade(sid, SYMBOL, "buy", 100, "10", clock.advance())
+    advance(D2+"T10:00:00")
+    ledger.record_trade(sid, SYMBOL, "sell", 100, "11", clock.advance())
+    advance(D3+"T16:00:00")
+    close_job.run(ledger, aid, D1, D3)
+    missing = read(run, D2)["holdings"]
+    assert missing["items"][0]["unavailable"] == "missing_exit_close"
+    assert missing["trading_effect"] is None
+    price = dict(symbol=SYMBOL, provider="fixture", price="12", adjustment="none", kind="close",
+                 currency="CNY", session_date=D2, retrieved_at=clock.at)
+    result = read(run, D2, exit_prices=[price])["holdings"]
+    assert result["static"] == "150.00" and result["trading_effect"] == "-105.00"
+    assert result["items"][0]["sell_effect"] == "-105.00"
+    assert code(lambda: read(run, D2, exit_prices=[dict(price, session_date=D1)])) == "invalid_input"
+    original = read(run)["holdings"]["items"][0]
+    assert original["static"] == "0.00" and original["trading_effect"] == "45.00"
+
+
+def test_declared_reference_mixed_fees_and_reporting_clocks(weekly, ledger):
+    clock, aid, sid, run, advance = weekly
+    price = dict(key="reference_price", value="10", source="tick", version="1", unit="CNY", scope=SYMBOL,
+                 observed_at=clock.at, available_at=clock.at)
+    plan = submit(ledger, clock, sid, "reference", decision=decision(inputs=[price]))
+    at = clock.advance()
+    clock.advance(5)
+    first = ledger.record_trade(sid, SYMBOL, "buy", 60, "10", at, instruction_id=plan["id"],
+                                overrides={"commission": "3.00"})
+    clock.advance()
+    ledger.record_trade(sid, SYMBOL, "buy", 40, "10.1", clock.at, instruction_id=plan["id"])
+    payload = dict(security=SYMBOL, side="buy", count=60, price="10", effective_at=at)
+    fact = ledger.receive_trade_fact(aid, payload, source="fixture", reason="confirm")
+    ledger.resolve_trade_fact(fact["id"], sid, trade_id=first["id"])
+    advance(D1+"T15:10:00")
+    close_job.run(ledger, aid, D1, D1)
+    costs = read(run)["costs"]
+    assert costs["estimated"] == "5.00" and costs["actual"] == "3.00"
+    assert costs["items"][0]["booking_seconds"] == 5 and costs["items"][0]["receipt_seconds"] == 6
+    assert costs["items"][1]["receipt_seconds"] is None
+    row, = costs["prices"]["items"]
+    assert row["adverse_bps"] == "40.0000" and row["vwap"] == "10.04000000"
+

@@ -58,9 +58,22 @@ def public_period(result):
 
 
 @with_config(STRICT)
+class ExitPrice(TypedDict):
+    symbol: str
+    session_date: Day
+    price: Amount
+    provider: str
+    kind: Literal["close"]
+    adjustment: Literal["none"]
+    currency: Literal["CNY"]
+    retrieved_at: Time
+
+
+@with_config(STRICT)
 class Supplement(TypedDict, total=False):
     """Optional, private and unsaved. An empty object selects the default appendix."""
     materials_until: Time
+    exit_prices: list[ExitPrice]
 
 
 @with_config(STRICT)
