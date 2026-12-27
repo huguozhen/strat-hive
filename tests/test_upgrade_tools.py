@@ -107,9 +107,6 @@ def test_migration_plan_maps_old_scopes_through_the_report():
 class Owner:
     owner, app_id = "ou_owner", "app"
 
-    def verify(self, chat):
-        assert chat == "oc_desk"
-
 
 def onboarded(tmp_path, **feishu):
     """The shape `openclaw onboard` writes, plus a Feishu channel the user connected."""

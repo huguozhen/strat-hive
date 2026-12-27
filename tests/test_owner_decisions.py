@@ -297,6 +297,10 @@ def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path, 
     ref = f"om_{len(sent)}"
     quoted = dict(body=dict(content=json.dumps({"text": "确认"})), root_id=ref)
     assert code(lambda: verify(ctx, proposal, reg["chat"], parent_id="om_other", **quoted)) == "forbidden"
+    # Seeing the exact proposal and replying in the right thread grants no authority.
+    family = dict(id="family", sender_type="user")
+    assert code(lambda: verify(ctx, proposal, reg["chat"], sender=family, parent_id=ref, **quoted)) == "forbidden"
+    assert not ledger.instructions()
     posted = verify(ctx, proposal, reg["chat"], parent_id=ref, **quoted)
     assert posted["result"]["authorized"]
     assert posted == invoke(ctx, "owner_confirm", code=proposal["code"])

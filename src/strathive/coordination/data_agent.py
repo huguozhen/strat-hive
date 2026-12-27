@@ -204,7 +204,6 @@ def provision(host, repo, skill, *, dry_run=False, group_only=False):
         atomic(marker, "pending")
         chat = host.feishu.create("数据中台", host.feishu.app_id + "strathive-data-" + host.cfg["instance"])
         atomic(marker, chat)
-    host.feishu.verify(chat)
     if group_only:
         return
     cfg = configure(host, json.loads(original), chat)

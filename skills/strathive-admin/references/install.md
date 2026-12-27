@@ -95,8 +95,8 @@ strathive remote service status
 ### 前提，由用户完成
 
 1. 已安装 OpenClaw，已完成 `openclaw onboard`，主 Agent 能正常对话。保留模型和鉴权，先核实[飞书回复与插件升级](#飞书回复与插件升级)。
-2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取用户私聊消息和群 @ 事件、读取单条消息、发送消息、创建群和读取群信息。若要在投资经理群里免 @ 对话，还需开通接收群内全部消息的权限（敏感权限，通常要管理员审批），默认不需要。指令加急需要开通并发布 `im:message.urgent`，并允许机器人在指令群加急自己发出的消息。仅使用应用内加急，目标固定为交易员。加急失败时保留普通通知和日志，禁止重发交易指令来测试。
-3. 用户创建“指令中台”私有群，群内仅保留指定用户和机器人。
+2. 飞书自建应用已接入这个 OpenClaw，启用消息长连接。应用需要以下权限：收取用户私聊消息和群 @ 事件、读取单条消息、发送消息、创建群。若要在投资经理群里免 @ 对话，还需开通接收群内全部消息的权限（敏感权限，通常要管理员审批），默认不需要。指令加急需要开通并发布 `im:message.urgent`，并允许机器人在指令群加急自己发出的消息。仅使用应用内加急，目标固定为交易员。加急失败时保留普通通知和日志，禁止重发交易指令来测试。
+3. 用户创建“指令中台”私有群，邀请机器人。群成员能看到指令，只有指定用户能作出业务答复。
 
 4. 本机已有 Hermes 或其他接收推送的服务时，先确认端口：`ss -ltnp | grep -E ':8644\b'`。8644 被占用时，为协调进程另选一个空闲端口，下文的 `port` 和推送地址一起改。不要为了腾端口停掉别的服务。
 
@@ -184,7 +184,7 @@ strathive-bridge install --config "$D/config.json" --feishu-source "$FEISHU_SOUR
 先确认策略由谁决策，再安排协作角色。
 
 - **用户决策**时可不配助理，或通过 `managed` 模式及 `advisor` 角色增聘该策略的投资助理。没有助理也能启动用户决策策略。
-- **经理托管（managed）**时由 OpenClaw 投资经理负责，自动建一个只有用户和机器人的私有群。
+- **经理托管（managed）**时由 OpenClaw 投资经理负责，自动建私有群并邀请用户，用户可自行邀请家人旁听。
 - **外部（external）**：由其他平台的投资经理负责，只签发单策略凭证。凭证文件为 `$D/credentials/<Agent 名>.token`，由用户转交给该平台。
 - **暂不安排**：不做任何操作。
 
@@ -311,7 +311,7 @@ strathive-bridge permissions --config "$D/config.json" --level daily
 
 ## 飞书指令卡和文字记账
 
-使用现有 OpenClaw 飞书自建应用，群内仅保留指定用户和机器人。确认机器人可以发送和更新自己的消息。引用卡片 @ 机器人说明实际成交数量和价格，也可直接发送人工成交。一条消息可以包含多笔，交易理由可后补。
+使用现有 OpenClaw 飞书自建应用，按绑定的群投递。确认机器人可以发送和更新自己的消息。引用卡片 @ 机器人说明实际成交数量和价格，也可直接发送人工成交。一条消息可以包含多笔，交易理由可后补。
 
 如需使用按钮，在飞书开发者后台的“事件与回调”启用长连接回调，订阅卡片回传交互 `card.action.trigger` 并发布配置。复用 OpenClaw 飞书通道，无需另开长连接。点击“记录成交”后由中台询问实际成交。若按钮无响应，直接引用卡片 @ 机器人回复。
 
@@ -329,4 +329,4 @@ Remote 的 delivered 只表示 Bridge 接收。核对 desk.db 中 main_card 的 
 
 1. 按经理选择 openclaw、codex 或 claude-cli，保留共享默认值。使用 codex 时通过 openclaw plugins list 检查插件，缺失时安装官方 @openclaw/codex 并启用 codex。按所选认证方式执行 openclaw models auth login --provider openai，或按插件配置核对 Codex 登录及 homeScope。使用 claude-cli 时检查服务 PATH 和上文 Anthropic 认证。不要把凭证发给管家。共享模型有其他使用者时先核对影响。
 2. Bridge 在运行时优先用管家的 strathive_host register。用 CLI 时需先停协调进程，以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --thinking high --display-name 自由探索经理 登记。登记前只核对配置，Gateway 加载后核对实际会话。用 verification_warning 排查 Skill 可见性、会话元数据和推理档位。models status --agent 可能不识别原生 Codex 的登录，勿据此重置认证。核对实际运行、迎新和群投递结果，失败时按该身份排查插件、登录及投递权限。操作完成后恢复协调进程。
-3. Bridge 仅按绑定路由，常规入职不改飞书通道。安装时移除群 ID 清单，飞书通道及所选账号使用 groupPolicy=open，groupSenderAllowFrom 和私聊仍只允许本人。升级时核对群级 allowFrom 没有另授他人。其他人 @ 经理不会触发回复，免 @ 也不改变授权。策略群仍为本人和机器人专用，不向多人群披露资产。Gateway 延迟加载新成员时，`step=gateway` 且无错误表示正在自动续办。若持续未就绪，核对配置锁、热加载设置及 Gateway 日志。无需清理后台任务或重新聘请。用 openclaw gateway call agents.list --json 和 strathive-bridge status --config 配置路径 核对。Bridge 会复用现有群并续办。通过原群确认能回复和查询本策略。换模型后检查原会话的模型覆盖及运行时绑定，必要时另开会话验证，保留原历史。
+3. Bridge 仅按绑定路由，常规入职不改飞书通道。安装时移除群 ID 清单，飞书通道及所选账号使用 groupPolicy=open，groupSenderAllowFrom 和私聊仍只允许本人。升级时核对群级 allowFrom 没有另授他人。其他人 @ 经理不会触发回复，免 @ 也不改变授权。用户决定谁能旁听。群成员可见群内的资产信息、提醒和回复，成员变化不影响接入或投递。Gateway 延迟加载新成员时，`step=gateway` 且无错误表示正在自动续办。若持续未就绪，核对配置锁、热加载设置及 Gateway 日志。无需清理后台任务或重新聘请。用 openclaw gateway call agents.list --json 和 strathive-bridge status --config 配置路径 核对。Bridge 会复用现有群并续办。通过原群确认能回复和查询本策略。换模型后检查原会话的模型覆盖及运行时绑定，必要时另开会话验证，保留原历史。

@@ -8,7 +8,7 @@
 
 1. 先用测试账本和独立 OpenClaw profile 演练。协调进程、StratHive 服务和 OpenClaw CLI 在同一 Linux 用户下运行。协调进程必须使用与服务一致的 XDG 配置目录。它通过本机 MCP 访问业务，通过本机授权文件管理策略凭证，不直接读写账本。
 2. 使用已配好模型的专用 OpenClaw profile。开发机验收基线为 2026.12.11。使用标准 JSON 配置，显式声明 agents.entries.main 和绝对 workspace、plugins.allow、tools、bindings。为主 Agent 配好系统代理和模型继承。使用最小工具集，禁用任意命令、任意文件、通用发信和新建子 Agent。禁止向模型开放协调进程主目录或业务令牌。只在单一信任边界下复用操作系统用户。
-3. 飞书用一个自建机器人，启用消息长连接、收取用户私聊和群 @ 事件、读取单条消息、发送消息、建群及读取群信息的权限。预建只含指定用户和机器人的指令中台私有群。启用专用群前核验成员，不与旧实验插件或其他机器人共享路由。只有指定用户可以作出业务答复。禁止保留旧版管家或自动建群插件的授权。
+3. 飞书用一个自建机器人，启用消息长连接、收取用户私聊和群 @ 事件、读取单条消息、发送消息、建群的权限。预建指令中台私有群并邀请机器人。群成员可见群内指令，成员变化不影响投递。只有指定用户可以作出业务答复。禁止保留旧版管家或自动建群插件的授权。
 4. 使用独立的 OpenClaw 命令包装文件，固定该 profile、配置路径、状态目录和网关端口。CLI 需支持 `sessions --agent`、`gateway call sessions.create`、`cron list/add/disable/rm`。启用网关配置热加载。以下为已有配置上的必需项，合并时保留现有模型和鉴权字段。
 
 ```json
@@ -84,7 +84,7 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 - 在中台群引用通知并 @ 机器人，或写明指令编号，例如「#42 这笔算了，行情不对」。说「刚买了五百，三块二左右」时应追问精确价格、实际时间和券商回单等缺项。追问后十分钟内可直接 @ 补充。图片识别取决于通道和模型，不能识别就补文字。
 - 核对预览中的指令、操作与数据后，单独 @ 发送预览给出的 `确认 确认码`，不要引用。每个群同时保留一份预览，十分钟后或新的普通反馈到达时失效。用户回复和回单会进入中台模型，请核对模型及数据保留配置。
 - 更正、作废、待归属和认领单独发起。确认结果未知时先查询账本，不能换请求号重做。收到真实回单优先核对成交时间和当时条款。升级时重新运行安装步骤同步插件、工作区和工具权限并重启网关及协调进程。
-- 外部接入使用 `{"op":"register","strategy":42,"mode":"external"}`。经可信通道交付登记凭证到外部经理。在外部平台安装经理与数据消费 Skill，使用同一策略 ID 连接业务服务。无托管委派、建群和调度。数据需求按[转交流程](../../skills/strathive-manager/references/data.md)办理。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`，先核实群成员与用途。转移前后核对旧令牌失效。
+- 外部接入使用 `{"op":"register","strategy":42,"mode":"external"}`。经可信通道交付登记凭证到外部经理。在外部平台安装经理与数据消费 Skill，使用同一策略 ID 连接业务服务。无托管委派、建群和调度。数据需求按[转交流程](../../skills/strathive-manager/references/data.md)办理。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`。群内消息对群成员可见。转移前后核对旧令牌失效。
 - 失败时保留 hosting.db、desk.db、配置及凭证备份。若建群响应未知，检查实际群，确认后用 bind 恢复。若投递超时，先查 delivery 表中 message 为空的记录，核对飞书实际消息与原事件。停服务并备份后，仅在确认已投递时补录消息 ID，确认未发时才清除对应占位并重试。不要清空数据库。
 
 <a id="advisor"></a>

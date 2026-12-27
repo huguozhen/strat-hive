@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from strathive.coordination.hosting import Coordinator, Registry
-from strathive.coordination.platform import Platform
+from strathive.coordination.platform import Feishu, Platform
 from strathive.core.rules import LedgerError
 from strathive.remote import access
 from strathive.remote.business import Business
@@ -25,9 +25,6 @@ class FakeFeishu:
         self.titles = getattr(self, "titles", []) + [title]
         self.groups[key] = f"oc_{len(self.groups)}"
         return self.groups[key]
-
-    def verify(self, chat):
-        assert chat in self.groups.values() or chat == "oc_desk"
 
 
 class TestPlatformAdapter(Platform):
@@ -753,3 +750,32 @@ def test_open_groups_cannot_override_owner_only_sender(host):
     cfg["channels"]["feishu"]["groups"] = {"*": {"allowFrom": ["someone"]}}
     with pytest.raises(LedgerError, match="sender"):
         p.prepare(cfg)
+
+
+def test_family_group_members_do_not_gate_sync_or_delivery(host, ledger, monkeypatch):
+    from strathive.coordination.supervision import follow_up
+
+    sid = ledger.create_strategy("家庭策略")["id"]
+    p = host.platform
+    group = {"chat_type": "private", "user_count": "1", "bot_count": "1"}
+    probes = []
+
+    def request(method, path, **kwargs):
+        assert (method, path) == ("GET", "im/v1/chats/oc_family")
+        probes.append(path)
+        return group.copy()
+
+    p.feishu = Feishu("owner", "app", "test")
+    monkeypatch.setattr(p.feishu, "request", request)
+    assert host.register(sid, "managed", chat="oc_family")["step"] == "ready"
+    route = host.route(sid)
+    group.update(user_count="3", bot_count="2")
+    assert host.sync(sid)["step"] == "ready"
+    follow_up(host, sid, 0)
+    group.clear()
+    assert host.sync(sid)["step"] == "ready"
+    follow_up(host, sid, 0)
+    assert host.route(sid) == route
+    assert [turn["replyTo"] for turn in p.turns] == ["chat:oc_family"]
+    assert json.loads(p.config_path.read_text())["channels"]["feishu"]["groupSenderAllowFrom"] == ["owner"]
+    assert not probes

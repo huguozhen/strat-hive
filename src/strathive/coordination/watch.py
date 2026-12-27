@@ -306,7 +306,6 @@ class Watch:
                     title = "投资助理 · 复盘"
                 message = (f"【{title}】{event['notify']}\n"
                            f"{identity['name']} #{sid} · {event['observed_at']} · {event['event_id']}")
-            self.platform.feishu.verify(chat)
         key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"strathive/{binding}/{kind}/{event['event_id']}"))
         if event["event_id"].startswith(REPORT):
             number = event["event_id"][len(REPORT):]

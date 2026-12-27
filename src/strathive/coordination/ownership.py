@@ -150,8 +150,6 @@ class Confirmations:
             return json.loads(row["result"])
         if not row["sent"]:
             text = proposal_text(json.loads(row["preview"])["ticket"], row["code"])
-            if chat:
-                self.platform.feishu.verify(chat)
             sent = self.platform.feishu.request(
                 "POST", "im/v1/messages", params={"receive_id_type": "chat_id" if chat else "open_id"},
                 json={"receive_id": chat or self.platform.cfg["owner"], "msg_type": "text",

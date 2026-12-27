@@ -178,11 +178,6 @@ class Feishu:
         require(data["code"] == 0, "Feishu request rejected", f"feishu_{data['code']}")
         return data["data"] if auth else data
 
-    def verify(self, chat):
-        info = self.request("GET", "im/v1/chats/" + chat)
-        require(info["chat_type"] == "private" and int(info["bot_count"]) == int(info["user_count"]) == 1,
-                "expected private group with one bot and one member", "verify_group")
-
     def create(self, name, key):
         data = self.request("POST", "im/v1/chats",
                             params={"user_id_type": "open_id", "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, key))},
@@ -437,7 +432,6 @@ class Platform:
             result["warning"] = "指令中台将继承默认模型，请核对模型和登录状态。"
         if dry_run:
             return result
-        self.feishu.verify(self.cfg["desk"])
         main = Path(cfg["agents"]["entries"]["main"]["workspace"])
         self.skill(main, "assistant")
         if self.cfg.get("admin_skill", True):
@@ -513,7 +507,6 @@ class Platform:
         entries = cfg["agents"]["entries"]
         workspace = str(self.root / "workspaces" / agent)
         require(agent not in entries or entries[agent].get("workspace") == workspace, "agent collision")
-        self.feishu.verify(chat)
         entries[agent] = manager_entry(entries.get(agent), workspace, sid, title, role=role)
         entry = entries[agent]
         onboarding.set_model(entry, model, selected=selected, runtime=runtime, thinking=thinking)
@@ -606,7 +599,6 @@ class Platform:
 
     def dispatch(self, agent, chat, message, key):
         require(chat and agent.startswith("sh-"), "manager group required")
-        self.feishu.verify(chat)
         params = dict(agentId=agent, sessionKey=f"agent:{agent}:feishu:group:{chat}", message=message,
                       deliver=True, idempotencyKey=key, createSessionIfMissing=False,
                       replyTo="chat:" + chat, replyChannel="feishu", replyAccountId=self.account())
