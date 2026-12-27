@@ -155,7 +155,6 @@ class PerformanceTools:
                            view: Literal["full", "summary", "execution", "methods", "materials"] = "full",
                            materials_until: Time | None = None):
         """日常先查 summary。按需用 execution 查执行与证据，methods 查换版，materials 查盘后材料。保存时取 full 的 window 和 signature。"""
-        self.app.performance_stage.require_reviews()
         require(materials_until is None or view == "materials", "materials_until needs the materials view")
         scope = periods.window(self.app.now(), start, as_of, start_date, end_date, series, mode)
         with self.app.store.transaction() as tx:
@@ -172,8 +171,7 @@ class PerformanceTools:
     def _period_save(self, strategy_id, request_id, scope, content, previous_id, expected_signature,
                      *, advisory=False, kind="review"):
         require(can_research(self.principal, strategy_id), "private strategy scope required", "forbidden")
-        strategy = self._strategy(strategy_id)
-        self.app.performance_stage.require_reviews()
+        self._strategy(strategy_id)
         scheduled = advisory and "delivery" in content
         if scheduled and content["delivery"] != "silent":
             require(self.app.performance_stage.delivery_enabled, "scheduled delivery disabled", "unavailable")
@@ -193,14 +191,13 @@ class PerformanceTools:
             return periods.save(app, tx, strategy_id, scope, expected_signature, previous_id, content,
                                 advisory=advisory, kind=kind)
         result = self._write("period.save", request_id, args, apply, catalog=False)
-        view = self._review_view(strategy, result)
+        view = self._review_view(result)
         return dict(view, first_save=first_save) if scheduled else view
 
     def performance_compare(self, strategy_ids: list[int], start_date: Day, end_date: Day,
                             reference: list[BenchmarkPoint] | None = None,
                             view: Literal["full", "summary"] = "full"):
         """用 summary 比较共同完整区间、排除原因、基准与风险。reference 仅供事后参照，不生成账户收益。"""
-        self.app.performance_stage.require_reviews()
         require(1 <= len(strategy_ids) <= 30 and len(set(strategy_ids)) == len(strategy_ids),
                 "select up to thirty distinct strategies")
         scope = periods.window(self.app.now(), start_date=start_date, end_date=end_date)

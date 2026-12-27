@@ -53,6 +53,19 @@ def check(sid, request_id="check", **kwargs):
                 quantity=100, offline=True, **kwargs)
 
 
+@pytest.mark.parametrize("via_main", [True, False])
+def test_direct_owner_order_with_active_advisor_is_idempotent(user_flow, ledger, via_main):
+    clock, sid, owner, advisor = user_flow
+    hire(user_flow)
+    advisor.call("advisory_check", check(sid))
+    request = dict(strategy_id=sid, agent="main" if via_main else advisor.principal.name,
+                   action="submit", data=order_data(clock), reference="d" * 64)
+    result = owner.call("owner_execute", request)
+    assert result["result"]["authorized"]
+    assert owner.call("owner_execute", request) == result
+    assert len(ledger.instructions()) == 1
+
+
 def test_service_checks_actual_ownership_even_with_valid_old_manager_grants(user_flow, ledger):
     clock, sid, owner, advisor = user_flow
     assert code(lambda: advisor.call("strategy_query", dict(strategy_id=sid))) == "forbidden"
@@ -76,14 +89,14 @@ def test_service_checks_actual_ownership_even_with_valid_old_manager_grants(user
             access.grant({}, "bad", grants, strategies=[sid])
 
 
-def test_legacy_conflict_hidden_grant_and_stale_ticket(user_flow):
+def test_legacy_conflict_then_unchanged_ticket_after_ten_minutes(user_flow):
     clock, sid, owner, advisor = user_flow
     proposal = preview(owner, sid, "claim", {})
     access.grant({}, "unregistered", [], roles=["strategy"], strategies=[sid])
     assert code(lambda: confirm(owner, clock, proposal, 1)) == "ledger_conflict"
     access.revoke(access.load(), "unregistered")
     clock.advance(601)
-    assert code(lambda: confirm(owner, clock, proposal, 1)) == "revision_conflict"
+    assert confirm(owner, clock, proposal, 1)["result"]["decision_owner"] == "user"
 
 
 def test_checked_authorization_replay_revise_partial_fill_and_cancel(user_flow, ledger):
@@ -143,7 +156,7 @@ def test_proposal_shows_exact_terms_and_keeps_free_text_on_quoted_lines(user_flo
     assert all(s not in text[:50] for s in ("混合策略", "600000", "ABC"))
     for expected in ("复核 D1 第 1 版", "买入 SH.600000 100 股/份，试算价 10 元", "通过　账面现金、持仓数量",
                      "累计计划　50 至 100 股/份", "下限 9.50　上限 10", "2026-11-02 15:00:00.000123（不含结束时刻）",
-                     "加急通知", '触发条件　"指数 < 3300"', "盯盘预约　#9", "09:40:00 前回复「确认 ABC」",
+                     "加急通知", '触发条件　"指数 < 3300"', "盯盘预约　#9", "请回复「确认 ABC」",
                      "直接引用本单回复「确认」"):
         assert expected in text
     assert "<at" not in text and "\u202e" not in text
@@ -267,8 +280,10 @@ def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path, 
     monkeypatch.setattr(subprocess, "run", cli)
     request = dict(dm, op="register", strategy=sid, mode="managed", role="advisor",
                    model=model, runtime="codex", thinking="high")
-    for wrong in [dict(sender="other"), dict(session="agent:main:feishu:group:other")]:
+    for wrong in [dict(sender="other"), dict(session="agent:another:feishu:group:other")]:
         assert code(lambda: bridge.handle(dict(request, **wrong))) == "forbidden"
+    if direct:
+        request["session"] = "agent:main:feishu:group:family"
     reg = bridge.handle(request)
     assert reg["step"] == "ready", reg
     assert (reg["model"], reg["runtime"], reg["effective_thinking"]) == (model, "codex", "high")
@@ -305,6 +320,16 @@ def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path, 
     assert posted["result"]["authorized"]
     assert posted == invoke(ctx, "owner_confirm", code=proposal["code"])
     assert len(ledger.instructions()) == 1
+    immediate = dict(action="cancel", strategy_id=sid, request_id="direct-cancel",
+                     data=dict(instruction_id=posted["result"]["id"], reason="本人要求撤回剩余"))
+    for sender in ("other", None):
+        assert code(lambda: invoke(dict(ctx, sender=sender), "owner_execute", **immediate)) == "forbidden"
+    before = len(sent)
+    cancelled = invoke(ctx, "owner_execute", **immediate)
+    assert cancelled["result"]["status"] == "cancelled"
+    assert invoke(ctx, "owner_execute", **immediate) == cancelled
+    assert len(sent) == before
+    assert code(lambda: invoke(ctx, "owner_execute", **dict(immediate, strategy_id=new["id"]))) == "forbidden"
     retired = bridge.handle(dict(dm, op="dismiss", strategy=sid, expected_agent=ctx["agent"]))
     assert retired["step"] == "dismissed"
     assert code(lambda: invoke(ctx, "strategy_query", strategy_id=sid)) == "forbidden"
@@ -321,6 +346,7 @@ def test_explicit_message_must_match_every_term_and_current_revision(user_flow, 
         with pytest.raises(LedgerError):
             owner.call("owner_message", dict(args, text=changed))
     assert not ledger.instructions()
+    clock.advance(125)  # Queueing alone does not change the terms.
     result = owner.call("owner_message", dict(args, text=text))
     assert result["result"]["authorized"]
     assert owner.call("owner_message", dict(args, text=text)) == result

@@ -69,8 +69,8 @@ def test_rejected_correction_can_be_held_without_posting(ledger):
     assert ledger.strategy_performance(sid)["status"] == "provisional"
     assert ledger.accounts(account) == before
     visible = manager("issue_query", dict(strategy_id=sid))["items"]
-    assert len(visible) == 1 and "evidence" not in visible[0] and "account_id" not in visible[0]
-    assert code(lambda: manager("issue_query", {"account_id": account})) == "forbidden"
+    assert len(visible) == 1 and visible[0]["evidence"] == args["evidence"] and visible[0]["account_id"] == account
+    assert manager("issue_query", {"account_id": account})["items"] == visible
     resolve = dict(account_id=account, issue_id=pending["id"], outcome="withdrawn",
                    evidence="broker verified", request_id="verified")
     assert code(lambda: desk("issue_resolve", resolve)) == "forbidden"
@@ -99,7 +99,7 @@ def test_strategy_lead_and_account_verified_issue_scope(ledger):
     assert issue["status"] == "pending"
     assert ledger.strategy_performance(second)["status"] == "calculated"
     assert ledger.strategy_performance(sid)["status"] == "provisional"
-    assert "account_id" not in str(manager("issue_query", dict(strategy_id=sid)))
+    assert "account_id" in str(manager("issue_query", dict(strategy_id=sid)))
 
 
 def test_knowledge_time_preserves_unassigned_history_and_rechecks_same_cutoff(ledger):
@@ -199,7 +199,7 @@ def test_paid_after_reentry_cash_dividend_tax_and_void(ledger):
     assert current["positions"] == before["positions"]
     assert current["unallocated_cash"] == before["unallocated_cash"]
     results = manager("asset_adjustment_query", dict(strategy_id=sid))
-    assert len(results["items"]) == 2 and "account_id" not in str(results) and "broker" not in str(results)
+    assert len(results["items"]) == 2 and "account_id" in str(results) and "broker" in str(results)
     page = manager("asset_adjustment_query", dict(strategy_id=sid, limit=1))
     follow = dict(strategy_id=sid, limit=1, cursor=page["next_cursor"])
     assert manager("asset_adjustment_query", follow)["items"][0]["event_id"] == tax["event_id"]
@@ -326,8 +326,8 @@ def test_correction_scope_captures_cycle_merge_and_binds_new_reports(tmp_path, m
     assert len(result["impact"]["reports"]) == 2
     audit_args = dict(trade_id=t2["id"], view="audit")
     history = desk("trade_query", audit_args)
-    assert "account_id" not in str(history) and "actor" not in str(history)
-    assert history[0]["previous"]["recorded_at"] == app.now()
+    assert "account_id" in str(history) and "actor" in str(history)
+    assert history[0]["previous"]["event_details"]["recorded_at"] == app.now()
     full = actor(app, "admin", "assistant", accounts=[aid])("trade_query", audit_args)
     assert full[0]["account_id"] == aid and full[0]["previous"]["event_details"]["actor"] == "user"
 

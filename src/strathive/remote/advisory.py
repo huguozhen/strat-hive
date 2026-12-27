@@ -1,7 +1,7 @@
 """Role-scoped investment assistant tools. All user decisions enter via the user bridge."""
 from typing import Literal
 
-from strathive.core import advisory, ownership
+from strathive.core import advisory
 from strathive.core.advisory_review import review, save
 from strathive.core.rules import LedgerError, require, timestamp
 
@@ -31,11 +31,7 @@ class AdvisoryTools:
 
         def eligible(tx):
             self._research_scope(tx, strategy_id)
-            strategy = advisory.user_strategy(tx, strategy_id)
-            if "strategy_assist" not in self.principal.grants:
-                require(self.principal.all_objects and not ownership.incumbent(tx, strategy_id),
-                        "use the assigned advisor for this check", "forbidden")
-            return strategy
+            return advisory.user_strategy(tx, strategy_id)
 
         def prepare():
             # Read only this strategy's holdings. A missing/dropped quote must never turn
@@ -78,7 +74,7 @@ class AdvisoryTools:
                              content: ReviewContent | None = None, previous_id: int | None = None, offline: bool = False,
                              expected_signature: str | None = None, series: str | None = None):
         """保存期间复盘和截至期末的累计绩效。按固定起止时间防重。更正时引用上次报告 previous_id。"""
-        strategy = self._strategy(strategy_id)
+        self._strategy(strategy_id)
         start, end = timestamp(start), timestamp(as_of)
         require(start <= end <= self.app.now(), "invalid or future review period")
         require(not content or not set(content) & {"start", "period", "advisory"}, "use top-level review period")
@@ -97,4 +93,4 @@ class AdvisoryTools:
 
         row = self._write("advisory.review", request_id, args,
                           lambda app, tx, **values: save(app, tx, **args, **values), prepare)
-        return self._review_view(strategy, row)
+        return self._review_view(row)

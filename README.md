@@ -90,7 +90,9 @@ strathive remote serve --listen 127.0.0.1:8765 --listen 192.168.1.20:8765 \
 
 行情工具除盘口、分钟和历史外，还提供 `market_bars`：把截至上一交易日的历史与今日盘中一根接成一条日、周、月、季线或 1m/5m/15m/30m/60m 序列，除权日按交易所昨收统一复权口径。证券查询结果带板块（主板、创业板、科创板）和 ST 标记。指数只作参考行情：盘中覆盖上证指数、深证成指、创业板指、科创 50、上证 50、沪深 300、中证 500 和中证 1000，历史按 ETF 跟踪目录和来源实际覆盖提供。
 
-Agent 只能发现和调用获授权的工具，也只能访问授权范围内的对象。同机 Agent 也要携带令牌，以便按 Agent 授权和审计。`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
+家庭局域网内，持有效账本业务凭证的用户和 Agent 可查询全部账户、持仓、成交、策略研究和复盘，包括已签发给外部经理的凭证。策略编号和账户范围约束写入。纯行情、运维和内部签名凭证不会因此取得账本读取能力。写操作按归属人和实际委派办理。受阻时 Agent 说明具体原因、已完成部分和恢复办法。
+
+`--allow-network` 限定来源网段，本机回环地址始终允许。服务通过校验 Host 头防范 DNS 重绑定；通过域名访问时，用 `--allow-host hive.lan:8765` 追加。需要 TLS 时由网关终止。盘中行情读取 `strathive setup` 中配置的银河连接；未配置时，行情工具会说明数据源不可用，账本工具照常可用。
 
 **策略 Agent** 把服务配置为 Streamable HTTP MCP，地址为 `http://<服务地址>/mcp`，请求头带 `Authorization: Bearer <令牌>`。同机时地址用 `127.0.0.1:8765`，令牌直接取自 `--token-file` 写出的文件；跨机时，由用户把令牌文件转交到策略机。建议用环境变量传递令牌，不要把令牌写进可能提交到版本库的配置文件。
 
@@ -122,7 +124,9 @@ Codex 每次启动时从环境变量读取令牌；Claude Code 会把展开后�
 
 ## 用户决策和投资助理
 
-可以在管家私聊新建由用户决策的策略，或为已有人工策略、开账生成的存量承接策略增聘投资助理。每条策略使用独立的群、工作区和权限。用户决定方法和交易，投资助理负责研究、纪律核验、按次授权代交、提醒和周期复盘。直接成交仍可独立录入。已有自主经理不自动转换。
+本人明确要求办理且条件齐全时，管家或本策略助理通过 `owner_execute` 一次办理。身份来自平台，讨论、转述、定时任务和盯盘信号不能代替本人授权。用户希望先审阅才发确认单。
+
+可以让管家新建由用户决策的策略，或为已有人工策略、开账生成的存量承接策略增聘投资助理。每条策略使用独立的群、工作区和权限。用户决定方法和交易，投资助理负责研究、纪律核验、按次授权代交、提醒和周期复盘。直接成交仍可独立录入。已有自主经理不自动转换。
 
 详见[使用与验收](docs/F007-investment-assistant/05-operations.md)、[投资助理 Skill](skills/strathive-advisor/SKILL.md)和[策略盯盘](docs/F007-investment-assistant/03-market-watch.md)。托管经理和投资助理都可用自己的程序独立安排内部唤醒和本群直发，盯盘事件不会替用户确认交易。
 
@@ -169,7 +173,7 @@ strathive data bars --security SH.510300 --start 2026-11-09 --end 2026-11-23
 
 ## 投资记录、考核与复盘
 
-Remote 的 `--performance-stage` 默认使用 `archive` 留存日档。核对旧账和日档后，按需依次开放 `review` 期间复盘、`delivery` 订阅投递和 `assessment` 正式分项考核。用 `strathive remote status` 确认运行阶段。升级前已有助理复盘任务的环境需安排停送窗口并核对旧队列，默认阶段不会外发复盘。
+Remote 的 `--performance-stage` 默认使用 `archive` 留存日档，支持查询、期间复盘、跨策略比较和本地保存。按需启用 `delivery` 订阅投递和 `assessment` 正式分项考核。用 `strathive remote status` 确认运行阶段。升级前已有助理复盘任务的环境需安排停送窗口并核对旧队列，默认阶段不会外发复盘。
 
 Remote 在收盘后按账户留存估值与输入版本。通过 `position_history`、`position_cycles` 查证券贡献和每轮持有结果。通过 `decision_query`、`hypothesis_query` 追溯研究和决定，`performance_period` 区分区间与累计，`review_save` 可固定已读版本。旧接口仍按原口径提供参考值。具体字段、权限、回填和验收见 [F008 使用说明](docs/F008-investment-records/07-implementation.md)。日常用 `performance_period` 或管家的 `performance_compare` 传 `view="summary"`，按需查[执行、持仓、方法换版和盘后证据](docs/F008-investment-records/08-review-evidence.md)。
 

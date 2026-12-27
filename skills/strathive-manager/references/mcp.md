@@ -5,7 +5,7 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 ## 开始一个会话
 
 1. 用 `data_capabilities` 确认可用来源、盘口深度、周期、证券数上限和历史组件。`evidence` 标明各能力是实盘验证过，还是只有手册依据。
-2. 用 `strategy_query` 列出授权策略，再按 ID 取 `detail`、`activities`、`versions` 或 `monitoring`。
+2. 用 `strategy_query` 列出共享策略，再按 ID 取 `detail`、`activities`、`versions` 或 `monitoring`。
 3. 用 `security_lookup` 解析用户提到的证券；有歧义时请用户选定。股票结果带 `board`（`main` 主板、`chinext` 创业板、`star` 科创板）、`risk_warning`（`ST`、`*ST`）和名义涨跌幅 `limit_ratio`；实际涨跌停价以 `market_snapshot` 的 `high_limit`/`low_limit` 为准。
 
 ## 指数
@@ -38,7 +38,7 @@ StratHive 业务 MCP 服务可能在本机（`127.0.0.1`），也可能在同一
 1. 开盘前：`strategy_query` 确认策略状态与版本；`market_watch_set` 登记计划跟踪的证券。
 2. 盘中每轮：批量 `market_snapshot`（同一轮的证券放在一次请求里），在分钟边界后用 `intraday_bars` 取最近已收 K 线。数据为 `stale`、缺分钟或来源报错时记为"数据不足"，不据此下结论。
 3. 无信号登记巡检。有决定时用下节的成组或单笔方式留痕。之后用 `event_feed` 读取成交、完结、不做或到期。
-4. 收盘后先查本策略的 `performance_period(view="summary")`，按需核对[持仓轮次、执行与决策依据](inputs.md#投资记录和期间复盘)。需要归档或跨策略比较时，把时段、依据、缺口和下一步交管家。
+4. 收盘后先查本策略的 `performance_period(view="summary")`，按需核对[持仓轮次、执行与决策依据](inputs.md#投资记录和期间复盘)。可以直接跨策略比较。需要管家归档时，把时段、依据、缺口和下一步交管家。
 
 ## 决策、证据与假设
 

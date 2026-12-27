@@ -408,7 +408,7 @@ assert len(os.environ['STRATHIVE_WATCH_TOKEN']) == 64
         assert post(action="status", strategy_id=other).status_code == 403
         assert client.post("/bridge", headers={"Authorization": key}, json={}).status_code == 403
         assert post(action="read", name="strategy_query", args={"strategy_id": sid}).json()["result"]["identity"]["id"] == sid
-        assert post(action="read", name="strategy_query", args={"strategy_id": other}).status_code == 403
+        assert post(action="read", name="strategy_query", args={"strategy_id": other}).json()["result"]["identity"]["id"] == other
         quote = post(action="read", name="market_snapshot", args={"securities": ["SH.600000"]}).json()
         assert quote["result"]["results"][0]["snapshot"]["last"]
         bars = post(action="read", name="intraday_bars", args={"securities": ["SH.600000"], "period": "5m",

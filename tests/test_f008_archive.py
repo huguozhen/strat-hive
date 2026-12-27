@@ -96,8 +96,8 @@ def test_read_scope_retries_cursor_offline_and_manual_price(book, monkeypatch):
     cursor = result["next_cursor"]
     assert cursor and manager("position_history", dict(query, limit=1, cursor=cursor))["items"][0]["date"] == D2
     assert "account_id" not in str(result) and "unallocated" not in str(result)
-    assert code(lambda: manager("position_history", dict(query, strategy_id=sid+1))) == "forbidden"
-    assert code(lambda: manager("account_history", request)) == "forbidden"
+    assert code(lambda: manager("position_history", dict(query, strategy_id=sid+1))) == "not_found"
+    assert manager("account_history", request) == steward("account_history", request)
     assert steward("account_history", request)["items"][0]["account"]["unallocated_cash"] == "10000.00"
     prices[D2] = "999"
     close_job.run(app, aid, D1, D3)

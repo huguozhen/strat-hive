@@ -115,7 +115,7 @@ def test_stop_finish_and_inferred_fill_bind_seen_state(flow, desk, ledger):
     assert len(ledger.trades()) == 1
 
 
-def test_remote_rechecks_after_read_and_scopes_summary(flow, desk, ledger):
+def test_remote_rechecks_after_read_and_shares_summary(flow, desk, ledger):
     _, i = flow
     current = ledger.instructions(i)
     desk.clock.advance()
@@ -130,8 +130,9 @@ def test_remote_rechecks_after_read_and_scopes_summary(flow, desk, ledger):
                         request_id="fake", reason="test", order_status="cleared"))
     assert err.value.code == "forbidden"
     outsider = Business(ledger, agent(*access.ROLES["strategy"], strategies=[2]), KEY)
-    assert outsider.call("instruction_query", dict(today_unfinished=True))["count"] == 0
+    shared = outsider.call("instruction_query", dict(today_unfinished=True))
     result = authorized.call("instruction_query", dict(today_unfinished=True))
+    assert shared == result
     assert result["count"] == 2 and not any(v["authorized"] for v in result["instructions"])
 
 

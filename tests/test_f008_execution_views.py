@@ -102,8 +102,8 @@ def test_private_after_close_does_not_move_cutoff(weekly, ledger):
         assert code(lambda: read(run, view="materials", materials_until=at)) == "invalid_input"
     public = Business(ledger, agent("strategy_read", accounts=[aid]), KEY).call
     for view in ["execution", "materials"]:
-        assert code(lambda: public("performance_period", dict(strategy_id=sid, start_date=D1,
-                                                             end_date=D1, view=view))) == "forbidden"
+        assert public("performance_period", dict(strategy_id=sid, start_date=D1, end_date=D1, view=view)) == run(
+            "performance_period", start_date=D1, end_date=D1, view=view)
 
 
 def test_gap_counts_distinguish_missing_inputs_and_prices_from_late_evidence(weekly, ledger, monkeypatch):

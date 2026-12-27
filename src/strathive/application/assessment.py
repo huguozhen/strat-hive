@@ -7,7 +7,7 @@ from hashlib import sha256
 import json
 
 from strathive.core.research_history import decision_overruns
-from strathive.core.rules import SHANGHAI, require, timestamp
+from strathive.core.rules import SHANGHAI, timestamp
 
 
 class PerformanceStage(StrEnum):
@@ -23,9 +23,6 @@ class PerformanceStage(StrEnum):
     def can_deliver(self, snapshot):
         formal = snapshot.get("assessment", {}).get("formal", False)
         return self.delivery_enabled and (not formal or self == self.ASSESSMENT)
-
-    def require_reviews(self):
-        require(self != self.ARCHIVE, "period reviews disabled", "unavailable")
 
 
 def digest(data):

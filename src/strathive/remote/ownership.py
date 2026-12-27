@@ -1,5 +1,5 @@
 """Separate Bridge-only MCP surface for an authenticated user's explicit actions."""
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 import hashlib
 import hmac
@@ -90,8 +90,6 @@ def _facts(app, tx, sid, agent, action, data):
         require(row["status"] != "paused" or data.get("decision") == "withdraw", "strategy paused", "ledger_conflict")
     if action in {"decision", "hypothesis"} or data.get("adoption"):
         facts["research"] = research.approval_facts(tx, sid, action, data)
-    if action in ("submit", "revise", "cancel"):
-        require(agent == advisor and agent != "main", "delegate via the assigned advisor", "forbidden")
     if action == "publish":
         from strathive.core.advisory import validate_rules
         require(row["status"] in {"draft", "active", "paused"}, "method frozen")
@@ -176,8 +174,7 @@ class OwnerTools:
         proof = dict(message_ref=message_ref, confirmed_at=at)
         def apply(app, tx, prices):
             now = app.now()
-            require(at <= now and datetime.fromisoformat(now) - datetime.fromisoformat(at) <= timedelta(minutes=2),
-                    "消息已过时，请重新核对。", "revision_conflict")
+            require(at <= now, "消息时间晚于当前时间，请核对时间。", "revision_conflict")
             require(agent == ownership.incumbent(tx, strategy_id), "advisor group required", "forbidden")
             for kind in ("advisor_assignment", "owner_action", "advisory_check"):
                 recent = ownership.latest(tx, strategy_id, kind)
@@ -217,13 +214,39 @@ class OwnerTools:
                            separators=(",", ":")).encode()
         return hmac.new(self.preview_key, b"owner-v1\0" + value, hashlib.sha256).hexdigest()
 
-    def owner_preview(self, strategy_id: int, agent: str, action: str, data: dict, reference: str):
-        """Return a short-lived exact proposal. This is never permission to act by itself."""
+    def _owner_fields(self, strategy_id, action, data, reference):
         self.principal.edit_scope(strategy_id)
         require(action in ACTIONS and 1 <= len(reference) <= 128, "invalid action or reference")
         fields = arguments(ACTIONS[action], data)
         if "reason" in fields and action != "respond":
             require(fields["reason"].strip(), "reason required")
+        return fields
+
+    def owner_execute(self, strategy_id: int, agent: str, action: str, data: dict, reference: str):
+        """Apply an explicit owner turn attested by Bridge. No proposal or extra message."""
+        fields = self._owner_fields(strategy_id, action, data, reference)
+        require(re.fullmatch("[a-f0-9]{64}", reference), "invalid owner reference")
+        inputs = dict(strategy_id=strategy_id, agent=agent, action=action, data=fields, reference=reference)
+
+        def prepare():
+            if action not in {"submit", "revise", "respond", "decision"}:
+                return dict(prices={})
+            with self.app.store.transaction() as tx:
+                facts = _facts(self._scoped(tx, {}), tx, strategy_id, agent, action, fields)
+            symbol = fields["decision"]["symbol"] if action == "decision" else facts.get("intent", {}).get("symbol")
+            return self._research_prices(strategy_id, [symbol] if symbol else [])
+
+        def apply(app, tx, prices):
+            facts = _facts(app, tx, strategy_id, agent, action, fields)
+            proof = dict(message_ref=reference, confirmed_at=app.now(), authorization="owner_turn")
+            return self._record_owner_action(app, tx, strategy_id, agent, action, fields, facts, proof, prices)
+
+        return self._write("owner.execute", "turn-" + reference, inputs, apply, prepare,
+                           catalog=action in {"submit", "revise"})
+
+    def owner_preview(self, strategy_id: int, agent: str, action: str, data: dict, reference: str):
+        """Optional exact proposal when the user wants to review before committing."""
+        fields = self._owner_fields(strategy_id, action, data, reference)
         with self.app.store.transaction() as tx:
             app = self._scoped(tx, {})
             facts = _facts(app, tx, strategy_id, agent, action, fields)
@@ -245,19 +268,20 @@ class OwnerTools:
             return self._research_prices(sid, [symbol] if symbol else [])
 
         def apply(app, tx, prices):
-            start = datetime.fromisoformat(ticket["issued"])
-            now = app.now()
-            require(ticket["issued"] <= proof["confirmed_at"] <= now and
-                    datetime.fromisoformat(now) < start + timedelta(minutes=10), "proposal expired", "revision_conflict")
+            require(ticket["issued"] <= proof["confirmed_at"] <= app.now(),
+                    "确认时间与原单不符，请核对原消息。", "revision_conflict")
             facts = _facts(app, tx, sid, agent, action, data)
             require(ticket["facts"] == facts, "条款、任职、决定或执行情况有变化，请重新核对", "revision_conflict")
-            result = self._owner_apply(app, tx, sid, agent, action, data, facts, proof, prices)
-            ownership.record(tx, sid, app.now(), agent, "owner_action", TITLES[action], action=action,
-                             intent_id=data.get("intent_id"), revision=data.get("revision"),
-                             order_id=result.get("id") if action in {"submit", "revise"} else None, **proof)
-            return dict(action=action, strategy_id=sid, result=result)
+            return self._record_owner_action(app, tx, sid, agent, action, data, facts, proof, prices)
         return self._write("owner.confirm", "owner-" + message_ref, dict(ticket=ticket, **proof), apply, prepare,
                            catalog=action in {"submit", "revise"})
+
+    def _record_owner_action(self, app, tx, sid, agent, action, data, facts, proof, prices):
+        result = self._owner_apply(app, tx, sid, agent, action, data, facts, proof, prices)
+        ownership.record(tx, sid, app.now(), agent, "owner_action", TITLES[action], action=action,
+                         intent_id=data.get("intent_id"), revision=data.get("revision"),
+                         order_id=result.get("id") if action in {"submit", "revise"} else None, **proof)
+        return dict(action=action, strategy_id=sid, result=result)
 
     def _owner_apply(self, app, tx, sid, agent, action, data, facts, proof, prices):
         if action == "claim":

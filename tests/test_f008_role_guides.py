@@ -23,8 +23,8 @@ def test_review_guide_uses_the_roles_tools(bundle, role):
     guide = "\n".join(page.read_text() for page in pages)
     named = set(re.findall(r"`([a-z_]+)(?=[`(.])", guide)) & TOOLS
     assert named <= Principal(bundle, frozenset(ROLES[role])).tools
-    assert {"performance_period", "position_cycles", "position_history", "review_query"} <= named
-    global_actions = {"review_save", "performance_compare", "strategy_monitoring_configure",
+    assert {"performance_period", "position_cycles", "position_history", "review_query", "performance_compare"} <= named
+    global_actions = {"review_save", "strategy_monitoring_configure",
                       "assessment_record", "tenure_record", "benchmark_record"}
     assert global_actions & named == (global_actions if role == "assistant" else set())
     assert ("advisory_review_save" in named) == (role == "advisor")

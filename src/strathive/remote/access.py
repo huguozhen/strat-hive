@@ -22,7 +22,7 @@ GRANTS = {
     "market_watch": frozenset({"market_watch_set", "market_watch_status"}),
     "strategy_assist": frozenset({"hypothesis_record", "issue_record",
                                   "advisory_note", "advisory_check", "advisory_review_save"}),
-    "owner_bridge": frozenset({"owner_preview", "owner_confirm", "owner_assignment", "owner_message"}),
+    "owner_bridge": frozenset({"owner_preview", "owner_confirm", "owner_assignment", "owner_message", "owner_execute"}),
     "strategy_read": frozenset({"assessment_query", "performance_period", "performance_compare",
                                  "decision_query", "hypothesis_query", "position_history", "position_cycles", "issue_query", "asset_adjustment_query",
                                   "advisory_query", "strategy_query", "trader_watch_query", "strategy_fee_query", "trade_query", "instruction_query", "valuation_query",
@@ -66,7 +66,14 @@ ROLES = {
 # fills and administration stay MCP-only.
 HTTP_ONLY = GRANTS["history_route"] | GRANTS["history_repair"] | {"history_routes", "market_close_review", "history_directory", "history_minutes"}
 HTTP_GRANTS = frozenset({"history_route", "history_repair", "market_read", "market_watch", "strategy_read", "account_read", "strategy_decide"})
-HTTP_TOOLS = frozenset().union(*(GRANTS[g] for g in HTTP_GRANTS))
+# Any ledger identity may read the household's business records. Market-only
+# integrations and the internal signing credential are not ledger users.
+BUSINESS_GRANTS = frozenset(GRANTS) - {"market_read", "market_watch", "owner_bridge", "history_route", "history_repair"}
+# Explicit read operations only. Starting an export, subscribing and signed
+# write previews have side effects or confer capabilities.
+READ_TOOLS = (GRANTS["strategy_read"] | GRANTS["account_read"] | GRANTS["instruction_read"]
+              | (GRANTS["market_read"] - {"history_export"}) | {"daily_report", "market_watch_status"})
+HTTP_TOOLS = READ_TOOLS.union(*(GRANTS[g] for g in HTTP_GRANTS))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -79,13 +86,21 @@ class Principal:
     all_objects: bool = False
 
     @property
+    def reads(self):
+        return READ_TOOLS if self.grants & BUSINESS_GRANTS else frozenset()
+
+    @property
     def tools(self):
-        return frozenset().union(*(GRANTS[g] for g in self.grants))
+        return self.reads.union(*(GRANTS[g] for g in self.grants))
+
+    def reader(self):
+        """Request-local read view. Never alter the actor used by later writes."""
+        return Principal(self.name, frozenset({"strategy_read", "instruction_read", "account_read"}), all_objects=True)
 
     @property
     def http_tools(self):
         """HTTP tools this agent may call: role-specific writes stay MCP-only."""
-        return frozenset().union(*(GRANTS[g] for g in self.grants & HTTP_GRANTS))
+        return self.reads.union(*(GRANTS[g] for g in self.grants & HTTP_GRANTS))
 
     def transition(self, action):
         allowed = frozenset().union(*(TRANSITIONS.get(g, ()) for g in self.grants))

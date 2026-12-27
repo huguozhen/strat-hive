@@ -8,6 +8,8 @@ strategy_query 的 assets.cash_flows 提供本策略调资流水。用 event_fee
 
 ## 投资记录和期间复盘
 
+用 `performance_compare` 跨策略比较。查询列表包含其他策略，写入用任职或用户指定的编号，不能默认选第一条。
+
 先查 `tools/list`。用 `performance_period(view="summary")` 读一条策略的期间与累计结果、覆盖和待核项。传 `strategy_id` 和首末交易日 `start_date`、`end_date`（含首尾），或传带时区的行为窗口 `start`、`as_of`。资产默认按已完成收盘计量，先核对实际起止，盘后材料不能改变收盘收益。`mode="exact"` 缺端点时不推算。旧版本没有 `view` 时省略它。未开放期间复盘时只报 `strategy_performance` 的累计值与限制。
 
 先看 `assets.status`、`assets.reasons`、`blocked` 和 `trust_flags`。摘要中 `attribution.by_security` 正负贡献各至多列三项，余项合并在 `attribution.other_contribution`，缺价看 `attribution.missing_symbols`。结合 `outstanding` 找未完成的约定，再按问题取资料。

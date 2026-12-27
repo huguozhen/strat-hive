@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import plugin from "../src/strathive/coordination/plugin/index.js";
 
-test("only the owner's assistant session can delegate, and desk tools require the owner in the dedicated group", async t => {
+test("session tools stay visible, only a verified owner turn forwards owner authority", async t => {
   const directory = mkdtempSync(join(tmpdir(), "strathive-"));
   t.after(() => rmSync(directory, {recursive:true}));
   writeFileSync(join(directory, "bridge.token"), "test");
@@ -27,17 +27,17 @@ test("only the owner's assistant session can delegate, and desk tools require th
   for (const ctx of [direct, {...owner, requesterSenderId:"stranger"}, {...owner, messageChannel:"telegram"},
       {...owner, inputProvenance:{kind:"inter_session",sourceTool:"sessions_send"}},
       {...owner, inputProvenance:{kind:"internal_system"}}]) {
-    assert.equal(tools.strathive_host(ctx), null);
-    assert.equal(tools.strathive_call(ctx), null);
+    assert.ok(tools.strathive_host(ctx));
+    assert.ok(tools.strathive_call(ctx));
   }
   const manager = {agentId, sessionKey:"agent:"+agentId+":feishu:group:oc_b"};
   assert.ok(tools.strathive_host(owner));
   assert.ok(tools.strathive_call(manager));
   assert.ok(tools.strathive_call({...manager,sessionKey:"agent:"+agentId+":cron:daily:run:42"}));
-  assert.equal(tools.strathive_call({...manager,backgroundRun:{}}),null);
+  assert.ok(tools.strathive_call({...manager,backgroundRun:{}}));
   assert.equal(tools.strathive_host(manager), null);
-  assert.equal(tools.strathive_host({...owner,backgroundRun:{}}), null);
-  assert.equal(tools.strathive_call({...owner,sessionKey:"agent:main:main"}), null);
+  assert.ok(tools.strathive_host({...owner,backgroundRun:{}}));
+  assert.ok(tools.strathive_call({...owner,sessionKey:"agent:main:main"}));
   t.mock.method(globalThis, "fetch", async (url, opts) => {
     assert.equal(url, "http://127.0.0.1:8644/bridge");
     assert.equal(opts.headers.Authorization, "Bearer test");
@@ -46,9 +46,8 @@ test("only the owner's assistant session can delegate, and desk tools require th
   });
   const registration = {op:"register", strategy:5, mode:"managed", model:"openai/demo",
     runtime:"codex", thinking:"high", display_name:"自由探索经理"};
-  const unsupported = await tools.strathive_host(owner).execute("register", {...registration,thinking:"adaptive"});
-  assert.equal(unsupported.details.error,"invalid_thinking");
-  assert.equal(calls.length,0);
+  await tools.strathive_host(owner).execute("register", {...registration,thinking:"adaptive"});
+  assert.equal(calls.pop().thinking,"adaptive");
   await tools.strathive_host(owner).execute("register", registration);
   assert.deepEqual(calls.pop(), {...registration, session:owner.sessionKey, agent:owner.agentId, sender:"ou_a"});
   await tools.strathive_call(owner).execute("list",{tool:"tools/list",args:"{}"});
@@ -56,12 +55,12 @@ test("only the owner's assistant session can delegate, and desk tools require th
   const desk = {agentId:"instruction",sessionKey:"agent:instruction:feishu:group:oc_d"};
   assert.equal(tools.desk_context,undefined);
   assert.equal(tools.trade_record(owner),null);
-  assert.equal(tools.trade_record({...desk,backgroundRun:{}}),null);
-  assert.equal(tools.trade_record({...desk,requesterSenderId:"stranger"}),null);
+  assert.ok(tools.trade_record({...desk,backgroundRun:{}}));
+  assert.ok(tools.trade_record({...desk,requesterSenderId:"stranger"}));
   const run = {...desk,requesterSenderId:"ou_a"};
-  assert.equal(tools.trade_record({...run,backgroundRun:{}}),null);
+  assert.ok(tools.trade_record({...run,backgroundRun:{}}));
   assert.equal(tools.trade_record({...run,sessionKey:manager.sessionKey}),null);
-  assert.equal(tools.trade_record({...desk,runId:"unverified"}),null);
+  assert.ok(tools.trade_record({...desk,runId:"unverified"}));
   const fields={instruction_id:28,price:"3.45",quantity:100};
   const executed = await tools.trade_record(run).execute("x",fields);
   assert.deepEqual(executed.details, JSON.parse(executed.content[0].text));
@@ -126,9 +125,8 @@ test("daily summary and broker feedback stay on the instruction desk", () => {
   assert.ok(fields.action.enum.includes("cleared") && fields.action.enum.includes("cancelling"));
   assert.equal(fields.seen.type,"string");
   assert.equal(tools.trade_record(ctx).parameters.properties.use_remaining.type,"boolean");
-  for(const change of [{agentId:"main"},{requesterSenderId:"other"},{inputProvenance:{kind:"inter_session"}}]){
-    assert.equal(tools.instruction_feedback({...ctx,...change}),null);
-  }
+  assert.equal(tools.instruction_feedback({...ctx,agentId:"main"}),null);
+  assert.ok(tools.strathive_call(ctx));
 });
 
 test("advisor role and user provenance survive the plugin, internal sessions do not assert a sender", async t => {
@@ -189,4 +187,31 @@ test("only Feishu inbound metadata can attest an owner reply", async t => {
   assert.deepEqual(calls.pop(), {op:"owner_inbound",session:event.sessionKey,sender:"ou_owner",
     message_id:"om_reply",parent:"om_ticket",at:123,
     digest:createHash("sha256").update("确认 F123456789").digest("hex")});
+});
+
+test("guests get query results and explicit denials without owner credentials", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "strathive-"));
+  t.after(() => rmSync(directory, {recursive:true, force:true}));
+  writeFileSync(join(directory,"bridge.token"),"test");
+  const tools = {};
+  plugin.register({pluginConfig:{directory,port:8644,owner:"owner",chat:"desk"},
+    registerTool(factory,{name}){tools[name]=factory}});
+  const agentId = "sh-aaaaaaaaaaaa-7";
+  const guest = {agentId,sessionKey:"agent:"+agentId+":feishu:group:oc_f",requesterSenderId:"family"};
+  const desk = {...guest,agentId:"instruction",sessionKey:"agent:instruction:feishu:group:desk"};
+  const calls = [];
+  t.mock.method(globalThis,"fetch",async (_,opts)=>{
+    const payload=JSON.parse(opts.body);
+    calls.push(payload);
+    return {json:async()=>payload.tool==="account_query" ? {result:[1]} : {error:"forbidden",message:"需要归属人"}};
+  });
+  assert.deepEqual((await tools.strathive_call(guest).execute("r",{tool:"account_query",args:"{}"})).details.result,[1]);
+  assert.equal(calls[0].read_only,true);
+  const denied=await tools.trade_record(desk).execute("w",{quantity:1});
+  assert.equal(denied.details.message,"需要归属人");
+  assert.match(denied.content[1].text,/操作人/);
+  assert.ok(calls.every(p=>!p.sender));
+  const bad=await tools.strathive_call(guest).execute("bad",{tool:"trade_query",args:"["});
+  assert.equal(bad.details.error,"invalid_input");
+  assert.equal(calls.length,2);
 });

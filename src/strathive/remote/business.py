@@ -12,14 +12,13 @@ from strathive.core.instructions import OPEN
 from strathive.core.execution import today_open, check_execution
 from strathive.core.liquidation import exit_mark, handoff_chain
 from strathive.core.requests import recoverable_write
-from strathive.core.review_format import is_period
 from strathive.core.rules import require
 
 from .access import Principal, TOOLS
 from .archive import ArchiveTools
 from .adjustments import AdjustmentTools
-from .research import ResearchTools, can_research
-from .performance import PerformanceTools, Window, public_period
+from .research import ResearchTools
+from .performance import PerformanceTools, Window
 from .research_inputs import Decision, Number
 from .ownership import OwnerTools
 from .advisory import AdvisoryTools
@@ -64,6 +63,9 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
                 require(self.ledger, 'omit strategy_id', 'ledger_unavailable')
                 self._strategy(values['strategy_id'])
             return self.market.call(self.principal, tool, values, self.preview_key, self.ledger)
+        if tool in self.principal.reads and tool not in MARKET_TOOLS:
+            view = Business(self.app, self.principal.reader(), self.preview_key, self.market, ledger=self.ledger)
+            return getattr(view, tool)(**values)
         return getattr(self, tool)(**values)
 
     def check(self, tool, values):
@@ -133,39 +135,24 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
                     r['id'] in self.principal.strategies or r['account_id'] in self.principal.accounts]
         strategy = self._strategy(strategy_id)
         if view == 'activities':
-            return self._activity_view(strategy_id, self.app.activities(strategy_id))
+            return self.app.activities(strategy_id)
         if view == 'definition':
             return strategy['definition']
         if view == 'versions':
             return self.app.versions(strategy_id, version)
         if view == 'monitoring':
-            return self._monitoring_view(strategy, self.app.assess_strategy(strategy_id, as_of, offline=offline))
+            return self.app.assess_strategy(strategy_id, as_of, offline=offline)
         result = self.app.strategies(strategy_id)
         if view == "history":
             return {"versions": result["version_timeline"], "states": result["state_history"]}
         origin = result["origin"]
-        if origin and not self.principal.all_objects and origin["source_strategy_id"] not in self.principal.strategies:
-            origin = {"snapshot_digest": origin["snapshot_digest"]}
         from strathive.core.strategies import method_digest
         history = result["version_timeline"]
-        return dict(identity=self._identity(result), assets=self._assets_view(strategy, result["current"]), origin=origin, exit=result["exit"],
+        return dict(identity=self._identity(result), assets=result["current"], origin=origin, exit=result["exit"],
                     method=dict(version=(result["version"] or {}).get("number"), digest=method_digest(result["definition"]),
                                 effective_at=history[-1]["effective_at"] if history else None),
-                    monitoring=self._monitoring_view(strategy, result["monitoring"]),
+                    monitoring=result["monitoring"],
                     opening_valuations=result["opening_valuations"], incoming_valuations=result["incoming_valuations"])
-
-    def _activity_view(self, strategy_id, rows):
-        """An account scope can check activity coverage. Even legacy rows can contain private evidence."""
-        if can_research(self.principal, strategy_id):
-            return rows
-        fields = ("id", "strategy_id", "kind", "occurred_at", "received_at", "version_id")
-        return [{key: row[key] for key in fields if key in row} for row in rows]
-
-    def _assets_view(self, strategy, assets):
-        closing = (assets or {}).get("closing")
-        if closing and not self._account_view(strategy) and closing.get("successor_strategy_id") not in self.principal.strategies:
-            return {**assets, "closing": {k: v for k, v in closing.items() if k != "successor_strategy_id"}}
-        return assets
 
     def _identity(self, strategy):
         keys = ["id", "name", "description", "status", "revision", "purpose", "started_at", "closed_at"]
@@ -175,23 +162,6 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
             return {**{k: strategy[k] for k in keys}, "version": (strategy["version"] or {}).get("number"),
                     "decision_owner": ownership.decision_owner(tx, strategy["id"]),
                     "advisor": ownership.incumbent(tx, strategy["id"])}
-
-    def _health_view(self, status):
-        health = status.get("execution_health") or {}
-        last = health.get("last_activity")
-        if not last:
-            return status
-        visible, = self._activity_view(status["strategy_id"], [last])
-        return dict(status, execution_health=dict(health, last_activity=visible))
-
-    def _monitoring_view(self, strategy, status):
-        """Reconciliation and unassigned broker fills are account-wide; strategy-only agents see their own issues."""
-        status = self._health_view(status)
-        if self._account_view(strategy):
-            return status
-        issues = [{k: v for k, v in i.items() if k != "account_id"} for i in status["issues"]
-                  if "reconciliation_id" not in i and "fact_id" not in i]
-        return {**{k: v for k, v in status.items() if k not in ('ledger_trust', 'account_id')}, 'issues': issues}
 
     def strategy_activity_add(self, strategy_id: int, kind: str, request_id: str, summary: str = '',
                          evidence: dict | None = None, occurred_at: str | None = None,
@@ -522,7 +492,7 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
                              expected_revision=expected_policy_revision)
 
     def trader_watch_request(self, strategy_id: int, start: str, end: str, reason: str, request_id: str):
-        """登记盯盘申请。至少提前 1 小时，建议不超过 20 分钟。另向用户发送编号、时段和理由，等待确认。"""
+        """登记尚未结束的盯盘时段，可临时申请。另向用户发送编号、时段和理由，等待确认。"""
         self._strategy(strategy_id)
         return self._write("trader_watch_request", request_id, dict(strategy_id=strategy_id, start=start, end=end, reason=reason),
                            lambda app, tx: trader_watch.request(tx, strategy_id, app.now(), self.principal.name, start, end, reason))
@@ -691,9 +661,9 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
     def valuation_query(self, account_id: int | None = None, strategy_id: int | None = None, offline: bool = False):
         require((account_id is None) != (strategy_id is None), "choose one target")
         if strategy_id is not None:
-            strategy = self._strategy(strategy_id)
+            self._strategy(strategy_id)
             assets = self.app.valuation(strategy_id=strategy_id, offline=offline)['current']
-            return self._assets_view(strategy, assets)
+            return assets
         self.principal.account(account_id)
         return self.app.valuation(account_id=account_id, offline=offline)
 
@@ -704,23 +674,15 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
             return app.strategies(strategy_id)
         result = self._write('strategy.valuation.complete', request_id, dict(strategy_id=strategy_id), apply,
                              prepare=lambda: dict(plan=self.app.boundary_plan(strategy_id)))
-        return dict(result, monitoring=self._monitoring_view(result, result["monitoring"]))
+        return result
 
     def daily_report(self, day: str, offline: bool = False):
         self._global()
-        report = self.app.daily_report(day, offline=offline)
-        report["strategies"] = [dict(self._health_view(row),
-                                     activities=self._activity_view(row["strategy_id"], row["activities"]))
-                                for row in report["strategies"]]
-        return report
+        return self.app.daily_report(day, offline=offline)
 
     def strategy_performance(self, strategy_id: int, as_of: str | None = None, offline: bool = False):
-        strategy = self._strategy(strategy_id)
-        result = self.app.strategy_performance(strategy_id, as_of=as_of, offline=offline)
-        if not self._account_view(strategy):
-            result.pop('ledger_trust', None)
-            result['assets'] = self._assets_view(strategy, result.get('assets'))
-        return result
+        self._strategy(strategy_id)
+        return self.app.strategy_performance(strategy_id, as_of=as_of, offline=offline)
 
     def review_save(self, strategy_id: int, request_id: str, kind: Literal['review','performance']='review',
                     as_of: str | None = None, content: ReviewContent | None = None, offline: bool = False,
@@ -735,42 +697,21 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
         require(kind in {'review', 'performance'} and (content is None or isinstance(content, dict)),
                 "invalid review kind or content")
         args = dict(strategy_id=strategy_id, kind=kind, as_of=as_of, content=content, offline=offline, previous_id=previous_id)
-        strategy = self._strategy(strategy_id)
+        self._strategy(strategy_id)
         def prepare():
             performance, signature = self.app._performance(strategy_id, as_of, offline)
             return dict(performance=performance, signature=signature)
         result = self._write('strategy.review.save', request_id, args,
                              lambda app, tx, **context: app._save_review(tx, **args, **context), prepare)
-        return self._review_view(strategy, result)
+        return self._review_view(result)
 
     def _account_view(self, strategy):
         return self.principal.all_objects or strategy['account_id'] in self.principal.accounts
 
-    def _review_view(self, strategy, row):
-        """Account-wide reconciliation trust stays with account-level agents."""
-        if row is None:
-            return None
-        sid = strategy["id"]
-        private = can_research(self.principal, sid)
-        if row["content"].get("scheduled_by") and not self.app.performance_stage.can_deliver(row["snapshot"]):
-            row = dict(row, delivery_enabled=False)
-        if is_period(row["snapshot"]):
-            if private:
-                return row
-            return {**row, "content": {}, "snapshot": public_period(row["snapshot"])}
-        if not private:
-            # Old advisory reviews contain the same research twice, including in the execution summary.
-            snapshot = dict(row["snapshot"])
-            snapshot.pop("advisory", None)
-            if "execution" in snapshot:
-                execution = snapshot["execution"]
-                snapshot["execution"] = dict(execution, activities=self._activity_view(sid, execution.get("activities", [])))
-            row = dict(row, content={}, snapshot=snapshot)
-        if self._account_view(strategy):
-            return row
-        performance = {k: v for k, v in row['snapshot']['performance'].items() if k not in ('ledger_trust', 'account_id')}
-        performance['assets'] = self._assets_view(strategy, performance.get('assets'))
-        return {**row, 'snapshot': {**row['snapshot'], 'performance': performance}}
+    def _review_view(self, row):
+        if row and row["content"].get("scheduled_by") and not self.app.performance_stage.can_deliver(row["snapshot"]):
+            return dict(row, delivery_enabled=False)
+        return row
 
     def review_query(self, strategy_id: int, review_id: int | None = None, compare_id: int | None = None,
                      limit: int | None = None, before_id: int | None = None):
@@ -778,18 +719,18 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
         from strathive.application.periods import changes, status
         with self.app.store.transaction() as tx:
             ownership.check_credentials(tx, self.principal)
-            strategy = self.principal.strategy(tx, strategy_id)
+            self.principal.strategy(tx, strategy_id)
             cache = {}
             if review_id is not None:
                 require(limit is None and before_id is None, "omit pagination for a single review")
                 def read(key):
                     found = tx.find("strategy_review", strategy_id=strategy_id, id=key)
-                    return self._review_view(strategy, status(self.app, tx, found[0], cache=cache)) if found else None
+                    return self._review_view(status(self.app, tx, found[0], cache=cache)) if found else None
                 row = read(review_id)
                 if compare_id is None:
                     return row
                 other = read(compare_id)
-                require(row and other and can_research(self.principal, strategy_id), "review outside scope", "forbidden")
+                require(row and other, "未找到该策略的指定复盘。", "not_found")
                 old, new = row["snapshot"], other["snapshot"]
                 require(old.get("window") and old.get("window") == new.get("window"), "select two versions of one report")
                 return dict(before=row, after=other, changed_sections=changes(old, new))
@@ -800,7 +741,7 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
             items = []
             while True:
                 rows = tx.review_page(strategy_id, before_id, size + 1)
-                items.extend(self._review_view(strategy, status(self.app, tx, row, cache=cache))
+                items.extend(self._review_view(status(self.app, tx, row, cache=cache))
                              for row in rows[:size])
                 before_id = items[-1]["id"] if len(rows) > size else None
                 if limit is not None:

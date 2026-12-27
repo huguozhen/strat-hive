@@ -43,7 +43,7 @@
 
 - 条件单用 `terms.trigger_condition` 写明人工设置的触发条件，例如“最新成交价回落至 4.45 元或以下”。实际设置和撤单由交易员在券商 App 中完成。
 - 紧急指令用 `terms.urgent=true`，仅用于重大异动，必须有理由。飞书在原通知送达后，仅对当前有效且可执行的最新版本尝试应用内加急。未来才生效的条件单不会延迟补发加急。修订需完整重填条款，仍需加急才再次标记。
-- 用 `trader_watch_request(strategy_id, start, end, reason, request_id)` 登记盯盘申请。至少提前 1 小时，将编号、时段和理由同时发给用户或交易员，登记本身不会发消息。请用户私聊管家，按编号明确确认或拒绝。经理不能代批。查询 `trader_watch_query(strategy_id, watch_id)`，只有 confirmed 才可安排。依赖盯盘的指令必须传 `terms.watch_id`，有效期须完全落在已确认时段内。未提供预约工具时沿约定渠道取得用户明确确认并留存记录。
+- 用 `trader_watch_request(strategy_id, start, end, reason, request_id)` 登记盯盘申请。时段结束前可申请和确认。将编号、时段和理由同时发给用户或交易员，登记本身不会发消息。请用户通过管家，按编号明确确认或拒绝。经理不能代批。查询 `trader_watch_query(strategy_id, watch_id)`，只有 confirmed 才可安排。依赖盯盘的指令必须传 `terms.watch_id`，有效期须完全落在已确认时段内。未提供预约工具时沿约定渠道取得用户明确确认并留存记录。
 
 指令提交即生效，状态依次为 `pending`（待执行）、`executing`（已有成交）、`completed`（完结）；也可能结束于 `rejected`（用户不做）、`cancelled`（撤回）或 `expired`（到期）。策略暂停期间指令暂停执行，恢复后自动恢复有效，期间的成交会标为越权偏离。
 
@@ -119,6 +119,8 @@ position,,SH.600000,100,10.25
 strategy_query 的 assets.cash_flows 提供本策略调资流水。用 event_feed 按游标订阅 strategy.cash_flow 后重新查询余额。交易成本由 strategy_fee_query 提供。strategy_performance 的 net_cash_flow 只统计中途净流入，profit 已剔除该部分。return_basis 为 time_weighted 时按每笔调资切段计算收益率。missing_cash_flow_valuation 表示中间缺价，capital_restarted 表示全部抽回后重新投入，此时按 return_periods 的 series 分段解读，不要把缺失收益率报成零。
 
 ## 投资记录和期间复盘
+
+用 `performance_compare` 跨策略比较。查询列表包含其他策略，写入用任职或用户指定的编号，不能默认选第一条。
 
 先查 `tools/list`。用 `performance_period(view="summary")` 读一条策略的期间与累计结果、覆盖和待核项。传 `strategy_id` 和首末交易日 `start_date`、`end_date`（含首尾），或传带时区的行为窗口 `start`、`as_of`。资产默认按已完成收盘计量，先核对实际起止，盘后材料不能改变收盘收益。`mode="exact"` 缺端点时不推算。旧版本没有 `view` 时省略它。未开放期间复盘时只报 `strategy_performance` 的累计值与限制。
 

@@ -97,12 +97,24 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         desk = dict(
             op="desk", session="agent:instruction:feishu:group:oc_desk", agent="instruction", sender="owner"
         )
-        for change in (dict(agent="other"), dict(sender="intruder"), dict(session=dm["session"])):
+        for change in (dict(agent="other"), dict(session=dm["session"])):
             assert call(**dict(desk, **change), tool="strategy_query")["error"] == "forbidden"
         assert (
             call(**desk, tool="instruction_query", fields={"instruction_id": plan["id"]})["result"]["id"]
             == plan["id"]
         )
+        guest = dict(desk, sender="family")
+        assert call(**guest, tool="strategy_query")["result"][0]["id"] == sid
+        assert call(**dict(guest, op="call"), tool="account_query", args={})["result"]
+        outside = dict(guest, session="agent:instruction:main")
+        assert call(**outside, tool="strategy_query")["result"]
+        assert call(**outside, tool="trade_record", fields={})["error"] == "forbidden"
+        assert call(**guest, tool="trade_record", fields={})["error"] == "forbidden"
+        assert call(**dict(dm, sender="family"), op="call", tool="account_query", args={})["result"]
+        assert call(**manager, read_only=True, tool="strategy_query", args={})["result"]
+        denied = call(**manager, read_only=True, tool="instruction_submit", args={})
+        assert denied["error"] == "forbidden" and "归属人" in denied["message"]
+        assert "instruction_submit" not in call(**manager, read_only=True, tool="tools/list", args={})["result"]
         desk["invocation"] = "stop"
         import json
 

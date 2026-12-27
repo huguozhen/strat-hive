@@ -18,8 +18,12 @@ def test_human_watch_permissions_timing_idempotency_and_revisions(ledger):
     start = clock.time + timedelta(hours=1)
     end = start + timedelta(minutes=20)
     args = dict(strategy_id=sid, start=start.isoformat(), end=end.isoformat(), reason="开盘后调整", request_id="req")
-    late = dict(args, start=(start - timedelta(seconds=1)).isoformat())
-    assert code(lambda: manager.call("trader_watch_request", late)) == "invalid_input"
+    immediate = dict(args, start=clock.at, request_id="now")
+    current = manager.call("trader_watch_request", immediate)
+    assert current["status"] == "pending"
+    assert assistant.call("trader_watch_decide", dict(strategy_id=sid, watch_id=current["watch_id"],
+                          decision="confirm", request_id="accept-now"))["status"] == "confirmed"
+    assert code(lambda: manager.call("trader_watch_request", dict(args, end=clock.at))) == "invalid_input"
     pending = manager.call("trader_watch_request", args)
     assert pending == manager.call("trader_watch_request", args)
     assert not pending["exceeds_suggested_duration"] and pending["status"] == "pending"

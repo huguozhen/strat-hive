@@ -752,6 +752,22 @@ def test_open_groups_cannot_override_owner_only_sender(host):
         p.prepare(cfg)
 
 
+def test_later_diagnostic_failure_preserves_session_until_retired(host, ledger):
+    sid = ledger.create_strategy("existing")["id"]
+    assert host.register(sid, "managed", chat="oc_existing")["step"] == "ready"
+    route = host.route(sid)
+    item = host.registry.get(sid)
+    item.welcome = "sent"
+    item.step = "session"
+    item.error = "unavailable"
+    host.registry.save(item)
+    assert host.route(sid) == route
+    item.step = "dismissed"
+    host.registry.save(item)
+    with pytest.raises(LedgerError):
+        host.route(sid)
+
+
 def test_family_group_members_do_not_gate_sync_or_delivery(host, ledger, monkeypatch):
     from strathive.coordination.supervision import follow_up
 

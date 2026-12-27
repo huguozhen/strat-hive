@@ -109,7 +109,7 @@ def test_reject_stale_balance_method_and_old_role(workspace, ledger):
     assert w.query(intent_id=1)["activities"][0]["rules"]["max_position_weight"] == "0.10"
     for tool in ("trade_record", "instruction_submit", "owner_confirm", "strategy_activity_add", "review_save"):
         assert code(lambda: w.assistant(tool, {})) == "forbidden"
-    assert code(lambda: w.assistant("advisory_query", {"strategy_id": 999})) == "forbidden"
+    assert code(lambda: w.assistant("advisory_query", {"strategy_id": 999})) == "not_found"
     with ledger.store.transaction(write=True) as tx:
         ownership.assign(tx, w.sid, ledger.now(), "main", w.name, False)
     assert code(w.query) == "forbidden"
@@ -164,7 +164,7 @@ def test_direct_fills_recap_review_correction(workspace, ledger):
     assert execution["trade_ids"] == [a["id"], b["id"]]
     first = w.assistant("advisory_review_save", params)
     assert first["snapshot"]["advisory"]["totals"] == stats["totals"]
-    assert "ledger_trust" not in first["snapshot"]["performance"]
+    assert "ledger_trust" in first["snapshot"]["performance"]
     assert w.assistant("advisory_review_save", params) == first
     retry = w.assistant("advisory_review_save", dict(params, request_id="duplicate"))
     assert retry["already_saved"] and retry["id"] == first["id"]
@@ -218,14 +218,15 @@ def test_retroactive_explanation_is_not_prior_evidence(workspace):
     assert fill["decision_after_trade"] and not fill["prior_check"] and not fill["prior_decision"]
 
 
-def test_unassigned_user_can_use_butler_to_prepare_a_check(workspace, ledger):
+@pytest.mark.parametrize("assigned", [True, False])
+def test_user_can_use_butler_to_prepare_a_check(workspace, ledger, assigned):
     w = workspace
     manager = Business(ledger, agent(*ROLES["assistant"], all_objects=True, name="main"), KEY)
     args = dict(strategy_id=w.sid, price="10", side="buy", security="SH.600000",
                 quantity=100, request_id="d", offline=True)
-    assert code(lambda: manager.call("advisory_check", args)) == "forbidden"
-    with ledger.store.transaction(write=True) as tx:
-        ownership.assign(tx, w.sid, ledger.now(), "main", w.name, False)
+    if not assigned:
+        with ledger.store.transaction(write=True) as tx:
+            ownership.assign(tx, w.sid, ledger.now(), "main", w.name, False)
     proposal = manager.call("advisory_check", args)
     assert proposal["revision"] == 1 and proposal["source"] == "main"
     assert not ledger.instructions()

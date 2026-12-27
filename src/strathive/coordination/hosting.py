@@ -57,6 +57,15 @@ class Assignment:
     dismissed_at: int = 0
     previous: list[dict] = field(default_factory=list)
 
+    @property
+    def connected(self):
+        """A later diagnostic failure does not retire an established binding."""
+        established = self.step == "ready" or (
+            self.issued and self.welcome in {"existing", "sent"} and
+            self.step in {"read", "workspace", "route", "session", "gateway", "cleanup"})
+        return (self.mode == "managed" and self.chat and self.status != "closed" and established
+                and (self.role != "advisor" or self.active))
+
     @classmethod
     def load(cls, state):
         # 0.5.0 and 0.5.1 also stored check/report schedules; managers now arrange their own.
@@ -332,7 +341,7 @@ class Coordinator:
 
     def route(self, sid):
         item = self.registry.get(sid)
-        require(item and item.mode == "managed" and item.step == "ready", "no managed session available")
+        require(item and item.connected, "没有可用的托管会话，请让管家核对任职和群绑定。")
         identity = self.call("strategy_query", {"strategy_id": sid})["identity"]
         require(identity["status"] != "closed", "strategy closed")
         agent = self.registry.name(sid, item)

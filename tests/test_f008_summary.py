@@ -57,9 +57,10 @@ def test_short_view_skips_archival_work_and_separates_data_gaps(weekly, ledger, 
         assert "private" not in str(brief)
         safe = public("performance_period", dict(strategy_id=sid, view="summary", **scope))
         assert safe["assets"] == brief["assets"]
-        assert not {"research", "execution", "outstanding", "benchmark"} & safe.keys()
-        for name in ("execution", "materials", "methods"):
-            assert code(lambda: public("performance_period", dict(strategy_id=sid, view=name, **scope))) == "forbidden"
+        assert safe == brief
+    for name in ("execution", "materials", "methods"):
+        assert public("performance_period", dict(strategy_id=sid, view=name, **scope)) == run(
+            "performance_period", view=name, **scope)
     assert not run("review_query", review_id=saved["id"])["stale"]
 
 
@@ -93,7 +94,7 @@ def test_four_strategies_summary_and_exclusions(weekly, ledger, monkeypatch):
     for original, short in zip(full["included"], brief["included"]):
         assert all(short[k] == original[k] for k in ("strategy_id", "profit", "return_rate", "drawdown"))
         assert not {"assessment", "attribution"} & short.keys()
-    assert code(lambda: client(ledger, sid)("performance_compare", dict(**args, view="summary"))) == "forbidden"
+    assert client(ledger, sid)("performance_compare", dict(**args, view="summary")) == brief
     run("issue_record", occurred_at=D2+"T11:00:00", source="broker", kind="other", reference="check",
         evidence="receipt", reason="late", request_id="issue")
     result = compare(view="summary")

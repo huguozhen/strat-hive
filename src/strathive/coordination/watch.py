@@ -29,8 +29,7 @@ PURPOSES = {
     "paused": {"risk", "review"},
     "liquidating": {"risk", "review", "exit"},
 }
-READ = (access.GRANTS["market_read"] | access.GRANTS["strategy_read"] |
-        {"market_watch_status"}) - {"history_export", "history_export_status"}
+READ = access.READ_TOOLS
 
 
 def _time(value):
@@ -98,9 +97,7 @@ class Watch:
 
     def _binding(self, sid):
         item = self.host.registry.get(sid)
-        require(item and item.mode == "managed" and item.step == "ready" and item.status != "closed"
-                and (item.role != "advisor" or item.active)
-                and item.chat and item.chat != self.platform.cfg["desk"], "active assignment required", "forbidden")
+        require(item and item.connected and item.chat != self.platform.cfg["desk"], "active assignment required", "forbidden")
         agent = self.host.registry.name(sid, item)
         token = token_for(access.load(), self.platform.token_file(agent), agent, sid, item.role)
         # Never persist a token, even the restricted one. This fingerprint changes
@@ -116,7 +113,7 @@ class Watch:
         else:
             require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,119}", name), "invalid data product")
             path = "/data/v1/" + name
-        # The original single-strategy grant is still checked by Remote. No caller
+        # Remote authenticates the original caller. No caller
         # supplied URL, headers, file name or privilege-bearing HTTP methods.
         result = httpx.post(remote_url(self.platform.cfg["mcp"]) + path, json=args,
                             headers={"Authorization": "Bearer " + token},

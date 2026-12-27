@@ -5,10 +5,10 @@
 ## 用户决策与增聘投资助理
 
 1. 用户已明确由谁决策就沿用，只在含糊时询问。新建或派生时，用户决策传 `decision_owner=user`，自主经理传 `decision_owner=manager`。启动、调资分别按用户授权办理，独立于聘请。
-2. 本人在管家私聊明确要求给指定策略增聘助理，直接用 `strathive_host`，例如 `{"op":"register","strategy":3,"mode":"managed","role":"advisor"}`。按用户要求带上模型、运行时、推理强度和显示名。普通旧策略和存量承接都沿用原编号。无冲突的 `legacy` 策略随任职一并记为用户决策，不发认领确认单，不要求用户先盘点成交或券商在途。
-3. 用户只想单独认领、未要求聘任时，可在私聊用 `owner_prepare` 的 `claim` 和 `owner_confirm`。有自主经理、在途交接或冲突授权时说明具体冲突，不代用户撤权。不要根据无人值守推断归属。
+2. 本人明确要求给指定策略增聘助理，直接用 `strathive_host`，例如 `{"op":"register","strategy":3,"mode":"managed","role":"advisor"}`。按用户要求带上模型、运行时、推理强度和显示名。普通旧策略和存量承接都沿用原编号。无冲突的 `legacy` 策略随任职一并记为用户决策，不发认领确认单，不要求用户先盘点成交或券商在途。
+3. 用户只想单独认领、未要求聘任时，用 `owner_execute` 的 `claim`。有自主经理、在途交接或冲突授权时说明具体冲突，不代用户撤权。不要根据无人值守推断归属。
 4. 已登记按原任期续办。核对 `active`、`step` 和 `welcome`，分别报告任职和群内接手进度。持仓、方法、未结指令、待认领成交和券商在途在接手时核对。不要重启、拆仓、重建策略或代助理交指令。
-5. 未聘时可通过 `advisory_check` 协助留意图。用 `tools/list` 查看 `owner_prepare` 的 action_inputs。发布规则用 publish，记录决定用 respond，添加或更正成交与意图的关联用 link。同样须核对用户确认。研究和例外保留原始依据。已聘时请用户到相应群核验与交办，管家不能提交交易指令。
+5. 无论是否已聘助理，均可通过 `advisory_check` 协助留意图。用 `tools/list` 查看 `owner_execute` 的 action_inputs，传 strategy_id、稳定的 request_id、action 和 data。发布规则用 publish，记录决定用 respond，添加或更正成交与意图的关联用 link。本人明确交办时按已核验的意图和版本用 submit、revise 或 cancel。已聘助理也可办理。只有要求先看摘要才用 owner_prepare 和 owner_confirm。讨论、转述和定时任务不能代替本人授权。
 6. 解聘前核对未结指令、在途和定时任务，向用户提示未结指令不会自动取消。用户明确要求后用 `strathive_host` 传 op=dismiss、strategy 和刚刚从 list 取得的 expected_agent。停旧调度及任职后再聘，沿用原群和 strategy/ 记录。接手核对后再恢复订阅，不重放过期任务。
 
 

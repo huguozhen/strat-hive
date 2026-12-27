@@ -17,10 +17,12 @@
 
 ## Agent 授权
 
+家庭局域网内，持有效账本业务凭证的用户和 Agent 可查询全部账户、持仓、成交、策略研究和复盘，包括已签发给外部经理的凭证。策略编号和账户范围约束写入。纯行情、运维和内部签名凭证不会因此取得账本读取能力。
+
 `strathive remote agent grants` 列出授权组、包含的工具和角色预设。默认管家兼运维，安装两套 Skill，业务凭证和运维授权分别管理。分离时撤销管家的运维工具和访问路径。
 - 管家用 `--role assistant --all-objects` 管理账户和策略生命周期。
 - 指令中台用 `--role instruction --all-objects` 处理回单和用户答复。
-- 投资经理用 `--role strategy --strategy ID`，一份凭证只授一条策略。外部平台同样适用。
+- 投资经理用 `--role strategy --strategy ID`，一份凭证只允许写一条策略。外部平台同样适用。
 - 旧 steward 和 strategy_record 凭证退役。切换时核对订阅游标、未结指令和旧任务，撤销旧权限再启用新入口。行情脚本可用单项授权。
 
 - **签发**：`remote agent grant NAME (--role ROLE | --grant …) [--account ID] [--strategy ID] --token-file PATH`。令牌只写入这个文件（权限 600），不在终端显示，也不要读出或复述到对话里。文件已存在时拒绝覆盖。同机的策略 Agent 可以直接从文件读取令牌，跨机时请用户自己把文件内容转交给策略机。
@@ -60,7 +62,7 @@
 | 现象 | 检查 |
 | --- | --- |
 | 策略 Agent 收到 401 | 令牌已撤销、已换发，或配置有误。用 `agent list` 核对后，按需 `--rotate` |
-| 策略 Agent 收到 `forbidden` | 授权组或对象范围不足。确认用户的意图后，用 `grant` 调整 |
+| 策略 Agent 收到 `forbidden` | 告知操作人具体工具和原因。核对实际任职、凭证及写入对象，查询无需扩大写入范围 |
 | 连接被拒绝或 403 | 用 `remote status` 核对监听地址，并检查 `--allow-network`、`--allow-host` 与客户端使用的地址 |
 | 行情工具报 `source_unavailable` | 用 `data status` 查看来源配置，用 `remote status` 查看 `market.sources` 中会话的运行状态和重启次数；凭据问题通过 `setup` 处理，不要在对话中索取密码 |
 | `db init` 返回 `service_running` | 先 `remote service disable`，或停止手动启动的 `serve` |

@@ -65,6 +65,7 @@ def every_http_tool(clock, account, strategy):
                               "items": [{"security": "159915", "kinds": ["snapshot", "1m"]}]}),
         ("market_watch_status", {}),
         ("strategy_query", {"strategy_id": strategy}),
+        ("daily_report", {"day": clock.at[:10], "offline": True}),
         ("trade_query", {"strategy_id": strategy}),
         ("instruction_query", {"strategy_id": strategy}),
         ("valuation_query", {"strategy_id": strategy, "offline": True}),
@@ -154,7 +155,7 @@ def test_http_serves_reads_and_strategy_decisions_and_keeps_mcp_defences(service
     token = access.grant(access.load(), "writer", ["strategy_read", "strategy_manage"], strategies=[strategy])
     auth = {"Authorization": f"Bearer {token}"}
     catalog = httpx.get(f"{base}/api/v2/tools", headers=auth).json()["tools"]
-    assert {t["name"] for t in catalog} == access.GRANTS["strategy_read"]
+    assert {t["name"] for t in catalog} == access.READ_TOOLS
     assert all(t["input_schema"]["type"] == "object" and t["description"] for t in catalog)
 
     write = httpx.post(f"{base}/api/v2/tools/strategy_activity_add", headers=auth,
@@ -163,9 +164,8 @@ def test_http_serves_reads_and_strategy_decisions_and_keeps_mcp_defences(service
     activities = httpx.post(f"{base}/api/v2/tools/strategy_query", headers=auth,
                             json={"strategy_id": strategy, "view": "activities"}).json()["result"]
     assert not any(a.get("summary") == "s" for a in activities)  # the refused write left nothing
-    denied = httpx.post(f"{base}/api/v2/tools/account_query", headers=auth, json={})
-    assert denied.status_code == 403 and denied.json()["error"] == {
-        "code": "forbidden", "message": denied.json()["error"]["message"], "retryable": False}
+    shared = httpx.post(f"{base}/api/v2/tools/account_query", headers=auth, json={})
+    assert shared.status_code == 200 and shared.json()["result"][0]["id"] == account
     typo = httpx.post(f"{base}/api/v2/tools/strategy_query", headers=auth, json={"run": strategy})
     assert typo.status_code == 400 and "run" in typo.json()["error"]["message"]
     assert httpx.post(f"{base}/api/v2/tools/strategy_query", headers=auth, content=b"[1]").status_code == 400
@@ -181,7 +181,7 @@ def test_http_serves_reads_and_strategy_decisions_and_keeps_mcp_defences(service
     # A strategy script proposes, revises and withdraws instructions over HTTP; recording fills stays MCP.
     script = {"Authorization": "Bearer " + access.grant(access.load(), "grid", ["strategy_read", "strategy_decide"], strategies=[strategy])}
     names = {t["name"] for t in httpx.get(f"{base}/api/v2/tools", headers=script).json()["tools"]}
-    assert names == access.GRANTS["strategy_read"] | access.GRANTS["strategy_decide"]
+    assert names == access.READ_TOOLS | access.GRANTS["strategy_decide"]
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00", "quantity_min": 10, "quantity_max": 20}
     cursor = httpx.post(f"{base}/api/v2/tools/event_feed", headers=script, json={}).json()["result"]["next_after"]
     plan = httpx.post(f"{base}/api/v2/tools/instruction_submit", headers=script,

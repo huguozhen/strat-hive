@@ -84,7 +84,7 @@ strathive remote service enable
 strathive remote service status
 ```
 
-`remote serve` 和 `remote service register` 默认启用 `--performance-stage archive`。该阶段留存日档，暂不生成和投递新版期间报告。切换顺序与原有订阅恢复见[升级说明](upgrade.md#单策略账本升级从格式-10001001-升至-1002)。用 `strathive remote status` 核实实际阶段。
+`remote serve` 和 `remote service register` 默认启用 `--performance-stage archive`。该阶段留存日档，可比较和保存期间报告，默认不投递。切换顺序与原有订阅恢复见[升级说明](upgrade.md#单策略账本升级从格式-10001001-升至-1002)。用 `strathive remote status` 核实实际阶段。
 
 没有图形登录的服务机需要 `loginctl enable-linger "$USER"`，用户服务才能开机运行。命令提示需要授权时，请用户执行。
 
@@ -209,9 +209,11 @@ strathive-bridge check --config "$D/config.json"
 
 核对 `mcp.owner`。若已有授权但文件缺失，先核查原路径和备份，不能靠重复签发或擅自轮换解决。启用前确认主机使用单一受信任的操作系统账号，工作目录校验不能隔离同账号下的不可信程序。
 
-**飞书消息核验。** 在专用测试环境验证机器人能向用户私聊和策略群发文字，按消息 ID 回读原文。启用插件的 `message_received` 钩子，确认时优先传用户回复的消息 ID。Bridge 可从本会话的入站记录唯一定位确认回复。两者都缺少时才依赖近期消息列表权限。带更新标记的消息须与首次入站的正文摘要、时间和引用一致，Bridge 重启后缺证据时请用户重新发送。核对返回的会话、消息 ID、用户 open_id、时间、文本和引用关系。消息读取失败时保留待确认状态，不得改为接受模型声明或跨群转发。投资助理群默认需要 @，免 @ 另核实接收群内全部消息权限。纯盯盘直发只使用本策略群的既有发送权限，不发加急。
+**本人办理。** 本人明确要求办理且条件齐全时，管家或本策略助理通过 `owner_execute` 一次办理。身份来自平台，讨论、转述、定时任务和盯盘信号不能代替本人授权。用户希望先审阅才发确认单。
 
-**增聘。** 新建用户决策策略传 `decision_owner=user`。用户在管家私聊明确指定原策略增聘时，直接用 `strathive_host register`，传 `role=advisor`、`mode=managed`。无冲突的 `legacy` 策略随任职在同一事务中记录用户决策归属，单独认领才用 `claim`。其他经理及凭证冲突单独交接。持仓和在途在接手时核对，不重启、不重置业绩或方法。
+**可选确认单的飞书消息核验。** 在专用测试环境验证机器人能向用户私聊和策略群发文字，按消息 ID 回读原文。启用插件的 `message_received` 钩子，确认时优先传用户回复的消息 ID。Bridge 可从本会话的入站记录唯一定位确认回复。两者都缺少时才依赖近期消息列表权限。带更新标记的消息须与首次入站的正文摘要、时间和引用一致，Bridge 重启后缺证据时请用户重新发送。核对返回的会话、消息 ID、用户 open_id、时间、文本和引用关系。消息读取失败时保留待确认状态，不得改为接受模型声明或跨群转发。投资助理群默认需要 @，免 @ 另核实接收群内全部消息权限。纯盯盘直发只使用本策略群的既有发送权限，不发加急。
+
+**增聘。** 新建用户决策策略传 `decision_owner=user`。本人明确指定原策略增聘时，直接用 `strathive_host register`，传 `role=advisor`、`mode=managed`。无冲突的 `legacy` 策略随任职在同一事务中记录用户决策归属，单独认领才用 `claim`。其他经理及凭证冲突单独交接。持仓和在途在接手时核对，不重启、不重置业绩或方法。
 
 服务运行时由管家执行 `strathive_host`，传 `{"op":"register","strategy":5,"role":"advisor","mode":"managed"}`。离线维护期间可在 Bridge 停止、Remote 和 Gateway 正常时用以下命令。命令会登记并配置真实群，只按已授权策略执行。
 

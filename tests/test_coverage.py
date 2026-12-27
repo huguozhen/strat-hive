@@ -57,7 +57,7 @@ def test_mcp_catalog_has_no_management_actions():
     assert not {c.replace(" ", "_") for c in MANAGEMENT - set(DIAGNOSTICS)} & access.TOOLS
 
 
-def test_run_agents_see_their_supervision_without_account_reconciliation(ledger):
+def test_business_readers_see_the_same_reconciliation_facts(ledger):
     clock, account, strategy = setup_strategy(ledger)
     ledger.receive_trade_fact(account, {"security": "159915", "side": "buy", "count": 1, "price": "4",
                                         "effective_at": clock.advance()}, source="broker", reason="待归属")
@@ -66,9 +66,9 @@ def test_run_agents_see_their_supervision_without_account_reconciliation(ledger)
     owner = Business(ledger, agent("strategy_read", accounts=[account]), KEY)
     status = own.call("strategy_query", {"strategy_id": strategy, "view": "monitoring", "offline": True})
     full = owner.call("strategy_query", {"strategy_id": strategy, "view": "monitoring", "offline": True})
-    assert "ledger_trust" not in status and full["ledger_trust"]["pending_facts"]
-    assert any("fact_id" in i for i in full["issues"]) and not any("fact_id" in i for i in status["issues"])
-    assert "ledger_trust" not in own.call("strategy_query", {"strategy_id": strategy})["monitoring"]
+    assert status == full and full["ledger_trust"]["pending_facts"]
+    assert any("fact_id" in i for i in full["issues"])
+    assert "ledger_trust" in own.call("strategy_query", {"strategy_id": strategy})["monitoring"]
     assert code(lambda: own.call("strategy_query", {"strategy_id": strategy, "offline": True})) == "invalid_input"
 
 
