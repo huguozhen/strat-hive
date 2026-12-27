@@ -165,9 +165,9 @@ def install(root, output):
     def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
               grants: list[str] = typer.Option([], "--grant", help="授权组，可重复。"),
               role: list[str] = typer.Option([], "--role", help="可选的角色预设有 assistant（管家）、instruction（指令中台）、strategy（单策略投资经理）和 advisor（用户决策策略的投资助理）。"),
-              account: list[int] = typer.Option([], "--account", help="可访问的账户 ID，可重复。"),
-              strategy: list[int] = typer.Option([], "--strategy", help="可访问的策略 ID，可重复。"),
-              all_objects: bool = typer.Option(False, help="授权本部署全部账户和策略。"),
+              account: list[int] = typer.Option([], "--account", help="写入范围内的账户 ID，可重复。"),
+              strategy: list[int] = typer.Option([], "--strategy", help="策略 ID，可重复。经理和助理仅读写任职策略。"),
+              all_objects: bool = typer.Option(False, help="写入范围覆盖本部署全部账户和策略。"),
               rotate: bool = typer.Option(False, help="签发新令牌，旧令牌立即失效。"),
               token_file: Path | None = typer.Option(None, help="写入新令牌的文件，权限 600。")):
         from strathive.remote import access
@@ -204,9 +204,9 @@ def install(root, output):
 
     @agent.command("grants", help="列出授权组及其包含的业务工具。")
     def grants_help():
-        from strathive.remote.access import GRANTS, ROLES
+        from strathive.remote.access import GRANTS, ROLES, READ_TOOLS
 
-        output({"grants": {name: sorted(tools) for name, tools in GRANTS.items()},
+        output({"shared_reads": sorted(READ_TOOLS), "grants": {name: sorted(tools) for name, tools in GRANTS.items()},
                 "roles": {name: list(grants) for name, grants in ROLES.items()}})
 
 

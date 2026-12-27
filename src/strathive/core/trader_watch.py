@@ -20,7 +20,7 @@ def query(tx, sid, watch_id, now):
     decision = next((row for row in tx.find("strategy_activity", strategy_id=sid, kind="watch_decision")
                      if row["evidence"]["watch_id"] == watch_id), None)
     status = decision["evidence"]["status"] if decision else "pending"
-    if now >= window["end"] or (status == "pending" and now >= window["start"]):
+    if now >= window["end"]:
         status = "expired"
     return dict(strategy_id=sid, watch_id=watch_id, reason=request[0]["summary"], status=status,
                 requested_at=request[0]["received_at"], decided_at=decision["received_at"] if decision else None, **window)
@@ -29,8 +29,7 @@ def query(tx, sid, watch_id, now):
 def request(tx, sid, now, source, start, end, reason):
     start, end = timestamp(start), timestamp(end)
     require(start < end and reason.strip(), "watch requires a time window and a reason")
-    require(datetime.fromisoformat(start) - datetime.fromisoformat(now) >= timedelta(hours=1),
-            "request watch at least one hour in advance")
+    require(now < end, "盯盘时段已经结束，请核对结束时间。")
     long = datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(minutes=20)
     row = _record(tx, sid, now, source, "watch_request", reason,
                   dict(start=start, end=end, exceeds_suggested_duration=long))

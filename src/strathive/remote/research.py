@@ -1,4 +1,4 @@
-"""Strategy-only research. Account scope and execution grants do not grant research access."""
+"""Household research queries and mandate-scoped writes."""
 from strathive.core import ownership, research, research_history
 from strathive.core.rules import LedgerError, require
 
@@ -10,7 +10,7 @@ from .schemas import Time
 def can_research(principal, strategy_id):
     return "strategy_read" in principal.grants and (
         strategy_id in principal.strategies or
-        (principal.all_objects and "strategy_manage" in principal.grants))
+        principal.all_objects)
 
 
 class ResearchTools:

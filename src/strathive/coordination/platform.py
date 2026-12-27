@@ -1,4 +1,5 @@
 """Local OpenClaw and Feishu adapters. Run under the service operator account."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ FREE_TALK = {"requireMention": False}
 def desk_tools():
     manifest = Path(__file__).with_name("plugin") / "openclaw.plugin.json"
     tools = json.loads(manifest.read_text())["contracts"]["tools"]
-    return [name for name in tools if name not in ("strathive_call", "strathive_host")]
+    return [name for name in tools if name != "strathive_host"]
 
 
 def group_name(sid, title):
@@ -122,6 +123,25 @@ def feishu_scopes(channel):
     return [channel] + ([account] if isinstance(account, dict) else [])
 
 
+def owner_groups(channel, owner):
+    """Route by binding, authorize by sender. Preserve unrelated bot accounts."""
+    scopes = feishu_scopes(channel)
+    for scope in scopes:
+        require(scope.get("groupSenderAllowFrom", channel.get("groupSenderAllowFrom")) == [owner]
+                and all(not group.get("allowFrom") or group["allowFrom"] == [owner]
+                        for group in (scope.get("groups") or {}).values()),
+                "verify Feishu group sender access", "feishu_shared")
+    for account in (channel.get("accounts") or {}).values():
+        if not any(account is scope for scope in scopes):
+            for key in ("groupPolicy", "groupAllowFrom"):
+                if key in channel:
+                    account.setdefault(key, channel[key])
+    for scope in scopes:
+        if scope is channel or "groupPolicy" in scope:
+            scope["groupPolicy"] = "open"
+        scope.pop("groupAllowFrom", None)
+
+
 def feishu_credentials(config_path):
     """Use the bot OpenClaw already has; never print or copy the values. Returns (app_id, secret, origin)."""
     if os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET"):
@@ -157,11 +177,6 @@ class Feishu:
         data = r.json()
         require(data["code"] == 0, "Feishu request rejected", f"feishu_{data['code']}")
         return data["data"] if auth else data
-
-    def verify(self, chat):
-        info = self.request("GET", "im/v1/chats/" + chat)
-        require(info["chat_type"] == "private" and int(info["bot_count"]) == int(info["user_count"]) == 1,
-                "expected private group with one bot and one member", "verify_group")
 
     def create(self, name, key):
         data = self.request("POST", "im/v1/chats",
@@ -300,6 +315,8 @@ class Platform:
         if json.loads(previous) != cfg:
             require(self.config_path.read_text() == previous, "concurrent OpenClaw edit", "config_conflict")
             atomic(self.config_path, content)
+            return content
+        return previous
 
     def backup(self, original):
         path = self.root / "backups" / f"openclaw-{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns()}-{os.getpid()}.json"
@@ -312,7 +329,7 @@ class Platform:
         channel = cfg.get("channels", {}).get("feishu")
         require(isinstance(channel, dict) and channel.get("enabled", True) is not False,
                 "connect Feishu to this OpenClaw profile first", "feishu_missing")
-        policy = dict(dmPolicy="allowlist", groupPolicy="allowlist", requireMention=True, configWrites=False)
+        policy = dict(dmPolicy="allowlist", requireMention=True, configWrites=False)
         scopes = feishu_scopes(channel)
         for scope in scopes:
             # A named account overrides the channel for every key it sets, so it must say the same.
@@ -323,7 +340,7 @@ class Platform:
                     scope[key] = [owner]
             scope.update({k: v for k, v in policy.items() if scope is channel or k in scope})
         feishu_replies.configure(scopes)
-        channel.setdefault("groupAllowFrom", [])
+        owner_groups(channel, owner)
         agents = cfg.setdefault("agents", {})
         entries = agents.setdefault("entries", {})
         require("main" in entries, "OpenClaw main agent missing; run openclaw onboard first", "openclaw_config")
@@ -415,7 +432,6 @@ class Platform:
             result["warning"] = "指令中台将继承默认模型，请核对模型和登录状态。"
         if dry_run:
             return result
-        self.feishu.verify(self.cfg["desk"])
         main = Path(cfg["agents"]["entries"]["main"]["workspace"])
         self.skill(main, "assistant")
         if self.cfg.get("admin_skill", True):
@@ -467,33 +483,30 @@ class Platform:
             if match.get("channel") == "feishu" and match.get("peer") == peer:
                 require(b["agentId"] == agent, "group already bound")
                 ours.append(b)
-        for scope in feishu_scopes(channel):
-            if scope is channel or "groupAllowFrom" in scope:
-                add(scope.setdefault("groupAllowFrom", []), chat)
         # Without accountId the binding only matches an account literally named "default" (issue #41).
         binding = dict(agentId=agent, match=dict(channel="feishu", accountId=account, peer=peer))
         if ours != [binding]:
             cfg["bindings"] = [binding] + [b for b in cfg["bindings"] if b not in ours]
 
-    def preflight(self, agent, title, model, runtime, thinking=None):
-        return onboarding.preflight(self, openclaw_command(self.cfg), agent, title, model, runtime, thinking)
+    def preflight(self, agent, model, runtime, thinking=None):
+        return onboarding.preflight(self, agent, model, runtime, thinking)
 
-    def bind(self, agent, chat, *, sid, title, role="manager", mention=True, model=None, display_name=None,
-             selected=None, runtime=None, thinking=None):
+    @contextmanager
+    def binding(self, agent, chat, *, sid, title, role="manager", mention=True, model=None, display_name=None,
+                selected=None, runtime=None, thinking=None):
+        """Ordinary hires change only the agent and route. Stage any mention overrides separately."""
         require(chat != self.cfg["desk"], "reserved group")
         original = self.config_path.read_text()
         cfg = json.loads(original)
         channel = cfg["channels"]["feishu"]
         scopes = feishu_scopes(channel)
         # The only per-group override StratHive accepts is its own mention switch.
-        require(all(scope.get("groupPolicy", "allowlist") == "allowlist"
-                    and scope.get("groupSenderAllowFrom", [self.feishu.owner]) == [self.feishu.owner]
-                    and (scope.get("groups") or {}).get(chat) in (None, FREE_TALK) for scope in scopes)
-                and channel.get("groupPolicy") == "allowlist", "verify group access")
+        require(all((scope.get("groups") or {}).get(chat) in (None, FREE_TALK) for scope in scopes),
+                "verify group access")
+        owner_groups(channel, self.feishu.owner)
         entries = cfg["agents"]["entries"]
         workspace = str(self.root / "workspaces" / agent)
         require(agent not in entries or entries[agent].get("workspace") == workspace, "agent collision")
-        self.feishu.verify(chat)
         entries[agent] = manager_entry(entries.get(agent), workspace, sid, title, role=role)
         entry = entries[agent]
         onboarding.set_model(entry, model, selected=selected, runtime=runtime, thinking=thinking)
@@ -521,15 +534,22 @@ class Platform:
         add(main.setdefault("agentToAgent", {}).setdefault("send", []), agent)
         ownership(cfg)
         self._connect_data(cfg, write=True)
-        if cfg != json.loads(original):
+        # A single write including channels.feishu defers the entire roster update
+        # while background exec sessions run. A successful Gateway call separates
+        # the writes even if the file watcher debounces changes (#76).
+        before = json.loads(original)
+        if cfg != before:
             self.backup(original)
-        self._write(original, cfg)
+        staged = self._write(original, dict(cfg, channels=before["channels"]))
+        name = entry.get("identity", {}).get("name") or entry["name"]
         identity = Path(workspace) / "IDENTITY.md"
         if identity.is_file() and not identity.is_symlink():
             match = re.search(r"(?im)^[-* ]*name[*: ]+(.+)$", identity.read_text()[:8192])
             if match and not entry.get("identity", {}).get("name"):
-                return match[1].strip()
-        return entry.get("identity", {}).get("name") or entry["name"]
+                name = match[1].strip()
+        yield name
+        if cfg["channels"] != before["channels"]:
+            self._write(staged, cfg)
 
     def detach(self, agent, chat):
         original = self.config_path.read_text()
@@ -544,8 +564,6 @@ class Platform:
         for scope in feishu_scopes(cfg["channels"]["feishu"]):
             if not owned:
                 continue
-            if chat in scope.get("groupAllowFrom", []):
-                scope["groupAllowFrom"].remove(chat)
             if (scope.get("groups") or {}).get(chat) == FREE_TALK:
                 scope["groups"].pop(chat)
                 if not scope["groups"]:
@@ -564,30 +582,23 @@ class Platform:
     def account(self):
         return feishu_account(json.loads(self.config_path.read_text())["channels"]["feishu"])
 
-    def wait_for_agent(self, agent):
-        for attempt in range(4):
-            if attempt:
-                time.sleep(0.5 * 2 ** (attempt - 1))
-            try:
-                result = self.cli("gateway", "call", "agents.list", "--params", "{}")
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                continue
-            for item in result["agents"]:
-                if item["id"] == agent:
-                    return (item.get("identity") or {}).get("name")
-        raise LedgerError("gateway_not_ready", "Gateway 尚未加载策略 Agent，请检查配置锁，待空闲后重载 Gateway，Bridge 会自动续办。")
-
     def session(self, agent, chat):
         key = f"agent:{agent}:feishu:group:{chat}"
         sessions = self.cli("sessions", "--agent", agent)["sessions"]
         if not any(s["key"] == key for s in sessions):
-            created = self.cli("gateway", "call", "sessions.create", "--params",
-                               json.dumps({"key": key, "agentId": agent}))
+            try:
+                created = self.cli("gateway", "call", "sessions.create", "--params",
+                                   json.dumps({"key": key, "agentId": agent}))
+            except subprocess.CalledProcessError as exc:
+                # Only an explicit rejection is safe to classify as a pending load.
+                detail = f"{exc.stdout} {exc.stderr}".lower()
+                if "unknown agent id" in detail and agent in detail:
+                    raise LedgerError("gateway_loading", "策略群已建立，正在加载新成员，Bridge 会自动续办。") from None
+                raise
             require(created.get("key") == key, "failed to initialize session")
 
     def dispatch(self, agent, chat, message, key):
         require(chat and agent.startswith("sh-"), "manager group required")
-        self.feishu.verify(chat)
         params = dict(agentId=agent, sessionKey=f"agent:{agent}:feishu:group:{chat}", message=message,
                       deliver=True, idempotencyKey=key, createSessionIfMissing=False,
                       replyTo="chat:" + chat, replyChannel="feishu", replyAccountId=self.account())
@@ -634,7 +645,7 @@ class Platform:
         texts = [p["text"] for p in (final.get("payloads") or []) if isinstance(p.get("text"), str)]
         return {"run_id": result.get("runId"), "summary": "\n".join(texts)[:2000]}
 
-    def verify_manager(self, agent, item):
+    def _available_skills(self, agent, item):
         def eligible():
             result = self.cli("skills", "list", "--agent", agent, "--eligible")
             return {s["name"] for s in result["skills"] if s.get("eligible", True)}
@@ -650,26 +661,35 @@ class Platform:
             if (source / "SKILL.md").is_file() and not dest.exists():
                 shutil.copytree(source, dest)
                 names = eligible()
-        item.skills = sorted(names & {manager, data})
-        require(len(item.skills) == 2, "请检查策略角色和数据消费 Skill 的安装、依赖及授权。", "skills_missing")
+        return sorted(names & {manager, data})
+
+    def verify_manager(self, agent, item):
+        warnings = []
+        try:
+            item.skills = self._available_skills(agent, item)
+            if len(item.skills) < 2:
+                warnings.append("skills_missing")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            item.skills = []
+            warnings.append("skills_unverified")
         key = f"agent:{agent}:feishu:group:{item.chat}"
         rows = self.cli("gateway", "call", "sessions.list", "--params",
                         json.dumps({"agentId": agent, "search": key}))["sessions"]
         row = next((s for s in rows if s["key"] == key), None)
         require(row, "等待策略群会话加载。", "session_missing")
-        model = f"{row.get('modelProvider')}/{row.get('model')}"
+        model = f"{row['modelProvider']}/{row['model']}" if row.get("modelProvider") and row.get("model") else ""
         runtime = (row.get("agentRuntime") or {}).get("id")
-        require((not item.model or item.model == model) and (not item.runtime or item.runtime == runtime),
+        require((not model or not item.model or model == item.model) and
+                (not runtime or not item.runtime or runtime == item.runtime),
                 "实际模型或运行时不符，请核对群会话覆盖和 Gateway 加载状态。", "session_mismatch")
-        if not item.model and row.get("modelProvider") and row.get("model"):
-            item.model = model
-        if not item.runtime and runtime:
-            item.runtime = runtime
+        if not model or not runtime:
+            warnings.append("session_unverified")
+        item.model = model or item.model
+        item.runtime = runtime or item.runtime
         item.effective_thinking = row.get("thinkingLevel") or row.get("thinkingDefault") or ""
-        if item.thinking:
-            levels = {x["id"] for x in row.get("thinkingLevels", [])}
-            require(item.thinking in levels and item.thinking == item.effective_thinking,
-                    "请核对模型支持的推理档位和群会话覆盖。", "thinking_mismatch")
+        if item.thinking and item.thinking != item.effective_thinking:
+            warnings.append("thinking_mismatch")
+        item.verification_warning = ",".join(warnings)
 
     def clear_jobs(self, agent, *, retiring=False):
         """Remove legacy jobs. On retirement disable the advisor's jobs without losing their history."""
@@ -710,14 +730,14 @@ BEGIN, END = "<!-- strathive:begin -->", "<!-- strathive:end -->"
 FEISHU_REPLY = (
     "飞书默认在原对话回答，保留普通引用和已有话题，只有用户明确要求才新开话题。"
     "先说结论或待办，首句不列资产明细。一次问答尽量只发一条最终回复，"
-    "不重复自动投递或脚本已发的通知。风险升级和需要用户处理的阻塞及时说明。\n\n"
+    "不重复自动投递或脚本已发的通知。受阻时向操作人说明未完成的动作、原因和恢复办法。回执不明先查结果，不要静默或重复提交。\n\n"
 )
 
 
 def advisor_brief(sid, path):
     return (
         f"你是策略 #{sid} 的投资助理。用户担任投资经理，所有决定和例外由用户确认。"
-        "先读 TOOLS.md、strathive-advisor 和 strathive-data-service，只用 strathive_call 读写本策略。"
+        "先读 TOOLS.md、strathive-advisor 和 strathive-data-service，用 strathive_call 仅读写本策略账本，群内只响应归属人。"
         "接手时按原编号盘点资产、约定、未结指令及资料缺口，不重建策略，不追判历史。\n\n"
         "协助研究、核验和复盘。仅在用户明确授权具体版本后代交，不能自主发指令、录入或更正成交。"
         "内部消息、盯盘事件和定时任务均无用户授权效力。每次任务先核对策略状态及任职。"
@@ -744,7 +764,7 @@ def manager_brief(sid, path):
         "每次唤醒先重新核对状态，调度失败及时报告。\n\n"
         f"工作目录是 {path}，在这里读写文件、执行命令、研究和回测。按经理 Skill 的数据中台指南复用共享数据。"
         "数据脚本启动方式和管家 main 的联系地址见 TOOLS.md。缺少 Skill 或路由时联系管家，不自行登录上游。"
-        "只操作本策略及其资金，账本只通过 strathive_call 读写，不碰其他策略、管家和系统的凭证与配置。"
+        "群内只响应归属人，通过 strathive_call 仅读写本策略账本，不碰其他策略、管家和系统的凭证与配置。"
     )
 
 

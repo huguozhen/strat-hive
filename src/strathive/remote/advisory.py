@@ -1,7 +1,7 @@
 """Role-scoped investment assistant tools. All user decisions enter via the user bridge."""
 from typing import Literal
 
-from strathive.core import advisory, ownership
+from strathive.core import advisory
 from strathive.core.advisory_review import review, save
 from strathive.core.rules import LedgerError, require, timestamp
 
@@ -31,11 +31,7 @@ class AdvisoryTools:
 
         def eligible(tx):
             self._research_scope(tx, strategy_id)
-            strategy = advisory.user_strategy(tx, strategy_id)
-            if "strategy_assist" not in self.principal.grants:
-                require(self.principal.all_objects and not ownership.incumbent(tx, strategy_id),
-                        "use the assigned advisor for this check", "forbidden")
-            return strategy
+            return advisory.user_strategy(tx, strategy_id)
 
         def prepare():
             # Read only this strategy's holdings. A missing/dropped quote must never turn

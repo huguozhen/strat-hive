@@ -218,14 +218,15 @@ def test_retroactive_explanation_is_not_prior_evidence(workspace):
     assert fill["decision_after_trade"] and not fill["prior_check"] and not fill["prior_decision"]
 
 
-def test_unassigned_user_can_use_butler_to_prepare_a_check(workspace, ledger):
+@pytest.mark.parametrize("assigned", [True, False])
+def test_user_can_use_butler_to_prepare_a_check(workspace, ledger, assigned):
     w = workspace
     manager = Business(ledger, agent(*ROLES["assistant"], all_objects=True, name="main"), KEY)
     args = dict(strategy_id=w.sid, price="10", side="buy", security="SH.600000",
                 quantity=100, request_id="d", offline=True)
-    assert code(lambda: manager.call("advisory_check", args)) == "forbidden"
-    with ledger.store.transaction(write=True) as tx:
-        ownership.assign(tx, w.sid, ledger.now(), "main", w.name, False)
+    if not assigned:
+        with ledger.store.transaction(write=True) as tx:
+            ownership.assign(tx, w.sid, ledger.now(), "main", w.name, False)
     proposal = manager.call("advisory_check", args)
     assert proposal["revision"] == 1 and proposal["source"] == "main"
     assert not ledger.instructions()

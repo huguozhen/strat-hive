@@ -40,7 +40,7 @@ def two_strategies(ledger):
     return clock, account, strategy, other
 
 
-def test_tools_and_objects_follow_the_grant(ledger):
+def test_strategy_reads_and_writes_stay_in_the_same_mandate(ledger):
     clock, account, strategy, other = two_strategies(ledger)
     scoped = Business(ledger, agent("strategy_read", "strategy_decide", strategies=[strategy]), KEY)
     assert [r["id"] for r in scoped.call("strategy_query", {})] == [strategy]
@@ -53,6 +53,9 @@ def test_tools_and_objects_follow_the_grant(ledger):
 
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00",
              "quantity_min": 10, "quantity_max": 20, "price_max": "4.00"}
+    assert code(lambda: scoped.call("instruction_submit", dict(strategy_id=other, security="159915", side="buy",
+                  terms=terms, request_id="foreign"))) == "forbidden"
+    assert not ledger.instructions()
     plan = scoped.call("instruction_submit", {"strategy_id": strategy, "security": "159915", "side": "buy",
                                               "terms": terms, "request_id": "plan-1"})
     reject = {"instruction_id": plan["id"], "action": "reject", "expected_revision": plan["revision"],

@@ -326,8 +326,8 @@ def test_correction_scope_captures_cycle_merge_and_binds_new_reports(tmp_path, m
     assert len(result["impact"]["reports"]) == 2
     audit_args = dict(trade_id=t2["id"], view="audit")
     history = desk("trade_query", audit_args)
-    assert "account_id" not in str(history) and "actor" not in str(history)
-    assert history[0]["previous"]["recorded_at"] == app.now()
+    assert "account_id" in str(history) and "actor" in str(history)
+    assert history[0]["previous"]["event_details"]["recorded_at"] == app.now()
     full = actor(app, "admin", "assistant", accounts=[aid])("trade_query", audit_args)
     assert full[0]["account_id"] == aid and full[0]["previous"]["event_details"]["actor"] == "user"
 

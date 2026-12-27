@@ -28,7 +28,7 @@ def weekly(ledger, monkeypatch):
                                    retrieved_at=clock.at, as_of=day+"T15:00:00+08:00") for s in symbols})
     monkeypatch.setattr(ledger.data, "close_prices", quote)
     def run(name, **args):
-        return calls(name, dict(strategy_id=sid, **args))
+        return calls(name, args if name == "performance_compare" else dict(strategy_id=sid, **args))
 
     def advance(instant):
         clock.time = datetime.fromisoformat(instant + "+08:00")
@@ -62,9 +62,9 @@ def test_three_days_corrections_privacy_and_fixed_report(weekly, ledger, monkeyp
     first = save(run, result, "save", content=content)
     assert save(run, result, "save", content=content) == first
     public = Business(ledger, agent("strategy_read", accounts=[aid]), KEY).call
-    assert "private conclusion" not in str(public("review_query", dict(strategy_id=sid, review_id=first["id"])))
-    assert "research" not in public("performance_period", dict(strategy_id=sid, start_date=D3, end_date=D3))
-    assert code(lambda: public("decision_query", dict(strategy_id=sid))) == "forbidden"
+    assert "private conclusion" in str(public("review_query", dict(strategy_id=sid, review_id=first["id"])))
+    assert "research" in public("performance_period", dict(strategy_id=sid, start_date=D3, end_date=D3))
+    assert public("decision_query", dict(strategy_id=sid))["strategy_id"] == sid
     advance("2026-11-05T09:45:00")
     ledger.add_activity(sid, "no_signal", source="manager", summary="unrelated")
     assert not run("review_query", review_id=first["id"])["stale"]
@@ -155,9 +155,10 @@ def test_comparison_respects_scope_and_exact_valuation_boundaries(weekly, ledger
     d = ledger.create_strategy("draft")["id"]
     public = Business(ledger, agent("strategy_read", accounts=[aid]), KEY).call
     args = dict(strategy_ids=[sid, d], start_date=D1, end_date=D3)
-    assert code(lambda: public("performance_compare", args)) == "forbidden"
+    shared = public("performance_compare", args)
     private = Business(ledger, agent(*ROLES["assistant"], all_objects=True), KEY).call
     comparison = private("performance_compare", args)
+    assert shared == comparison
     assert comparison["included"][0]["strategy_id"] == sid
     assert comparison["excluded"] == [dict(strategy_id=d, reason="no_closes")]
     exact = run("performance_period", start=D1+"T15:00:00", as_of=D2+"T15:00:00", mode="exact")

@@ -58,8 +58,9 @@ def test_decision_group_atomic_order_link_and_cross_order_overrun(ledger, monkey
         totals = research.summary(tx, sid, timestamp(order["terms"]["valid_from"]), ledger.now())["totals"]
     assert totals["groups"] == 1 and totals["first_decisions"] == 2 and totals["decision_overruns"] == 1
     account = Business(ledger, agent("strategy_read", "account_read", accounts=[aid]), KEY).call
-    assert code(lambda: account("decision_query", dict(strategy_id=sid))) == "forbidden"
-    assert "private thesis" not in str(account("strategy_query", dict(strategy_id=sid, view="activities")))
+    assert "private thesis" in str(account("decision_query", dict(strategy_id=sid)))
+    activities = dict(strategy_id=sid, view="activities")
+    assert account("strategy_query", activities) == call("strategy_query", activities)
     assert "private thesis" not in str(account("instruction_query", dict(strategy_id=sid)))
 
 
@@ -255,7 +256,7 @@ def test_checked_and_accepted_are_separate_with_actual_weights_and_user_choice(u
     assert not ledger.instructions(strategy_id=sid)
 
 
-def test_research_private_in_legacy_activities_reports_and_recovered_receipts(user_flow, ledger):
+def test_research_shared_in_activities_reports_and_recovered_receipts(user_flow, ledger):
     clock, sid, owner, advisor = user_flow
     aid = ledger.strategies(sid)["account_id"]
     confirm(owner, clock, preview(owner, sid, "claim", {}), 1)
@@ -268,12 +269,14 @@ def test_research_private_in_legacy_activities_reports_and_recovered_receipts(us
     old = main("review_save", report)
     assert "internal research" in str(old["snapshot"]["execution"]["activities"])
 
-    # The same actor retains account-wide access, but has lost private research access.
+    # An account reader sees research without gaining the advisor mandate.
     scoped = Business(ledger, agent("strategy_read", "strategy_manage", accounts=[aid], name="main"), KEY).call
-    assert code(lambda: scoped("advisory_query", dict(strategy_id=sid))) == "forbidden"
+    assert "observed" in str(scoped("advisory_query", dict(strategy_id=sid)))
     assert code(lambda: scoped("advisory_check", args)) == "forbidden"
     owner.call("owner_assignment", dict(strategy_id=sid, agent=advisor.principal.name, active=True, request_id="hire"))
-    assert code(lambda: main("advisory_check", args)) == "forbidden"
+    # A new advisor does not invalidate the owner's original receipt.
+    assert main("advisory_check", args) == original
+    assert code(lambda: scoped("advisory_check", dict(args, request_id="another"))) == "forbidden"
     archive = advisor.call("advisory_review_save", dict(report, start=start, as_of=clock.advance()))
     assert "internal research" in str(archive["snapshot"]["advisory"])
     assert "observed" in str(advisor.call("advisory_query", dict(strategy_id=sid)))
@@ -283,14 +286,12 @@ def test_research_private_in_legacy_activities_reports_and_recovered_receipts(us
     for visible in (rows, scoped("review_save", report), scoped("review_query", dict(strategy_id=sid)),
                     scoped("review_query", dict(strategy_id=sid, review_id=archive["id"])),
                     daily("daily_report", dict(day=clock.at[:10], offline=True))):
-        assert "internal research" not in str(visible)
-        assert "observed" not in str(visible)
-        assert "private conclusion" not in str(visible)
-    # Redaction must leave the original records available to named strategy readers.
+        assert "internal research" in str(visible)
+    assert "private conclusion" in str(scoped("review_query", dict(strategy_id=sid)))
     assert "internal research" in str(advisor.call("review_query", dict(strategy_id=sid, review_id=old["id"])))
 
 
-def test_account_activity_coverage_includes_no_private_last_event(ledger):
+def test_account_activity_coverage_includes_last_event(ledger):
     clock, aid, sid = setup_strategy(ledger)
     ledger.configure_monitoring(sid, {"mode": "external", "interval_seconds": 60})
     call = client(ledger, sid)
@@ -304,8 +305,8 @@ def test_account_activity_coverage_includes_no_private_last_event(ledger):
                     account("valuation_complete", dict(strategy_id=sid, request_id="complete")),
                     daily("daily_report", dict(day=clock.at[:10], offline=True))):
         assert "last_activity" in str(visible)
-        assert "secret evidence" not in str(visible)
-        assert "sensitive summary" not in str(visible)
+        assert "secret evidence" in str(visible)
+        assert "sensitive summary" in str(visible)
 
 
 def test_target_evidence_at_each_fill_survives_later_revision_and_rechecks_corrections(ledger):

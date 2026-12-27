@@ -50,7 +50,7 @@ def instructions(cfg, root, owner, agent):
         "`Authorization: Bearer <STRATHIVE_TOKEN>` 请求上述地址，禁用代理和重定向。"
         "用 `GET /api/v2/tools` 查工具，独立 Data 用 `POST /data/v1/products` 传 `{}` 查产品。"
         "不打印、保存或转发令牌，不运行不可信代码。账本只用 strathive_call。\n\n"
-        "盯盘脚本改用下列命令启动，凭证只限本策略的查询、内部唤醒和本群直发。"
+        "盯盘脚本改用下列命令启动，账本查询、内部唤醒和本群直发只限当前任职。"
         "先读本角色 Skill 的 references/watch.md，信号不代表用户授权。"
         "保持前台运行，凭证撤销或任期结束时启动器会停止脚本。\n\n"
         f"```sh\n{command} --watch my_watch.py\n```\n\n"
@@ -85,7 +85,7 @@ def credentials(config_path, expected_agent):
     cwd = Path.cwd()
     matches = [item for item in registry.all() if item.mode == "managed"
                and (root / "workspaces" / registry.name(item.strategy, item)).resolve() == cwd]
-    require(len(matches) == 1 and matches[0].step == "ready", "managed workspace required")
+    require(len(matches) == 1 and matches[0].connected, "managed workspace required")
     item = matches[0]
     sid = item.strategy
     agent = registry.name(sid, item)
@@ -93,7 +93,7 @@ def credentials(config_path, expected_agent):
     token = token_for(access.load(), root / "credentials" / (agent + ".token"), agent, sid, item.role)
     # A transfer revokes and reissues at the same path. Never hand its new token to the old workspace.
     current = registry.get(sid)
-    require(current and current.mode == "managed" and current.step == "ready" and current.role == item.role
+    require(current and current.connected and current.role == item.role
             and current.term == item.term and current.active == item.active, "assignment changed")
     return url, token
 
@@ -108,7 +108,7 @@ def watch_environment(config_path, agent, token):
     sid = int(agent.rsplit("-", 1)[1])
     registry = Registry(config_path.resolve().parent / "hosting.db", cfg["instance"], readonly=True)
     item = registry.get(sid)
-    require(item and item.chat and item.step == "ready" and item.mode == "managed"
+    require(item and item.connected
             and registry.name(sid, item) == agent, "active watch assignment required")
     port = cfg["port"]
     require(type(port) is int and 0 < port < 65536, "invalid Bridge port")

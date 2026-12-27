@@ -18,7 +18,7 @@ def test_separate_roles_and_scopes(ledger):
     assistant = role("assistant", all_objects=True)
     desk = role("instruction", all_objects=True)
     manager = role("strategy", strategies=[sid])
-    assert desk.http_tools == set()
+    assert desk.http_tools == access.READ_TOOLS
     assert "pending_fill_resolve" not in assistant.tools
     assert "trade_record" in desk.tools
     assert not (desk.tools & {"strategy_set_state", "strategy_start", "strategy_close", "instruction_submit"})

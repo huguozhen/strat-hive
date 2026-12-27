@@ -31,8 +31,11 @@ def record(tx, sid, now, source, kind, summary, **evidence):
                   evidence=evidence)
 
 
-def assign(tx, sid, now, source, agent, active):
-    require(decision_owner(tx, sid) == "user", "requires user decision ownership", "forbidden")
+def assign(tx, sid, now, source, agent, active, *, claim_legacy=False):
+    owner = decision_owner(tx, sid)
+    # A pending legacy hire can be retired without ever changing ownership.
+    require(owner == "user" or (owner == "legacy" and (not active or claim_legacy)),
+            "requires user decision ownership", "forbidden")
     current = incumbent(tx, sid)
     retired = any(a["evidence"]["agent"] == agent for a in
                   tx.find("strategy_activity", strategy_id=sid, kind="advisor_retired"))
@@ -44,6 +47,9 @@ def assign(tx, sid, now, source, agent, active):
             require(not any(a["evidence"]["agent"] == agent for a in
                             tx.find("strategy_activity", strategy_id=sid, kind="advisor_assignment")),
                     "retired identity", "forbidden")
+            if owner == "legacy":
+                record(tx, sid, now, source, "decision_owner", "用户增聘投资助理，由用户决策",
+                       owner="user", agent=agent)
     # A timeout may let retirement arrive before activation. Fence this term even
     # when a newer term is already current, without clearing the newer assignment.
     if not active and current != agent and not retired:

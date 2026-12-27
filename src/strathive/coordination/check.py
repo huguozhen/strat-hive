@@ -14,7 +14,7 @@ from strathive.remote import access, notify
 from . import feishu_replies, manager_data
 from .data_agent import group_key, routes
 from .hosting import Registry
-from .platform import desk_tools, feishu_account, feishu_credentials, openclaw_command, verify_owner_token
+from .platform import desk_tools, feishu_account, feishu_credentials, feishu_scopes, openclaw_command, verify_owner_token
 
 UNIT = "strathive-bridge"
 ASSISTANT = {"strategy_create", "strategy_start", "account_open"}
@@ -141,6 +141,12 @@ def _agents(cfg, root, oc):
     ok = ("main" in entries and desk.get("workspace") == str(root / "workspaces" / "instruction")
           and [b["agentId"] for b in bound] == ["instruction"] and channel.get("allowFrom") == [cfg["owner"]]
           and channel.get("groupSenderAllowFrom") == [cfg["owner"]] and channel.get("requireMention") is True)
+    for scope in feishu_scopes(channel):
+        ok = ok and (scope.get("groupPolicy", channel.get("groupPolicy")) == "open"
+                     and "groupAllowFrom" not in scope
+                     and scope.get("groupSenderAllowFrom", [cfg["owner"]]) == [cfg["owner"]]
+                     and all(not v.get("allowFrom") or v["allowFrom"] == [cfg["owner"]]
+                             for v in (scope.get("groups") or {}).values()))
     # Groups where the owner may talk without @: only manager groups, never the desk.
     routes = {b["match"]["peer"]["id"]: b["agentId"] for b in oc.get("bindings", [])
               if b.get("match", {}).get("channel") == "feishu" and (b["match"].get("peer") or {}).get("kind") == "group"}

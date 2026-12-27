@@ -1,9 +1,10 @@
 import json
+import subprocess
 
 import pytest
 
 from strathive.coordination.hosting import Coordinator, Registry
-from strathive.coordination.platform import Platform
+from strathive.coordination.platform import Feishu, Platform
 from strathive.core.rules import LedgerError
 from strathive.remote import access
 from strathive.remote.business import Business
@@ -24,9 +25,6 @@ class FakeFeishu:
         self.titles = getattr(self, "titles", []) + [title]
         self.groups[key] = f"oc_{len(self.groups)}"
         return self.groups[key]
-
-    def verify(self, chat):
-        assert chat in self.groups.values() or chat == "oc_desk"
 
 
 class TestPlatformAdapter(Platform):
@@ -76,8 +74,6 @@ class TestPlatformAdapter(Platform):
 
 @pytest.fixture
 def host(ledger, tmp_path, monkeypatch):
-    monkeypatch.setattr("strathive.coordination.onboarding.model_status", lambda *_: {
-        "resolvedDefault": "demo/model", "auth": {"providers": [{"provider": "demo", "effective": {"kind": "env"}}]}})
     path = tmp_path / "openclaw.json"
     path.write_text(json.dumps(dict(agents={"entries": {"main": {"workspace": str(tmp_path / "main")}}},
         plugins={"allow": []}, tools={}, bindings=[], channels={"feishu": dict(
@@ -212,7 +208,9 @@ def test_install_sets_ownership_and_named_account_bindings(ledger, tmp_path):
     assert cfg["agents"]["ownership"] == "explicit"
     desk = [b for b in cfg["bindings"] if b["agentId"] == "instruction"]
     assert [b["match"]["accountId"] for b in desk] == ["main"]
-    assert cfg["channels"]["feishu"]["accounts"]["main"]["groupAllowFrom"] == ["oc_desk"]
+    channel = cfg["channels"]["feishu"]
+    assert channel["groupPolicy"] == "open" and channel["groupSenderAllowFrom"] == ["owner"]
+    assert "groupAllowFrom" not in channel and "groupAllowFrom" not in channel["accounts"]["main"]
     assert {"agentId": "main", "match": {"channel": "telegram", "accountId": "*"}} in cfg["bindings"]
     # An old binding without accountId is replaced, not duplicated.
     cfg["bindings"] = [dict(b, match={k: v for k, v in b["match"].items() if k != "accountId"})
@@ -325,7 +323,8 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     agent = "sh-012345abcdef-6"
     chat = p.group(agent, 6, "example")
     p.workspace(agent, 6)
-    p.bind(agent, chat, sid=6, title="example")
+    with p.binding(agent, chat, sid=6, title="example"):
+        p.session(agent, chat)
     cfg = json.loads(p.config_path.read_text())
     assert agent in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
     assert "保留七条规范" in data_notes.read_text() and agent in data_notes.read_text()
@@ -359,31 +358,23 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     p = host.platform
     agent = host.registry.name(sid)
     model = provider + "/demo"
-    route = dict(provider=provider, runtime=runtime, status="missing")
-    def probe(command, path, cfg, ident):
-        assert ident == agent and cfg["agents"]["entries"][agent]["model"] == model
-        issues = ([dict(provider=provider, model="demo", kind="indeterminate")]
-                  if route["status"] == "indeterminate" else [])
-        return {"resolvedDefault": model, "auth": {"runtimeAuthRoutes": [route], "modelRouteIssues": issues}}
-    monkeypatch.setattr("strathive.coordination.onboarding.model_status", probe)
-    monkeypatch.setattr("shutil.which", lambda exe: "/bin/" + exe)
+
     def register(expected=runtime):
         return host.register(sid, "managed", model=model, runtime=expected, thinking="high", display_name="王经理")
     assert register("other")["error"] == "runtime_mismatch"
-    assert register()["error"] == "auth_required"
-    route["status"] = "indeterminate"
-    assert register()["error"] == "auth_unconfirmed"
-    if runtime == "codex":
-        route["status"] = "unavailable"
-        assert register()["error"] == "runtime_unavailable"
     assert not p.token_file(agent).exists() and not p.feishu.groups
-    route["status"] = "usable"
     cli = p.cli
-    monkeypatch.setattr("time.sleep", lambda _: None)
-    monkeypatch.setattr(p, "cli", lambda *args: {"agents": []} if args[2] == "agents.list" else cli(*args))
+
+    def deferred(*args):
+        if args[:3] == ("gateway", "call", "sessions.create"):
+            raise subprocess.CalledProcessError(1, args, stderr=f'Unknown agent id "{agent}"')
+        return cli(*args)
+
+    monkeypatch.setattr(p, "cli", deferred)
     result = register()
-    assert result["error"] == "gateway_not_ready" and "Gateway" in result["hint"]
+    assert result["step"] == "gateway" and not result["error"] and "自动续办" in result["hint"]
     assert not p.sessions
+    assert "groupAllowFrom" not in json.loads(p.config_path.read_text())["channels"]["feishu"]
     monkeypatch.setattr(p, "cli", cli)
     result = host.sync(sid)
     assert result["step"] == "ready" and result["display_name"] == "王经理"
@@ -398,9 +389,33 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     assert entry["models"][model]["agentRuntime"]["id"] == runtime
     assert entry["thinkingDefault"] == result["effective_thinking"] == "high"
     assert result["skills"] == ["strathive-data-service", "strathive-manager-openclaw"]
-    route["status"] = "missing"
-    assert register()["error"] == "auth_required"
+    assert register()["step"] == "ready"
     assert host.route(sid) in p.sessions
+
+
+def test_missing_metadata_is_advisory_but_wrong_model_never_receives_welcome(host, ledger, monkeypatch):
+    from strathive.coordination.supervision import follow_up
+
+    sid = ledger.create_strategy("网格")["id"]
+    p = host.platform
+    cli = p.cli
+    metadata = {"model": "other", "modelProvider": "openai"}
+
+    def probe(*args):
+        if args[0] == "skills":
+            raise TimeoutError
+        if args[:3] == ("gateway", "call", "sessions.list"):
+            return {"sessions": [dict(key=json.loads(args[-1])["search"], **metadata)]}
+        return cli(*args)
+
+    monkeypatch.setattr(p, "cli", probe)
+    assert host.register(sid, "managed", model="openai/demo", runtime="codex")["error"] == "session_mismatch"
+    follow_up(host, sid, 0)
+    assert not p.turns
+    metadata.clear()
+    result = host.sync(sid)
+    assert result["step"] == "ready" and result["runtime"] == "codex"
+    assert result["verification_warning"] == "skills_unverified,session_unverified"
 
 
 def test_welcome_once_with_verified_session_and_skills(host, ledger, monkeypatch):
@@ -411,15 +426,14 @@ def test_welcome_once_with_verified_session_and_skills(host, ledger, monkeypatch
     assert not p.feishu.groups
     p.override = "medium"
     result = host.register(sid, "managed", thinking="high")
-    assert result["error"] == "thinking_mismatch"
-    follow_up(host, sid, 0)
-    assert not p.turns
+    assert result["step"] == "ready" and result["verification_warning"] == "thinking_mismatch"
     p.override = None
     with monkeypatch.context() as m:
         cli = p.cli
         m.setattr(p, "cli", lambda *args: {"skills": []} if args[0] == "skills" else cli(*args))
-        assert host.sync(sid)["error"] == "skills_missing"
-    assert host.sync(sid)["step"] == "ready"
+        result = host.register(sid, "managed", thinking="high")
+        assert result["step"] == "ready" and result["verification_warning"] == "skills_missing"
+    assert not host.register(sid, "managed", thinking="high")["verification_warning"]
     follow_up(host, sid, 0)
     assert host.registry.get(sid).welcome == "sent"
     host.register(sid, "managed", display_name="杨经理")
@@ -651,3 +665,133 @@ print('ok')
     atomic(token_file, valid)
     assert host.register(sid, "external", transfer=True)["step"] == "ready"
     run(False)
+
+
+def test_channel_reload_does_not_delay_new_agent_or_welcome(host, ledger, monkeypatch):
+    """Simulate Gateway deferring Feishu changes while background exec sessions run (#76)."""
+    from strathive.coordination.supervision import follow_up
+
+    sid = ledger.create_strategy("网格")["id"]
+    p = host.platform
+    live = json.loads(p.config_path.read_text())
+    write, cli = p._write, p.cli
+
+    def reload(previous, cfg):
+        nonlocal live
+        text = write(previous, cfg)
+        if cfg["channels"] == live["channels"]:
+            live = json.loads(p.config_path.read_text())
+        return text
+
+    def gateway(*args):
+        if args[:3] == ("gateway", "call", "agents.list"):
+            return {"agents": [{"id": name} for name in live["agents"]["entries"]]}
+        if args[:3] == ("gateway", "call", "sessions.create"):
+            assert json.loads(args[-1])["agentId"] in live["agents"]["entries"]
+        return cli(*args)
+
+    monkeypatch.setattr(p, "_write", reload)
+    monkeypatch.setattr(p, "cli", gateway)
+    result = host.register(sid, "managed", model="openai/demo", runtime="codex", thinking="high")
+    assert result["step"] == "ready", (result["step"], result["error"])
+    assert live["agents"]["entries"][result["agent"]]["model"] == "openai/demo"
+    installed = json.loads(p.config_path.read_text())
+    assert "groupAllowFrom" not in installed["channels"]["feishu"]
+    assert live == installed
+    assert any(b["agentId"] == result["agent"] and b["match"]["peer"]["id"] == result["chat"]
+               for b in live["bindings"])
+    follow_up(host, sid, 0)
+    follow_up(host, sid, 0)
+    assert len(p.turns) == len(p.feishu.groups) == 1
+
+
+def test_concurrent_config_change_during_binding_is_preserved(host, ledger, monkeypatch):
+    sid = ledger.create_strategy("网格")["id"]
+    p = host.platform
+    assert host.register(sid, "managed")["step"] == "ready"
+    session = p.session
+
+    def edit(agent, chat):
+        session(agent, chat)
+        cfg = json.loads(p.config_path.read_text())
+        cfg["agents"]["entries"]["main"]["name"] = "用户设置"
+        p.config_path.write_text(json.dumps(cfg))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(p, "session", edit)
+        result = host.set_mention(sid, False)
+    assert result["error"] == "config_conflict" and not p.turns
+    assert host.sync(sid)["step"] == "ready" and len(p.feishu.groups) == 1
+    assert json.loads(p.config_path.read_text())["agents"]["entries"]["main"]["name"] == "用户设置"
+
+
+def test_owner_only_groups_survive_upgrade_and_never_recreate_chat_lists(host, ledger):
+    p = host.platform
+    cfg = json.loads(p.config_path.read_text())
+    channel = cfg["channels"]["feishu"]
+    channel.update(groupPolicy="allowlist", groupAllowFrom=["oc_desk"], defaultAccount="main",
+                   accounts={"main": {"groupPolicy": "allowlist", "groupAllowFrom": ["oc_desk"]}, "other": {}})
+    p.config_path.write_text(json.dumps(cfg))
+    p.install()
+    before = json.loads(p.config_path.read_text())["channels"]["feishu"]
+    assert before["accounts"]["other"] == {"groupPolicy": "allowlist", "groupAllowFrom": ["oc_desk"]}
+    for scope in (before, before["accounts"]["main"]):
+        assert scope["groupPolicy"] == "open" and "groupAllowFrom" not in scope
+    _, _, sid = setup_strategy(ledger)
+    assert host.register(sid, "managed")["step"] == "ready"
+    assert host.sync(sid)["step"] == "ready"
+    host.register(sid, "external", transfer=True)
+    assert json.loads(p.config_path.read_text())["channels"]["feishu"] == before
+
+
+def test_open_groups_cannot_override_owner_only_sender(host):
+    p = host.platform
+    cfg = json.loads(p.config_path.read_text())
+    cfg["channels"]["feishu"]["groups"] = {"*": {"allowFrom": ["someone"]}}
+    with pytest.raises(LedgerError, match="sender"):
+        p.prepare(cfg)
+
+
+def test_later_diagnostic_failure_preserves_session_until_retired(host, ledger):
+    sid = ledger.create_strategy("existing")["id"]
+    assert host.register(sid, "managed", chat="oc_existing")["step"] == "ready"
+    route = host.route(sid)
+    item = host.registry.get(sid)
+    item.welcome = "sent"
+    item.step = "session"
+    item.error = "unavailable"
+    host.registry.save(item)
+    assert host.route(sid) == route
+    item.step = "dismissed"
+    host.registry.save(item)
+    with pytest.raises(LedgerError):
+        host.route(sid)
+
+
+def test_family_group_members_do_not_gate_sync_or_delivery(host, ledger, monkeypatch):
+    from strathive.coordination.supervision import follow_up
+
+    sid = ledger.create_strategy("家庭策略")["id"]
+    p = host.platform
+    group = {"chat_type": "private", "user_count": "1", "bot_count": "1"}
+    probes = []
+
+    def request(method, path, **kwargs):
+        assert (method, path) == ("GET", "im/v1/chats/oc_family")
+        probes.append(path)
+        return group.copy()
+
+    p.feishu = Feishu("owner", "app", "test")
+    monkeypatch.setattr(p.feishu, "request", request)
+    assert host.register(sid, "managed", chat="oc_family")["step"] == "ready"
+    route = host.route(sid)
+    group.update(user_count="3", bot_count="2")
+    assert host.sync(sid)["step"] == "ready"
+    follow_up(host, sid, 0)
+    group.clear()
+    assert host.sync(sid)["step"] == "ready"
+    follow_up(host, sid, 0)
+    assert host.route(sid) == route
+    assert [turn["replyTo"] for turn in p.turns] == ["chat:oc_family"]
+    assert json.loads(p.config_path.read_text())["channels"]["feishu"]["groupSenderAllowFrom"] == ["owner"]
+    assert not probes

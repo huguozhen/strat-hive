@@ -149,12 +149,13 @@ def test_descriptive_rollout_preserves_existing_review(weekly, ledger):
     assert run("position_history", start_date=D1, end_date=D1)["items"]
     def read():
         return run("performance_period", start_date=D1, end_date=D1)
-    assert code(read) == "unavailable"
-    ledger.performance_stage = PerformanceStage.REVIEW
     view = read()
+    assert run("performance_compare", strategy_ids=[sid], start_date=D1, end_date=D1)["included"]
+    row = save(run, view, "descriptive")
+    ledger.performance_stage = PerformanceStage.REVIEW
+    assert read()["assets"] == view["assets"]
     assert view["assessment"]["coverage"] == "descriptive"
     assert view["assessment"]["checks"]["min_return"]["status"] == "unknown"
-    row = save(run, view, "descriptive")
     ledger.performance_stage = PerformanceStage.ASSESSMENT
     assert read()["assessment"]["checks"]["min_return"]["status"] == "met"
     assert not run("review_query", review_id=row["id"])["stale"]

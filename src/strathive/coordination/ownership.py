@@ -1,4 +1,4 @@
-"""Verify a human message against the exact proposal sent by Bridge, outside the model turn."""
+"""Forward the authenticated owner turn or verify a requested proposal against the original reply."""
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
@@ -45,15 +45,17 @@ def _digest(text):
     return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
 
 
-TOOLS = ("owner_prepare", "owner_confirm", "owner_message")
+TOOLS = ("owner_execute", "owner_prepare", "owner_confirm", "owner_message")
 
 
 def catalog(name):
     if name == "owner_message":
         return {"description": "仅限本策略群用户明确给出单条完整动作。只传原始消息编号，禁止传正文。",
                 "type": "object", "required": ["message_id"], "properties": {"message_id": {"type": "string"}}}
-    if name == "owner_prepare":
-        return {"description": "发送待确认摘要。用户决策策略专用，未确认不执行。",
+    if name in ("owner_execute", "owner_prepare"):
+        description = ("本人已明确要求执行且条款完整时直接办理。讨论、试算或征求建议不能执行。"
+                       if name == "owner_execute" else "用户要求先审阅时发送待确认摘要，未确认不执行。")
+        return {"description": description,
                 "type": "object", "required": ["strategy_id", "request_id", "action", "data"],
                 "properties": {"strategy_id": {"type": "integer"}, "request_id": {"type": "string"},
                                "action": {"enum": list(ACTIONS)}, "data": {"type": "object"}},
@@ -112,11 +114,15 @@ class Confirmations:
                     require(not msg.get("parent_id"), "引用回复请使用确认单。")
                     return self.call(tool, dict(strategy_id=item.strategy, agent=agent, text=text, **proof))
                 require(False, "用户原话无法核实，请使用待确认摘要。", "forbidden")
-            if tool == "owner_prepare":
+            if tool in ("owner_execute", "owner_prepare"):
                 require(set(args) == {"strategy_id", "request_id", "action", "data"}
                         and type(args["strategy_id"]) is int and isinstance(args["request_id"], str)
                         and 0 < len(args["request_id"].strip()) <= 128, "invalid proposal")
                 require(item is None or args["strategy_id"] == item.strategy, "wrong strategy", "forbidden")
+                if tool == "owner_execute":
+                    return self.call(tool, dict(strategy_id=args["strategy_id"], agent=agent,
+                                                action=args["action"], data=args["data"],
+                                                reference=method_digest([context, args["request_id"]])))
                 return self._prepare(db, context, agent, args, item.chat if item else None)
             require(tool == "owner_confirm" and set(args) <= {"code", "message_id"}
                     and isinstance(args.get("code"), str), "provide confirmation code")
@@ -150,8 +156,6 @@ class Confirmations:
             return json.loads(row["result"])
         if not row["sent"]:
             text = proposal_text(json.loads(row["preview"])["ticket"], row["code"])
-            if chat:
-                self.platform.feishu.verify(chat)
             sent = self.platform.feishu.request(
                 "POST", "im/v1/messages", params={"receive_id_type": "chat_id" if chat else "open_id"},
                 json={"receive_id": chat or self.platform.cfg["owner"], "msg_type": "text",

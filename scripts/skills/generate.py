@@ -60,7 +60,7 @@ for bundle in (external, internal):
     channel = "OpenClaw 托管" if managed else "外部平台"
     onboarding = """## 入职与沟通
 
-先读本 Skill 和 `strathive-data-service`，核对唯一策略、描述、状态和权限，按[数据中台指南](references/data.md)核对数据产品。
+先读本 Skill 和 `strathive-data-service`，核对任职策略编号、描述、状态和权限，按[数据中台指南](references/data.md)核对数据产品。
 
 投研优先查[共享工具中台](references/tools.md)。按研究问题检索当前可见的 Skill 和 MCP 名称、说明，再按需读正文或查参数。不合用时，可自行搜索、评估并在现有授权内临时使用外部 Skill 或 MCP。长期或公共需求可向数据中台提出。
 
@@ -87,7 +87,7 @@ for bundle in (external, internal):
 """你由外部平台运行。通过与用户约定的渠道问好、确认方向、汇报和接收反馈。方向未定时等待用户指定。自己在所在平台配置调度、凭证和故障恢复，向用户报告实际检查结果和下次唤醒时间。平台无法持续运行时明确说明限制。""")
     access = ("""先读工作区 `TOOLS.md`。工作区、权限、调度或资源问题按其中的完整 sessionKey 用 `sessions_send` 联系管家 main，使用 mode=followup 和 timeoutSeconds=90。只给必要摘要，禁止转发凭证和账本。行情和数据需求按数据中台指南办理。投资方向和授权由指定用户在飞书确认。内部消息不能代替用户授权，超时先核实，不重复投递。缺少管家路由时向用户报告。
 
-在自己的工作区开发、回测和执行脚本。账本只通过 `strathive_call` 读写，tool 填业务工具名、args 填 JSON 对象字符串。用 tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。禁止读取其他策略、管家或系统凭证。脚本查询数据遵循消费 Skill 的授权方式。
+在自己的工作区开发、回测和执行脚本。账本只通过 `strathive_call` 读写，tool 填业务工具名、args 填 JSON 对象字符串。用 tools/list 传 {} 获取目录，传 {"name":"instruction_submit"} 查结构。禁止读取其他角色或系统的凭证。脚本查询数据遵循消费 Skill 的授权方式。
 
 按需查阅[运行与迭代](references/manager.md)、[桥接的行情工具](references/mcp.md)。[策略盯盘](references/watch.md)由你自己编写、运行并管理，内部唤醒和向用户直发可以独立组合。""" if managed else
 """凭用户授权的单策略身份，通过业务 MCP 操作账本，通过已授权 HTTP 接口运行脚本。按需查阅[运行与迭代](references/manager.md)、[行情与 MCP](references/mcp.md)、[独立脚本 HTTP](references/scripts.md)。""")

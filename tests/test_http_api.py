@@ -9,7 +9,7 @@ from strathive.remote import access
 from strathive.remote.server import RateLimit, http_status
 from strathive.core.rules import LedgerError
 from test_ledger import ledger
-from test_remote import service
+from test_remote import service, two_strategies
 from test_strategy_management import setup_strategy
 
 READS = ["market_read", "market_watch", "strategy_read", "account_read", "strategy_edit", "strategy_decide"]
@@ -65,6 +65,7 @@ def every_http_tool(clock, account, strategy):
                               "items": [{"security": "159915", "kinds": ["snapshot", "1m"]}]}),
         ("market_watch_status", {}),
         ("strategy_query", {"strategy_id": strategy}),
+        ("daily_report", {"day": clock.at[:10], "offline": True}),
         ("trade_query", {"strategy_id": strategy}),
         ("instruction_query", {"strategy_id": strategy}),
         ("valuation_query", {"strategy_id": strategy, "offline": True}),
@@ -134,6 +135,19 @@ def test_http_and_mcp_return_identical_results_and_errors(service):
                 assert len(right["result"]["items"]) <= 1
         successes += sum("result" in r for r in over_http)
     assert successes >= 18
+
+
+def test_strategy_credentials_are_local_across_transports(service):
+    ledger, url = service
+    _, _, sid, other = two_strategies(ledger)
+    token = access.grant(access.load(), "external", [], roles=["strategy"], strategies=[sid])
+    calls = [("strategy_query", {}), ("strategy_query", {"strategy_id": other, "view": "definition"}),
+             ("account_query", {}), ("event_feed", {"strategy_id": other}),
+             ("review_query", {"strategy_id": other}), ("strategy_query", {"strategy_id": sid})]
+    for rows in (mcp_calls(url, token, calls), http_calls(url.removesuffix("/mcp"), token, calls)):
+        assert [s["id"] for s in rows[0]["result"]] == [sid]
+        assert all(r["error"]["code"] == "forbidden" for r in rows[1:-1])
+        assert rows[-1]["result"]["identity"]["id"] == sid
 
 
 def test_removed_review_tools_are_unknown_even_with_former_grants(service):

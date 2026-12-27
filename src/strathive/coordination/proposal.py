@@ -1,5 +1,5 @@
 """Read-only, plain-text rendering of the signed owner ticket. Never truncate terms."""
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import re
 
@@ -35,8 +35,8 @@ def _quote(value):
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
 
 
-def _time(value, delta=timedelta()):
-    local = (datetime.fromisoformat(timestamp(value)) + delta).astimezone(SHANGHAI)
+def _time(value):
+    local = datetime.fromisoformat(timestamp(value)).astimezone(SHANGHAI)
     return local.replace(tzinfo=None).isoformat(" ")
 
 
@@ -124,7 +124,7 @@ def proposal_text(ticket, code):
                 "关联成交须同时指定复核编号和版本，解除时两项均留空。")
         if data["intent_id"] is None:
             title = "解除成交关联（不删除成交）"
-    rows = [f"【待你确认 · {title}】", "本单尚未办理。请核对下列内容，10 分钟内在原会话确认。时间均为北京时间。",
+    rows = [f"【待你确认 · {title}】", "本单尚未办理。请核对下列内容，在原会话确认。时间均为北京时间。",
             "", f"策略 #{ticket['strategy_id']}　{_quote(facts['name'])}"]
     if action == "decision":
         rows.extend(_method_rows("本人非交易决定", data["decision"]))
@@ -173,8 +173,7 @@ def proposal_text(ticket, code):
         for number, order in orders.items():
             rows.extend(_order_rows(number, order))
 
-    deadline = _time(ticket["issued"], timedelta(minutes=10))
-    rows.extend(["", f"请在 {deadline} 前回复「确认 {code}」，或直接引用本单回复「确认」。未确认不办理。"])
+    rows.extend(["", f"请回复「确认 {code}」，或直接引用本单回复「确认」。未确认不办理。"])
     if ticket["agent"] != "main":
         rows.append("群内请按要求 @ 机器人。")
     text = "\n".join(rows)

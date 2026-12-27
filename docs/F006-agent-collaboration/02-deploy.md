@@ -2,13 +2,15 @@
 
 [设计](README.md) · [飞书联调](01-feishu-probe.md)
 
+管家和指令中台可以跨账户、跨策略查询。托管经理、外部经理和投资助理的业务凭证仅能读写任职策略，已有凭证、脚本和定时任务同样适用。公共行情照常可用。纯行情、运维和内部签名凭证不会因此取得账本读取能力。
+
 只使用外部投资经理时，在服务机上授予单策略凭证，安装 `strathive-manager` 和本实例提供的 `strathive-data-service`。以下步骤用于希望同时使用 OpenClaw 和飞书的部署。默认用管家私聊处理账户与生命周期，指令中台群处理用户回单，每条托管策略一个群。由用户决策的策略可选择单独聘请[投资助理](#advisor)，沿用指令中台及授权交易员的独立成交录入路径。
 
 ## 准备
 
 1. 先用测试账本和独立 OpenClaw profile 演练。协调进程、StratHive 服务和 OpenClaw CLI 在同一 Linux 用户下运行。协调进程必须使用与服务一致的 XDG 配置目录。它通过本机 MCP 访问业务，通过本机授权文件管理策略凭证，不直接读写账本。
 2. 使用已配好模型的专用 OpenClaw profile。开发机验收基线为 2026.12.11。使用标准 JSON 配置，显式声明 agents.entries.main 和绝对 workspace、plugins.allow、tools、bindings。为主 Agent 配好系统代理和模型继承。使用最小工具集，禁用任意命令、任意文件、通用发信和新建子 Agent。禁止向模型开放协调进程主目录或业务令牌。只在单一信任边界下复用操作系统用户。
-3. 飞书用一个自建机器人，启用消息长连接、收取用户私聊和群 @ 事件、读取单条消息、发送消息、建群及读取群信息的权限。预建只含指定用户和机器人的指令中台私有群。启用专用群前核验成员，不与旧实验插件或其他机器人共享路由。只有指定用户可以作出业务答复。禁止保留旧版管家或自动建群插件的授权。
+3. 飞书用一个自建机器人，启用消息长连接、收取用户私聊和群 @ 事件、读取单条消息、发送消息、建群的权限。预建指令中台私有群并邀请机器人。群成员可见群内指令，成员变化不影响投递。只有指定用户可以作出业务答复。禁止保留旧版管家或自动建群插件的授权。
 4. 使用独立的 OpenClaw 命令包装文件，固定该 profile、配置路径、状态目录和网关端口。CLI 需支持 `sessions --agent`、`gateway call sessions.create`、`cron list/add/disable/rm`。启用网关配置热加载。以下为已有配置上的必需项，合并时保留现有模型和鉴权字段。
 
 ```json
@@ -27,7 +29,7 @@
     "enabled":true, "connectionMode":"websocket", "configWrites":false,
     "appId":"${FEISHU_APP_ID}", "appSecret":"${FEISHU_APP_SECRET}",
     "allowFrom":["ou_OWNER"], "groupSenderAllowFrom":["ou_OWNER"],
-    "dmPolicy":"allowlist", "groupPolicy":"allowlist", "groupAllowFrom":[], "requireMention":true
+    "dmPolicy":"allowlist", "groupPolicy":"open", "requireMention":true
   }}
 }
 ```
@@ -77,23 +79,23 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 
 ## 日常操作与验收
 
-- 在隔离账本和专用测试群执行 `strathive remote notify test desk`。检查飞书收到测试原文，测试消息不可用于操作指令。收不到消息先检查应用权限、群白名单、订阅密钥和游标。生产环境仅核查已有回执和授权，不在业务群试发或加急。
+- 在隔离账本和专用测试群执行 `strathive remote notify test desk`。检查飞书收到测试原文，测试消息不可用于操作指令。收不到消息先检查应用权限、发送人和群路由、订阅密钥和游标。生产环境仅核查已有回执和授权，不在业务群试发或加急。
 - 管家先按[聘请流程](../../skills/strathive-assistant/references/hiring.md)核对名称、描述、运行时、模型和推理强度。建档后调用 `strathive_host`，例如 `{"op":"register","strategy":42,"mode":"managed","runtime":"codex","thinking":"high","model":"openai/demo","display_name":"研究经理"}`。将示例模型替换为实例已配置的完整模型名。Claude Code 的运行时为 `claude-cli`。原生运行时为 `openclaw`。填写 `thinking` 后核对群会话的 `effective_thinking`。
 - Bridge 安装 `strathive-manager-openclaw`，优先复用共享的 `strathive-data-service`。登记时核对实际会话和两项 Skill，首次自动触发经理入职。核对经理能查本策略、在群里问好、方向确定后能自主唤醒。登记工具不接收检查间隔和汇报时间。经理自己管理计划，Bridge 在同步时核对下一次计划和实际运行记录。
-- 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。管家写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。网关可能等对话结束才载入配置。若暂时处于 session 步骤，等下一轮重查。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
-- 在中台群引用通知并 @ 机器人，或写明指令编号，例如「#42 这笔算了，行情不对」。说「刚买了五百，三块二左右」时应追问精确价格、实际时间和券商回单等缺项。追问后十分钟内可直接 @ 补充。图片识别取决于通道和模型，不能识别就补文字。
-- 核对预览中的指令、操作与数据后，单独 @ 发送预览给出的 `确认 确认码`，不要引用。每个群同时保留一份预览，十分钟后或新的普通反馈到达时失效。用户回复和回单会进入中台模型，请核对模型及数据保留配置。
+- 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。管家写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。策略身份和绑定按群路由，常规入职不改飞书通道。使用 `groupPolicy=open`，移除通道及所选账号的 `groupAllowFrom`，保留仅本人可用的 `groupSenderAllowFrom` 和私聊限制。其他人即使 @ 经理也会被忽略。若 Gateway 尚未识别身份，Bridge 显示正在接入，迎新线程会自动续办。免 @ 属于显式通道设置，变更后另核对加载情况。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
+- 在中台群引用通知并 @ 机器人，或写明指令编号，例如「#42 这笔算了，行情不对」。说「刚买了五百，三块二左右」时应追问精确价格、实际时间和券商回单等缺项。缺项可直接 @ 补充。图片识别取决于通道和模型，不能识别就补文字。
+- 明确的实成直接录入。依赖原指令剩余量时核对所见执行版本，变化时说明差异。用户回复和回单会进入中台模型，请核对模型及数据保留配置。
 - 更正、作废、待归属和认领单独发起。确认结果未知时先查询账本，不能换请求号重做。收到真实回单优先核对成交时间和当时条款。升级时重新运行安装步骤同步插件、工作区和工具权限并重启网关及协调进程。
-- 外部接入使用 `{"op":"register","strategy":42,"mode":"external"}`。经可信通道交付登记凭证到外部经理。在外部平台安装经理与数据消费 Skill，使用同一策略 ID 连接业务服务。无托管委派、建群和调度。数据需求按[转交流程](../../skills/strathive-manager/references/data.md)办理。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`，先核实群成员与用途。转移前后核对旧令牌失效。
+- 外部接入使用 `{"op":"register","strategy":42,"mode":"external"}`。经可信通道交付登记凭证到外部经理。在外部平台安装经理与数据消费 Skill，使用同一策略 ID 连接业务服务。无托管委派、建群和调度。数据需求按[转交流程](../../skills/strathive-manager/references/data.md)办理。转移时先停止旧调度和协调服务，交接活动摘要、游标和方法，再执行 `uv run --locked python -m strathive.coordination transfer --config "$D/config.json" --strategy 42 --mode external`。迁回使用 managed，再启服务并配置完整计划。人工绑定已有群使用 bind 加 `--strategy 42 --mode managed --chat oc_GROUP`。群内消息对群成员可见。转移前后核对旧令牌失效。
 - 失败时保留 hosting.db、desk.db、配置及凭证备份。若建群响应未知，检查实际群，确认后用 bind 恢复。若投递超时，先查 delivery 表中 message 为空的记录，核对飞书实际消息与原事件。停服务并备份后，仅在确认已投递时补录消息 ID，确认未发时才清除对应占位并重试。不要清空数据库。
 
 <a id="advisor"></a>
 
 ### 用户决策与投资助理
 
-1. **单独授权确认通道。** `issue_credentials=true` 时正式执行 `install` 会签发或复用 `$D/owner.token`，也可在配置中用 `owner_token` 指定私有绝对路径。仅 Bridge 持有这份 `owner_bridge` 授权，只用于摘要、核实用户确认和记录任职。管家、投资助理、中台和策略脚本都不能拿到该凭证。手动签发见[安装指南](../../skills/strathive-admin/references/install.md#投资助理)。用 `strathive-bridge check --config "$D/config.json"` 核对 `mcp.owner`。
-2. **核对飞书收发。** 必须能向指定用户私聊和策略群发送文字，按消息 ID 读取原文。未传消息 ID 时还要能读取该会话的近期消息列表。使用隔离会话验证发送回执含消息和会话标识，用户原文含发送人 open_id、会话、创建时间、文本和引用关系。缺能力时保留待确认状态，不接受 Agent 转述。验收时区分平台接受、用户确认、Remote 办理结果和交易员实际执行。
-3. **确认决策归属。** 新建时明确 `decision_owner=user`。旧人工策略和存量承接策略先核实当前任职、其他授权、未结指令、待认领成交和券商在途，再由管家在用户私聊发起 `owner_prepare` 的 `claim` 操作。用户在原会话明确确认后，才按原编号增聘。旧经理交接单独办理，不能靠改名转成助理。已运行或暂停的策略不用再次启动。
+1. **单独授权确认通道。** `issue_credentials=true` 时正式执行 `install` 会签发或复用 `$D/owner.token`，也可在配置中用 `owner_token` 指定私有绝对路径。仅 Bridge 持有这份 `owner_bridge` 授权，用于办理本人明确要求、可选摘要、核实确认和记录任职。管家、投资助理、中台和策略脚本都不能拿到该凭证。手动签发见[安装指南](../../skills/strathive-admin/references/install.md#投资助理)。用 `strathive-bridge check --config "$D/config.json"` 核对 `mcp.owner`。
+2. **本人授权。** 本人明确要求办理且条件齐全时，管家或本策略助理通过 `owner_execute` 一次办理。身份来自平台，讨论、转述、定时任务和盯盘信号不能代替本人授权。用户希望先审阅才发确认单。验证可选确认单时需能向指定用户私聊和策略群发送文字，按消息 ID 读取原文。未传消息 ID 时还要能读取该会话的近期消息列表。使用隔离会话验证发送回执含消息和会话标识，用户原文含发送人 open_id、会话、创建时间、文本和引用关系。缺能力时保留待确认状态，不接受 Agent 转述。验收时区分平台接受、用户确认、Remote 办理结果和交易员实际执行。
+3. **决策归属。** 新建用户决策策略传 `decision_owner=user`。本人明确增聘时直接按原编号登记。无冲突的旧人工策略和存量承接策略随任职记录用户决策归属，单独认领才用 `claim`。有旧经理或权限冲突时另行交接。未结指令、待认领成交和券商在途在接手时核对，已运行或暂停的策略不用再次启动。
 4. **核验实际任职。** 用户决策策略可不聘助理。聘请时管家调用 `strathive_host`，传 `{"op":"register","strategy":42,"mode":"managed","role":"advisor"}`。核对单策略 `advisor` 授权、`strathive-advisor` 与 `strathive-data-service`、`step=ready`、`active=true`、账本 `identity.advisor` 和群会话。投资助理没有自主提交权限。正式提交、改撤均由 Bridge 核验用户对该版摘要的确认。没有指令的真实成交仍可由交易员或用户另行录入。
 5. **按策略运行。** 盯盘按本策略工作区 `TOOLS.md` 的 `--watch` 命令启动。查询、内部唤醒和群直发由回环 `/watch` 核实当前身份。跟踪事件时分别核对两个动作和各自回执。未接通的数据写明覆盖缺口。投资助理按约定复盘，用户未回复不代表助理失职。
 6. **解聘和重聘。** 管家先用 `list` 核实当前 Agent ID，再调用 `{"op":"dismiss","strategy":42,"expected_agent":"当前助理ID"}`。未完成时保持 `dismissing`，复查失败原因并按原身份续办。完成后核对 `dismissed`、凭证回收、旧路由解绑、原生定时任务停用和旧盯盘程序退出。其他自管进程和外部调度需逐一停用。旧指令与券商挂单另查。重新增聘沿用原策略群，生成新身份和工作区，交接前任 `strategy/` 目录下的资料，跳过符号链接。启动新计划前重新核对范围、未结事项和进度。
@@ -120,7 +122,7 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 ### 人工执行和加急
 
 - 每个策略按北京时间自然日统计新建指令。达到或超过建议量时先核实交易员负荷。10 条是建议量，撤回和重试不会增加统计，已提交再撤回仍占原来的 1 条。
-- 经理使用 `trader_watch_request` 提前至少 1 小时申请，向用户发送预约编号、策略、北京时间起止及理由。超过 20 分钟仅提醒。由用户在与管家的私聊中确认或拒绝具体申请，管家使用 `trader_watch_decide` 留痕。经理通过 `trader_watch_query` 查询。三项记录复用策略活动，普通活动接口不能写入预约决定。预约不创建交易指令。
+- 经理使用 `trader_watch_request` 申请，可在时段结束前随时办理，向用户发送预约编号、策略、北京时间起止及理由。超过 20 分钟仅提醒。由本人向管家确认或拒绝具体申请，管家使用 `trader_watch_decide` 留痕。经理通过 `trader_watch_query` 查询。三项记录复用策略活动，普通活动接口不能写入预约决定。预约不创建交易指令。
 - 指令的 `terms.watch_id` 关联同策略已确认的时段，生效区间须在时段内。程序只能校验显式关联的预约。条件单字段 `terms.trigger_condition` 提醒交易员手动设置，平台不连接券商执行。卡片及文本理由显示前 100 字，保留完整账本记录。
 - 重大异动时对新建或修订的有效指令标记 `terms.urgent=true`。Bridge 保存原通知的投递回执后，核对指令版本、可执行状态，再用飞书 [应用内加急接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/urgent_app) 提醒固定交易员。需要 `im:message.urgent` 及群内加急权限。普通通知、过期指令和重复事件不触发加急。加急失败或超时保留原消息并写日志，不重复投递，不使用短信或电话。加急接口接受请求不能证明交易员已读或下单。
 

@@ -48,7 +48,7 @@ class AdjustmentTools:
     def asset_adjustment_query(self, strategy_id: int | None = None, account_id: int | None = None,
                                start: Time | None = None, end: Time | None = None,
                                limit: int = 50, cursor: str | None = None):
-        """按实际收付或数量变动时间查询有效记录。账户读者另可见已作废的记录及依据。"""
+        """按实际收付或数量变动时间查询有效记录。含已作废的记录及依据。"""
         account_id, full = self._receipt_scope(account_id, strategy_id)
         filters = ["adjustments", account_id, strategy_id, full, start, end]
         start = timestamp(start) if start else None
@@ -111,7 +111,7 @@ class AdjustmentTools:
     def issue_query(self, strategy_id: int | None = None, account_id: int | None = None,
                     as_of: Time | None = None, known_at: Time | None = None, include_resolved: bool = False,
                     limit: int = 50, cursor: str | None = None):
-        """按业务截止和资料截止查看线索及待核记录。单策略不返回账户、凭据或其他策略信息。"""
+        """按业务截止和资料截止查看线索及待核记录。按账户或策略筛选，返回关联依据。"""
         account_id, full = self._receipt_scope(account_id, strategy_id)
         now = self.app.now()
         at = timestamp(as_of) if as_of else now
