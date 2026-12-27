@@ -1,4 +1,5 @@
 """Local OpenClaw and Feishu adapters. Run under the service operator account."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -300,6 +301,8 @@ class Platform:
         if json.loads(previous) != cfg:
             require(self.config_path.read_text() == previous, "concurrent OpenClaw edit", "config_conflict")
             atomic(self.config_path, content)
+            return content
+        return previous
 
     def backup(self, original):
         path = self.root / "backups" / f"openclaw-{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns()}-{os.getpid()}.json"
@@ -478,8 +481,10 @@ class Platform:
     def preflight(self, agent, model, runtime, thinking=None):
         return onboarding.preflight(self, agent, model, runtime, thinking)
 
-    def bind(self, agent, chat, *, sid, title, role="manager", mention=True, model=None, display_name=None,
-             selected=None, runtime=None, thinking=None):
+    @contextmanager
+    def binding(self, agent, chat, *, sid, title, role="manager", mention=True, model=None, display_name=None,
+                selected=None, runtime=None, thinking=None):
+        """Publish the agent first. Admit the group only after Gateway accepts its session."""
         require(chat != self.cfg["desk"], "reserved group")
         original = self.config_path.read_text()
         cfg = json.loads(original)
@@ -521,15 +526,22 @@ class Platform:
         add(main.setdefault("agentToAgent", {}).setdefault("send", []), agent)
         ownership(cfg)
         self._connect_data(cfg, write=True)
-        if cfg != json.loads(original):
+        # A single write including channels.feishu defers the entire roster update
+        # while background exec sessions run. A successful Gateway call separates
+        # the writes even if the file watcher debounces changes (#76).
+        before = json.loads(original)
+        if cfg != before:
             self.backup(original)
-        self._write(original, cfg)
+        staged = self._write(original, dict(cfg, channels=before["channels"]))
+        name = entry.get("identity", {}).get("name") or entry["name"]
         identity = Path(workspace) / "IDENTITY.md"
         if identity.is_file() and not identity.is_symlink():
             match = re.search(r"(?im)^[-* ]*name[*: ]+(.+)$", identity.read_text()[:8192])
             if match and not entry.get("identity", {}).get("name"):
-                return match[1].strip()
-        return entry.get("identity", {}).get("name") or entry["name"]
+                name = match[1].strip()
+        yield name
+        if cfg["channels"] != before["channels"]:
+            self._write(staged, cfg)
 
     def detach(self, agent, chat):
         original = self.config_path.read_text()
@@ -564,25 +576,19 @@ class Platform:
     def account(self):
         return feishu_account(json.loads(self.config_path.read_text())["channels"]["feishu"])
 
-    def wait_for_agent(self, agent):
-        for attempt in range(4):
-            if attempt:
-                time.sleep(0.5 * 2 ** (attempt - 1))
-            try:
-                result = self.cli("gateway", "call", "agents.list", "--params", "{}")
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                continue
-            for item in result["agents"]:
-                if item["id"] == agent:
-                    return (item.get("identity") or {}).get("name")
-        raise LedgerError("gateway_not_ready", "Gateway 尚未加载策略 Agent，请检查配置锁，待空闲后重载 Gateway，Bridge 会自动续办。")
-
     def session(self, agent, chat):
         key = f"agent:{agent}:feishu:group:{chat}"
         sessions = self.cli("sessions", "--agent", agent)["sessions"]
         if not any(s["key"] == key for s in sessions):
-            created = self.cli("gateway", "call", "sessions.create", "--params",
-                               json.dumps({"key": key, "agentId": agent}))
+            try:
+                created = self.cli("gateway", "call", "sessions.create", "--params",
+                                   json.dumps({"key": key, "agentId": agent}))
+            except subprocess.CalledProcessError as exc:
+                # Only an explicit rejection is safe to classify as a pending load.
+                detail = f"{exc.stdout} {exc.stderr}".lower()
+                if "unknown agent id" in detail and agent in detail:
+                    raise LedgerError("gateway_loading", "策略群已建立，正在加载新成员，Bridge 会自动续办。") from None
+                raise
             require(created.get("key") == key, "failed to initialize session")
 
     def dispatch(self, agent, chat, message, key):

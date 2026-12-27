@@ -309,3 +309,38 @@ def test_owner_hire_does_not_replace_manager_or_claim_on_abort(host, ledger):
         host.call("owner_assignment", dict(strategy_id=sid, agent=pending["agent"], active=True,
                                            claim_legacy=True, request_id="late"))
     assert host.call("strategy_query", {"strategy_id": sid})["identity"]["decision_owner"] == "legacy"
+
+
+def test_deferred_advisor_resumes_on_welcome_worker_after_restart(host, ledger, monkeypatch):
+    from types import SimpleNamespace
+    from strathive.coordination.service import Bridge
+    from strathive.coordination.hosting import Coordinator, Registry
+
+    _, _, sid = setup_strategy(ledger)
+    p = host.platform
+    p.cfg["instance"] = host.registry.instance
+    install_owner(p)
+    cli = p.cli
+
+    def loading(*args):
+        if args[:3] == ("gateway", "call", "sessions.create"):
+            agent = json.loads(args[-1])["agentId"]
+            raise subprocess.CalledProcessError(1, args, output=f'Unknown agent id "{agent}"')
+        return cli(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(p, "cli", loading)
+        result = host.register(sid, "managed", role="advisor", owner_request=True,
+                               model="openai/demo", runtime="codex", thinking="high")
+    assert result["step"] == "gateway" and not result["error"] and result["welcome"] == "pending"
+    assert not result["active"] and not p.turns
+    assert host.call("strategy_query", {"strategy_id": sid})["identity"]["decision_owner"] == "legacy"
+    resumed = Coordinator(Registry(host.registry.path, host.registry.instance), host.call, p)
+    ticks = iter([False, False, True])
+    stop = SimpleNamespace(wait=lambda _: next(ticks), is_set=lambda: False)
+    Bridge.follow_ups(SimpleNamespace(host=resumed, stop=stop))
+    item = resumed.registry.get(sid)
+    assert item.step == "ready" and item.active and item.welcome == "sent" and not item.error
+    assert item.runtime == "codex" and not item.loading_since and item.welcome_attempt == 1
+    assert len(p.feishu.groups) == len(p.sessions) == len(p.turns) == 1
+    assert p.turns[0]["sessionKey"] == resumed.route(sid)

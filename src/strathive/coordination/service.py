@@ -96,6 +96,10 @@ class Bridge:
                 if item.welcome != "pending":
                     continue
                 try:
+                    # Resume just the new arrival on the welcome worker's next pass.
+                    # Do not wait for a full reconciliation of every other strategy.
+                    if item.step == "gateway":
+                        self.host.sync(item.strategy)
                     follow_up(self.host, item.strategy, since)
                 except Exception as exc:
                     log.warning("strategy=%d followup error=%s", item.strategy, type(exc).__name__)

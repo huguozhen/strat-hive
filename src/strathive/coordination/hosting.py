@@ -42,6 +42,7 @@ class Assignment:
     notice_at: int = 0
     notice_result: str = ""
     welcome_attempt: int = 0
+    loading_since: int = 0
     verify_pending: bool = False
     verification_warning: str = ""
     # False lets the owner talk in the manager's group without @. Needs the Feishu "all group messages" scope.
@@ -244,7 +245,6 @@ class Coordinator:
             agent = self.registry.name(sid, item)
             if item.step in ("transferring", "archived", "dismissed"):
                 return dict(asdict(item), agent=agent)
-            ready = item.step == "ready"
             item.error = item.hint = ""
             try:
                 if item.step != "dismissing":
@@ -282,26 +282,25 @@ class Coordinator:
                             item.chat = self.platform.group(agent, sid, identity["name"])
                             self.registry.save(item)
                         item.step = "route"
-                        item.display_name = self.platform.bind(
+                        with self.platform.binding(
                             agent, item.chat, sid=sid, title=identity["name"], mention=item.mention,
-                            role=item.role,
-                            model=item.pending_model, display_name=item.pending_name, selected=item.model,
-                            runtime=item.pending_runtime, thinking=item.pending_thinking)
-                        item.pending_model = item.pending_name = item.pending_runtime = item.pending_thinking = None
-                        if not ready:
-                            item.step = "gateway"
-                            name = self.platform.wait_for_agent(agent)
-                            item.display_name = name or item.display_name
-                        item.step = "session"
-                        self.platform.session(agent, item.chat)
+                            role=item.role, model=item.pending_model, display_name=item.pending_name,
+                            selected=item.model, runtime=item.pending_runtime, thinking=item.pending_thinking,
+                        ) as name:
+                            item.display_name = name
+                            item.pending_model = item.pending_name = item.pending_runtime = item.pending_thinking = None
+                            item.step = "session"
+                            self.platform.session(agent, item.chat)
+                            if item.verify_pending:
+                                item.step = "verify"
+                                self.platform.verify_manager(agent, item)
+                            item.step = "route"
+                        item.verify_pending = False
+                        item.loading_since = 0
                         # Check and report jobs StratHive created before 0.5.2; managers schedule their own now.
                         item.step = "cleanup"
                         jobs = self.platform.clear_jobs(agent)
-                        if item.verify_pending:
-                            item.step = "verify"
-                            self.platform.verify_manager(agent, item)
-                            item.verify_pending = False
-                        elif item.welcome == "existing" and not item.skills and not item.verification_warning:
+                        if item.welcome == "existing" and not item.skills and not item.verification_warning:
                             # An upgrade must not take an existing manager offline on a diagnostic failure.
                             try:
                                 self.platform.verify_manager(agent, item)
@@ -315,7 +314,14 @@ class Coordinator:
                     item.step = "ready"
             except Exception as exc:
                 item.error = getattr(exc, "code", type(exc).__name__)
-                if isinstance(exc, LedgerError):
+                if item.error == "gateway_loading":
+                    item.step = "gateway"
+                    item.loading_since = item.loading_since or int(time.time())
+                    item.error = ""
+                    item.hint = str(exc)
+                    if time.time() - item.loading_since > 300:
+                        item.hint = "仍在自动续办。请检查 Gateway 的配置重载日志、策略身份和配置锁，无需重新登记。"
+                elif isinstance(exc, LedgerError):
                     item.hint = str(exc)
                 elif item.step == "session":
                     item.hint = "请检查 Gateway 在线状态和策略 Agent 加载情况，重载后 Bridge 会自动续办。"

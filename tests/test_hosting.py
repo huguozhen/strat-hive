@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 
@@ -323,7 +324,8 @@ def test_data_agent_routes_and_privileges(host, tmp_path, monkeypatch):
     agent = "sh-012345abcdef-6"
     chat = p.group(agent, 6, "example")
     p.workspace(agent, 6)
-    p.bind(agent, chat, sid=6, title="example")
+    with p.binding(agent, chat, sid=6, title="example"):
+        p.session(agent, chat)
     cfg = json.loads(p.config_path.read_text())
     assert agent in cfg["agents"]["entries"]["data"]["tools"]["agentToAgent"]["send"]
     assert "保留七条规范" in data_notes.read_text() and agent in data_notes.read_text()
@@ -363,11 +365,17 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     assert register("other")["error"] == "runtime_mismatch"
     assert not p.token_file(agent).exists() and not p.feishu.groups
     cli = p.cli
-    monkeypatch.setattr("time.sleep", lambda _: None)
-    monkeypatch.setattr(p, "cli", lambda *args: {"agents": []} if args[2] == "agents.list" else cli(*args))
+
+    def deferred(*args):
+        if args[:3] == ("gateway", "call", "sessions.create"):
+            raise subprocess.CalledProcessError(1, args, stderr=f'Unknown agent id "{agent}"')
+        return cli(*args)
+
+    monkeypatch.setattr(p, "cli", deferred)
     result = register()
-    assert result["error"] == "gateway_not_ready" and "Gateway" in result["hint"]
+    assert result["step"] == "gateway" and not result["error"] and "自动续办" in result["hint"]
     assert not p.sessions
+    assert result["chat"] not in json.loads(p.config_path.read_text())["channels"]["feishu"]["groupAllowFrom"]
     monkeypatch.setattr(p, "cli", cli)
     result = host.sync(sid)
     assert result["step"] == "ready" and result["display_name"] == "王经理"
@@ -658,3 +666,56 @@ print('ok')
     atomic(token_file, valid)
     assert host.register(sid, "external", transfer=True)["step"] == "ready"
     run(False)
+
+
+def test_channel_reload_does_not_delay_new_agent_or_welcome(host, ledger, monkeypatch):
+    """Simulate Gateway deferring Feishu changes while background exec sessions run (#76)."""
+    from strathive.coordination.supervision import follow_up
+
+    sid = ledger.create_strategy("网格")["id"]
+    p = host.platform
+    live = json.loads(p.config_path.read_text())
+    write, cli = p._write, p.cli
+
+    def reload(previous, cfg):
+        nonlocal live
+        text = write(previous, cfg)
+        if cfg["channels"] == live["channels"]:
+            live = json.loads(p.config_path.read_text())
+        return text
+
+    def gateway(*args):
+        if args[:3] == ("gateway", "call", "agents.list"):
+            return {"agents": [{"id": name} for name in live["agents"]["entries"]]}
+        if args[:3] == ("gateway", "call", "sessions.create"):
+            assert json.loads(args[-1])["agentId"] in live["agents"]["entries"]
+        return cli(*args)
+
+    monkeypatch.setattr(p, "_write", reload)
+    monkeypatch.setattr(p, "cli", gateway)
+    result = host.register(sid, "managed", model="openai/demo", runtime="codex", thinking="high")
+    assert result["step"] == "ready", (result["step"], result["error"])
+    assert live["agents"]["entries"][result["agent"]]["model"] == "openai/demo"
+    assert result["chat"] in json.loads(p.config_path.read_text())["channels"]["feishu"]["groupAllowFrom"]
+    follow_up(host, sid, 0)
+    follow_up(host, sid, 0)
+    assert len(p.turns) == len(p.feishu.groups) == 1
+
+
+def test_concurrent_config_change_during_binding_is_preserved(host, ledger, monkeypatch):
+    sid = ledger.create_strategy("网格")["id"]
+    p = host.platform
+    session = p.session
+
+    def edit(agent, chat):
+        session(agent, chat)
+        cfg = json.loads(p.config_path.read_text())
+        cfg["agents"]["entries"]["main"]["name"] = "用户设置"
+        p.config_path.write_text(json.dumps(cfg))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(p, "session", edit)
+        result = host.register(sid, "managed")
+    assert result["error"] == "config_conflict" and not p.turns
+    assert host.sync(sid)["step"] == "ready" and len(p.feishu.groups) == 1
+    assert json.loads(p.config_path.read_text())["agents"]["entries"]["main"]["name"] == "用户设置"

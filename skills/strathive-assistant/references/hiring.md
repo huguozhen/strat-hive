@@ -23,7 +23,7 @@
 ## 托管入职
 
 1. 经理是独立、长期存在的 Agent，临时子 Agent 可协助研究。用 `strathive_host` 的 `register`，例如 `{"op":"register","strategy":42,"mode":"managed","model":"openai/demo","runtime":"codex","thinking":"high","display_name":"研究经理"}`。替换示例，运行时分别为 `openclaw`、`claude-cli`、`codex`。尽量同时提供已核实的完整模型名、运行时和支持的档位。仅改称呼时保留已有模型设置。
-2. 根据 `error` 和 `hint` 处理实际故障，不索取凭证。`verification_warning` 提示 Skill、会话元数据或推理强度需要核实，照实说明，不要求重办。原生运行时的登录以实际运行结果核实，不能凭 `models status` 判定未登录。Bridge 配置独立身份与工作区，建飞书私有群、绑定路由，核实两项 Skill、群会话模型、运行时和推理强度。用 `list` 查看续办进度。建群结果未知时先核对已有群，禁止重复建档、邀请或签发。
+2. 根据 `error` 和 `hint` 处理实际故障，不索取凭证。`verification_warning` 提示 Skill、会话元数据或推理强度需要核实，照实说明，不要求重办。原生运行时的登录以实际运行结果核实，不能凭 `models status` 判定未登录。Bridge 配置独立身份与工作区，建飞书私有群、绑定路由，核实两项 Skill、群会话模型、运行时和推理强度。用 `list` 查看续办进度。`step=gateway` 且无错误时，群已建好，Bridge 正自动接入新成员并安排首次问候。不要要求用户重聘、清理后台任务或重启。飞书群收信权限可能稍后生效，迎新已投递不代表群里已经能收信。建群结果未知时先核对已有群，禁止重复建档、邀请或签发。
 3. 仅 `step=ready` 表示登记已就绪。核对 `skills` 中的 `strathive-manager-openclaw` 和 `strathive-data-service`、`effective_thinking` 及实际回复。若出现覆盖或不匹配，核对原群会话，保留历史。缺消费 Skill 时由运维检查共享安装，不安装维护角色或上游凭证。
 4. Bridge 自动把初始化提示送到新经理的群会话。经理先读工作区 TOOLS.md 和两个 Skill，核对策略并在群内问好，方向未定时等待用户指定，已有明确方向先建自主唤醒。不要再通过 sessions_send 重发初始化。若用户已明确方向但尚未传达，等首次回复后用 `route` 和 `sessions_send` 单独补充方向。
 5. `welcome` 的 pending、sending、sent、existing 分别表示待投递、处理中、群投递成功、沿用原经理。unknown、failed 或 suppressed 时先核对群消息和最近运行，只有确认未送达且原任务已结束时才用 `retry_welcome` 加策略编号重试。更名、换模型和升级不重复迎新。

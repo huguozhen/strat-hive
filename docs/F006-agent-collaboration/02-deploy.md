@@ -80,7 +80,7 @@ uv run --locked python -m strathive.coordination serve --config "$D/config.json"
 - 在隔离账本和专用测试群执行 `strathive remote notify test desk`。检查飞书收到测试原文，测试消息不可用于操作指令。收不到消息先检查应用权限、群白名单、订阅密钥和游标。生产环境仅核查已有回执和授权，不在业务群试发或加急。
 - 管家先按[聘请流程](../../skills/strathive-assistant/references/hiring.md)核对名称、描述、运行时、模型和推理强度。建档后调用 `strathive_host`，例如 `{"op":"register","strategy":42,"mode":"managed","runtime":"codex","thinking":"high","model":"openai/demo","display_name":"研究经理"}`。将示例模型替换为实例已配置的完整模型名。Claude Code 的运行时为 `claude-cli`。原生运行时为 `openclaw`。填写 `thinking` 后核对群会话的 `effective_thinking`。
 - Bridge 安装 `strathive-manager-openclaw`，优先复用共享的 `strathive-data-service`。登记时核对实际会话和两项 Skill，首次自动触发经理入职。核对经理能查本策略、在群里问好、方向确定后能自主唤醒。登记工具不接收检查间隔和汇报时间。经理自己管理计划，Bridge 在同步时核对下一次计划和实际运行记录。
-- 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。管家写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。网关可能等对话结束才载入配置。若暂时处于 session 步骤，等下一轮重查。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
+- 通过 list 或 `uv run --locked python -m strathive.coordination status --config "$D/config.json"` 查看登记及失败步骤。管家写生命周期后立即通知同步，后台每轮完成后最多等待 60 秒。策略身份与路由先加载，群会话通过后单独更新飞书白名单，避免通道重载延迟新成员入职。若 Gateway 尚未识别身份，Bridge 显示正在接入，迎新线程会自动续办。飞书收信权限可能稍后生效，分别核对迎新投递和群内实际收信。看业务活动与监控超期用 strategy_query，查唤醒和投递用 `openclaw-strathive cron runs --id JOB_ID`。收到消息不表示策略已经执行交易。
 - 在中台群引用通知并 @ 机器人，或写明指令编号，例如「#42 这笔算了，行情不对」。说「刚买了五百，三块二左右」时应追问精确价格、实际时间和券商回单等缺项。追问后十分钟内可直接 @ 补充。图片识别取决于通道和模型，不能识别就补文字。
 - 核对预览中的指令、操作与数据后，单独 @ 发送预览给出的 `确认 确认码`，不要引用。每个群同时保留一份预览，十分钟后或新的普通反馈到达时失效。用户回复和回单会进入中台模型，请核对模型及数据保留配置。
 - 更正、作废、待归属和认领单独发起。确认结果未知时先查询账本，不能换请求号重做。收到真实回单优先核对成交时间和当时条款。升级时重新运行安装步骤同步插件、工作区和工具权限并重启网关及协调进程。
