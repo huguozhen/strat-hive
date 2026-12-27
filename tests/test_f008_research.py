@@ -274,7 +274,9 @@ def test_research_shared_in_activities_reports_and_recovered_receipts(user_flow,
     assert "observed" in str(scoped("advisory_query", dict(strategy_id=sid)))
     assert code(lambda: scoped("advisory_check", args)) == "forbidden"
     owner.call("owner_assignment", dict(strategy_id=sid, agent=advisor.principal.name, active=True, request_id="hire"))
-    assert code(lambda: main("advisory_check", args)) == "forbidden"
+    # A new advisor does not invalidate the owner's original receipt.
+    assert main("advisory_check", args) == original
+    assert code(lambda: scoped("advisory_check", dict(args, request_id="another"))) == "forbidden"
     archive = advisor.call("advisory_review_save", dict(report, start=start, as_of=clock.advance()))
     assert "internal research" in str(archive["snapshot"]["advisory"])
     assert "observed" in str(advisor.call("advisory_query", dict(strategy_id=sid)))
