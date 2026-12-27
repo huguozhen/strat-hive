@@ -50,7 +50,7 @@ def instructions(cfg, root, owner, agent):
         "`Authorization: Bearer <STRATHIVE_TOKEN>` 请求上述地址，禁用代理和重定向。"
         "用 `GET /api/v2/tools` 查工具，独立 Data 用 `POST /data/v1/products` 传 `{}` 查产品。"
         "不打印、保存或转发令牌，不运行不可信代码。账本只用 strathive_call。\n\n"
-        "盯盘脚本改用下列命令启动，可查各策略账本，内部唤醒和本群直发只限当前任职。"
+        "盯盘脚本改用下列命令启动，账本查询、内部唤醒和本群直发只限当前任职。"
         "先读本角色 Skill 的 references/watch.md，信号不代表用户授权。"
         "保持前台运行，凭证撤销或任期结束时启动器会停止脚本。\n\n"
         f"```sh\n{command} --watch my_watch.py\n```\n\n"

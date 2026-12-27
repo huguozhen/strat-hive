@@ -66,8 +66,8 @@ ROLES = {
 # fills and administration stay MCP-only.
 HTTP_ONLY = GRANTS["history_route"] | GRANTS["history_repair"] | {"history_routes", "market_close_review", "history_directory", "history_minutes"}
 HTTP_GRANTS = frozenset({"history_route", "history_repair", "market_read", "market_watch", "strategy_read", "account_read", "strategy_decide"})
-# Any ledger identity may read the household's business records. Market-only
-# integrations and the internal signing credential are not ledger users.
+# Household reads are for general business identities. A strategy mandate
+# stays local even on previously issued credentials and unattended runs.
 BUSINESS_GRANTS = frozenset(GRANTS) - {"market_read", "market_watch", "owner_bridge", "history_route", "history_repair"}
 # Explicit read operations only. Starting an export, subscribing and signed
 # write previews have side effects or confer capabilities.
@@ -86,12 +86,17 @@ class Principal:
     all_objects: bool = False
 
     @property
-    def reads(self):
+    def shared_reads(self):
+        if self.grants & {"strategy_decide", "strategy_edit", "strategy_assist"}:
+            return frozenset()
+        # Also respect explicitly scoped strategy readers without write rights.
+        if self.strategies and not self.accounts and not self.all_objects and "strategy_read" in self.grants:
+            return frozenset()
         return READ_TOOLS if self.grants & BUSINESS_GRANTS else frozenset()
 
     @property
     def tools(self):
-        return self.reads.union(*(GRANTS[g] for g in self.grants))
+        return self.shared_reads.union(*(GRANTS[g] for g in self.grants))
 
     def reader(self):
         """Request-local read view. Never alter the actor used by later writes."""
@@ -100,7 +105,7 @@ class Principal:
     @property
     def http_tools(self):
         """HTTP tools this agent may call: role-specific writes stay MCP-only."""
-        return self.reads.union(*(GRANTS[g] for g in self.grants & HTTP_GRANTS))
+        return self.shared_reads.union(*(GRANTS[g] for g in self.grants & HTTP_GRANTS))
 
     def transition(self, action):
         allowed = frozenset().union(*(TRANSITIONS.get(g, ()) for g in self.grants))
@@ -123,12 +128,12 @@ class Principal:
 
     def edit_scope(self, strategy_id):
         """Strategies are deployment objects: an agent edits one only when it was named in the grant."""
-        require(self.all_objects or strategy_id in self.strategies, "strategy outside grant", "forbidden")
+        require(self.all_objects or strategy_id in self.strategies, "只能访问所负责的策略，跨策略查询请由本人联系管家。", "forbidden")
 
     def strategy(self, tx, strategy_id):
         strategy = self.lookup(tx, "strategy", strategy_id)
         require(self.all_objects or strategy_id in self.strategies or strategy["account_id"] in self.accounts,
-                "strategy outside grant", "forbidden")
+                "只能访问所负责的策略，跨策略查询请由本人联系管家。", "forbidden")
         return strategy
 
 

@@ -312,7 +312,7 @@ def build_app(app, *, listen=(("127.0.0.1", 8765),), allowed_hosts=(), registry=
     async def product(request: Request):
         try:
             principal = program_request(request)
-            require("market_read" in principal.grants or principal.reads, "market_read required", "forbidden")
+            require("market_read" in principal.grants or principal.shared_reads, "market_read required", "forbidden")
             require(isinstance(market, Proxy), "Data unavailable", "source_unavailable")
             server.take_rate(principal)
             arguments = await read_arguments(request)

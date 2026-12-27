@@ -171,7 +171,7 @@ class PerformanceTools:
     def _period_save(self, strategy_id, request_id, scope, content, previous_id, expected_signature,
                      *, advisory=False, kind="review"):
         require(can_research(self.principal, strategy_id), "private strategy scope required", "forbidden")
-        self._strategy(strategy_id)
+        strategy = self._strategy(strategy_id)
         scheduled = advisory and "delivery" in content
         if scheduled and content["delivery"] != "silent":
             require(self.app.performance_stage.delivery_enabled, "scheduled delivery disabled", "unavailable")
@@ -191,7 +191,7 @@ class PerformanceTools:
             return periods.save(app, tx, strategy_id, scope, expected_signature, previous_id, content,
                                 advisory=advisory, kind=kind)
         result = self._write("period.save", request_id, args, apply, catalog=False)
-        view = self._review_view(result)
+        view = self._review_view(strategy, result)
         return dict(view, first_save=first_save) if scheduled else view
 
     def performance_compare(self, strategy_ids: list[int], start_date: Day, end_date: Day,

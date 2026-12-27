@@ -165,8 +165,8 @@ def install(root, output):
     def grant(name: str = typer.Argument(..., help="Agent 名称，用于审计。"),
               grants: list[str] = typer.Option([], "--grant", help="授权组，可重复。"),
               role: list[str] = typer.Option([], "--role", help="可选的角色预设有 assistant（管家）、instruction（指令中台）、strategy（单策略投资经理）和 advisor（用户决策策略的投资助理）。"),
-              account: list[int] = typer.Option([], "--account", help="写入范围内的账户 ID，可重复。业务查询共享。"),
-              strategy: list[int] = typer.Option([], "--strategy", help="写入范围内的策略 ID，可重复。业务查询共享。"),
+              account: list[int] = typer.Option([], "--account", help="写入范围内的账户 ID，可重复。"),
+              strategy: list[int] = typer.Option([], "--strategy", help="策略 ID，可重复。经理和助理仅读写任职策略。"),
               all_objects: bool = typer.Option(False, help="写入范围覆盖本部署全部账户和策略。"),
               rotate: bool = typer.Option(False, help="签发新令牌，旧令牌立即失效。"),
               token_file: Path | None = typer.Option(None, help="写入新令牌的文件，权限 600。")):

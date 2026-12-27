@@ -40,7 +40,7 @@ def test_scoped_funding_and_phase_profit(ledger):
     assert ledger.accounts(account)["current"]["cash"] == "15000.00"
     query = manager.call("strategy_query", dict(strategy_id=sid))
     assert [f["cash_delta"] for f in query["assets"]["cash_flows"]] == ["5000.00", "-3000.00"]
-    assert query["identity"]["account_id"] == account
+    assert "account_id" not in query["identity"]
     feed = manager.call("event_feed", dict(after=0, names=["strategy.cash_flow"]))
     assert len(feed["events"]) == 2 and "unallocated_cash" not in str(feed)
     ledger.liquidate_strategy(sid, result["revision"], "退出")

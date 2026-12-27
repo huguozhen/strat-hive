@@ -40,15 +40,15 @@ def two_strategies(ledger):
     return clock, account, strategy, other
 
 
-def test_shared_reads_do_not_widen_write_grants(ledger):
+def test_strategy_reads_and_writes_stay_in_the_same_mandate(ledger):
     clock, account, strategy, other = two_strategies(ledger)
     scoped = Business(ledger, agent("strategy_read", "strategy_decide", strategies=[strategy]), KEY)
-    assert {r["id"] for r in scoped.call("strategy_query", {})} == {strategy, other}
-    assert "ledger_trust" in scoped.call("strategy_query", {"strategy_id": strategy})["monitoring"]
-    assert scoped.call("strategy_query", {"strategy_id": other})["identity"]["account_id"] == account
-    assert scoped.call("strategy_query", {"strategy_id": other, "view": "definition"}) == ledger.strategies(other)["definition"]
-    assert code(lambda: scoped.call("strategy_query", {"strategy_id": 999})) == "not_found"
-    assert scoped.call("account_query", {})[0]["id"] == account
+    assert [r["id"] for r in scoped.call("strategy_query", {})] == [strategy]
+    assert "ledger_trust" not in scoped.call("strategy_query", {"strategy_id": strategy})["monitoring"]
+    # An agent cannot tell another strategy from a missing one.
+    assert code(lambda: scoped.call("strategy_query", {"strategy_id": other})) == "forbidden"
+    assert code(lambda: scoped.call("strategy_query", {"strategy_id": 999})) == "forbidden"
+    assert code(lambda: scoped.call("account_query", {})) == "forbidden"
     assert code(lambda: scoped.call("db_backup", {})) == "not_found"
 
     terms = {"valid_from": clock.at, "valid_until": "2026-11-02T15:00:00+08:00",
@@ -65,7 +65,7 @@ def test_shared_reads_do_not_widen_write_grants(ledger):
     assert steward.call("instruction_transition", reject)["status"] == "rejected"
     assert [e["name"] for e in scoped.call("event_feed", {"after": 0})["events"]] == \
         ["instruction.submitted", "instruction.rejected"]
-    assert not scoped.call("event_feed", {"after": 0, "strategy_id": other})["events"]
+    assert code(lambda: scoped.call("event_feed", {"after": 0, "strategy_id": other})) == "forbidden"
     account_agent = Business(ledger, agent("account_read", "strategy_read", accounts=[account]), KEY)
     assert {r["id"] for r in account_agent.call("strategy_query", {})} == {strategy, other}
     assert "monitoring" in account_agent.call("strategy_query", {"strategy_id": strategy})
@@ -148,7 +148,7 @@ def test_weekly_review_traces_fill_to_last_weeks_plan(ledger):
     assert [d["trade_id"] for d in snapshot["execution"]["deviations"]] == [fill["id"]]
     assert "price_above_maximum" in snapshot["execution"]["deviations"][0]["deviations"]
     assert snapshot["performance"]["return_basis"] == "since_strategy_opening"
-    assert "ledger_trust" in snapshot["performance"]
+    assert "ledger_trust" not in snapshot["performance"]
     assert reviewer.call("review_query", {"strategy_id": strategy, "review_id": review["id"]}) == {**review, "stale": False}
 
 
@@ -222,19 +222,19 @@ def test_mcp_client_sees_only_granted_tools(service):
                 names = {tool.name for tool in (await client.list_tools()).tools}
                 added = await client.call_tool("strategy_activity_add", {
                     "strategy_id": strategy, "kind": "no_signal", "request_id": "obs-1", "summary": "五根 1m 无突破"})
-                accounts = await client.call_tool("account_query", {})
+                denied = await client.call_tool("account_query", {})
                 typo = await client.call_tool("strategy_activity_add", {
                     "strategy_id": strategy, "kind": "no_signal", "request_id": "obs-2", "evidnce": {}})
                 hidden = await client.call_tool("strategy_query", {"strategy_id": strategy + 100})
-                return names, added, accounts, typo, hidden
+                return names, added, denied, typo, hidden
 
-    names, added, accounts, typo, hidden = asyncio.run(session())
+    names, added, denied, typo, hidden = asyncio.run(session())
     error = lambda result: result.isError and json.loads(result.content[0].text)
     assert error(typo)["code"] == "invalid_input" and "evidnce" in error(typo)["message"]
-    assert error(hidden)["code"] == "not_found"
-    assert names == (access.READ_TOOLS - access.HTTP_ONLY) | access.GRANTS["strategy_manage"]
+    assert error(hidden)["code"] == "forbidden"
+    assert names == access.GRANTS["strategy_read"] | access.GRANTS["strategy_manage"]
     assert not added.isError and added.structuredContent["result"]["source"] == "hermes"
-    assert not accounts.isError and accounts.structuredContent["result"]
+    assert error(denied)["code"] == "forbidden"
 
     probe = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     headers = {"Accept": "application/json, text/event-stream"}
@@ -334,12 +334,12 @@ def test_strategy_grants_name_their_strategies(ledger):
     clock, account, strategy = setup_strategy(ledger)
     other = ledger.create_strategy("另一策略")["id"]
     author = Business(ledger, Principal("author", frozenset({"strategy_read","strategy_edit"}), strategies=frozenset({strategy})), KEY)
-    assert {s["id"] for s in author.call("strategy_query", {})} == {strategy, other}
+    assert [s["id"] for s in author.call("strategy_query", {})] == [strategy]
     current = author.call("strategy_query", {"strategy_id": strategy})
     edited = author.call("strategy_update", {"strategy_id": strategy, "expected_revision": current["identity"]["revision"],
                                              "description": "v2", "request_id": "e"})
     assert edited["version"]["number"] == 1
-    assert author.call("strategy_query", {"strategy_id": other})["identity"]["id"] == other
+    assert code(lambda: author.call("strategy_query", {"strategy_id": other})) == "forbidden"
     assert code(lambda: author.call("strategy_update", {"strategy_id": other, "expected_revision": 1,
                                                          "request_id": "x"})) == "forbidden"
     assert code(lambda: author.call("strategy_create", {"title": "新", "request_id": "c"})) == "forbidden"

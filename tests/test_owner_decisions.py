@@ -295,6 +295,11 @@ def test_bridge_real_mcp_simulated_feishu_on_carryover(service, host, tmp_path, 
     ctx = dict(agent=bridge.host.registry.name(sid), session=bridge.host.route(sid), sender="owner")
     tools = invoke(ctx, "tools/list")
     assert "owner_prepare" in tools and "instruction_submit" not in tools
+    assert {"daily_report", "account_query", "pending_fill_query"}.isdisjoint(tools)
+    assert [row["id"] for row in invoke(ctx, "strategy_query")] == [sid]
+    assert code(lambda: invoke(ctx, "strategy_query", strategy_id=new["id"])) == "forbidden"
+    assert code(lambda: invoke(ctx, "account_query")) == "forbidden"
+    assert len(invoke(dm, "strategy_query")) > 1
     assert "action_inputs" in invoke(ctx, "tools/list", name="owner_prepare")["owner_prepare"]
     review = invoke(ctx, "advisory_check", **check(sid))
     assert review["intent_id"] == 1

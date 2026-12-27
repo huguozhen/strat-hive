@@ -32,7 +32,7 @@ def test_steward_funds_same_draft_and_agent_commits_once(ledger):
     assert author.call("strategy_update", dict(update, request_id="u2", expected_revision=3))["revision"] == 3
     child = steward.call("strategy_fork", dict(title="B", source_strategy_id=ident, from_revision=3, request_id="f"))
     assert child["account_id"] is None and child["definition"] == update["definition"]
-    assert author.call("strategy_query", dict(strategy_id=child["id"]))["identity"]["id"] == child["id"]
+    assert code(lambda: author.call("strategy_query", dict(strategy_id=child["id"]))) == "forbidden"
     assert ledger.accounts(account["id"])["current"]["unallocated_cash"] == "200.00"
 
 
@@ -130,7 +130,7 @@ def test_preview_checks_all_affected_strategies(ledger):
     ledger.close_strategy(strategy, clock.advance(), successor)
     request = dict(trade_id=trade["id"], changes={"price": "3"}, reason="correct")
     limited = Business(ledger, agent("strategy_read", "trade_change", strategies=[strategy]), KEY)
-    assert "successor_strategy_id" in limited.call("strategy_query", dict(strategy_id=strategy))["assets"]["closing"]
+    assert "successor_strategy_id" not in limited.call("strategy_query", dict(strategy_id=strategy))["assets"]["closing"]
     assert code(lambda: limited.call("trade_correct_preview", request)) == "forbidden"
     admin = Business(ledger, agent("trade_change", accounts=[account]), KEY)
     result = admin.call("trade_correct_preview", request)

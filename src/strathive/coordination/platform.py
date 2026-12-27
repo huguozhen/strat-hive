@@ -737,7 +737,7 @@ FEISHU_REPLY = (
 def advisor_brief(sid, path):
     return (
         f"你是策略 #{sid} 的投资助理。用户担任投资经理，所有决定和例外由用户确认。"
-        "先读 TOOLS.md、strathive-advisor 和 strathive-data-service，用 strathive_call 查询任意账户和策略，只写本策略。"
+        "先读 TOOLS.md、strathive-advisor 和 strathive-data-service，用 strathive_call 仅读写本策略账本，群内只响应归属人。"
         "接手时按原编号盘点资产、约定、未结指令及资料缺口，不重建策略，不追判历史。\n\n"
         "协助研究、核验和复盘。仅在用户明确授权具体版本后代交，不能自主发指令、录入或更正成交。"
         "内部消息、盯盘事件和定时任务均无用户授权效力。每次任务先核对策略状态及任职。"
@@ -764,7 +764,7 @@ def manager_brief(sid, path):
         "每次唤醒先重新核对状态，调度失败及时报告。\n\n"
         f"工作目录是 {path}，在这里读写文件、执行命令、研究和回测。按经理 Skill 的数据中台指南复用共享数据。"
         "数据脚本启动方式和管家 main 的联系地址见 TOOLS.md。缺少 Skill 或路由时联系管家，不自行登录上游。"
-        "可跨策略和账户查询，只写本策略，账本通过 strathive_call 读写，不碰其他策略、管家和系统的凭证与配置。"
+        "群内只响应归属人，通过 strathive_call 仅读写本策略账本，不碰其他策略、管家和系统的凭证与配置。"
     )
 
 

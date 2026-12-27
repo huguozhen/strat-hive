@@ -63,7 +63,7 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
                 require(self.ledger, 'omit strategy_id', 'ledger_unavailable')
                 self._strategy(values['strategy_id'])
             return self.market.call(self.principal, tool, values, self.preview_key, self.ledger)
-        if tool in self.principal.reads and tool not in MARKET_TOOLS:
+        if tool in self.principal.shared_reads and tool not in MARKET_TOOLS:
             view = Business(self.app, self.principal.reader(), self.preview_key, self.market, ledger=self.ledger)
             return getattr(view, tool)(**values)
         return getattr(self, tool)(**values)
@@ -141,18 +141,34 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
         if view == 'versions':
             return self.app.versions(strategy_id, version)
         if view == 'monitoring':
-            return self.app.assess_strategy(strategy_id, as_of, offline=offline)
+            return self._monitoring_view(strategy, self.app.assess_strategy(strategy_id, as_of, offline=offline))
         result = self.app.strategies(strategy_id)
         if view == "history":
             return {"versions": result["version_timeline"], "states": result["state_history"]}
         origin = result["origin"]
+        if origin and not self._account_view(strategy) and origin["source_strategy_id"] not in self.principal.strategies:
+            origin = {"snapshot_digest": origin["snapshot_digest"]}
         from strathive.core.strategies import method_digest
         history = result["version_timeline"]
-        return dict(identity=self._identity(result), assets=result["current"], origin=origin, exit=result["exit"],
+        return dict(identity=self._identity(result), assets=self._assets_view(strategy, result["current"]), origin=origin, exit=result["exit"],
                     method=dict(version=(result["version"] or {}).get("number"), digest=method_digest(result["definition"]),
                                 effective_at=history[-1]["effective_at"] if history else None),
-                    monitoring=result["monitoring"],
+                    monitoring=self._monitoring_view(strategy, result["monitoring"]),
                     opening_valuations=result["opening_valuations"], incoming_valuations=result["incoming_valuations"])
+
+    def _assets_view(self, strategy, assets):
+        closing = (assets or {}).get("closing")
+        if closing and not self._account_view(strategy) and closing.get("successor_strategy_id") not in self.principal.strategies:
+            return {**assets, "closing": {k: v for k, v in closing.items() if k != "successor_strategy_id"}}
+        return assets
+
+    def _monitoring_view(self, strategy, status):
+        """Unassigned fills and reconciliation belong to the account."""
+        if self._account_view(strategy):
+            return status
+        issues = [{k: v for k, v in i.items() if k != "account_id"} for i in status["issues"]
+                  if "reconciliation_id" not in i and "fact_id" not in i]
+        return {**{k: v for k, v in status.items() if k not in ("ledger_trust", "account_id")}, "issues": issues}
 
     def _identity(self, strategy):
         keys = ["id", "name", "description", "status", "revision", "purpose", "started_at", "closed_at"]
@@ -661,9 +677,9 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
     def valuation_query(self, account_id: int | None = None, strategy_id: int | None = None, offline: bool = False):
         require((account_id is None) != (strategy_id is None), "choose one target")
         if strategy_id is not None:
-            self._strategy(strategy_id)
+            strategy = self._strategy(strategy_id)
             assets = self.app.valuation(strategy_id=strategy_id, offline=offline)['current']
-            return assets
+            return self._assets_view(strategy, assets)
         self.principal.account(account_id)
         return self.app.valuation(account_id=account_id, offline=offline)
 
@@ -681,8 +697,15 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
         return self.app.daily_report(day, offline=offline)
 
     def strategy_performance(self, strategy_id: int, as_of: str | None = None, offline: bool = False):
-        self._strategy(strategy_id)
-        return self.app.strategy_performance(strategy_id, as_of=as_of, offline=offline)
+        strategy = self._strategy(strategy_id)
+        return self._performance_view(strategy, self.app.strategy_performance(strategy_id, as_of=as_of, offline=offline))
+
+    def _performance_view(self, strategy, row):
+        if self._account_view(strategy):
+            return row
+        result = {k: v for k, v in row.items() if k not in ("ledger_trust", "account_id")}
+        result["assets"] = self._assets_view(strategy, result.get("assets"))
+        return result
 
     def review_save(self, strategy_id: int, request_id: str, kind: Literal['review','performance']='review',
                     as_of: str | None = None, content: ReviewContent | None = None, offline: bool = False,
@@ -697,19 +720,24 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
         require(kind in {'review', 'performance'} and (content is None or isinstance(content, dict)),
                 "invalid review kind or content")
         args = dict(strategy_id=strategy_id, kind=kind, as_of=as_of, content=content, offline=offline, previous_id=previous_id)
-        self._strategy(strategy_id)
+        strategy = self._strategy(strategy_id)
         def prepare():
             performance, signature = self.app._performance(strategy_id, as_of, offline)
             return dict(performance=performance, signature=signature)
         result = self._write('strategy.review.save', request_id, args,
                              lambda app, tx, **context: app._save_review(tx, **args, **context), prepare)
-        return self._review_view(result)
+        return self._review_view(strategy, result)
 
     def _account_view(self, strategy):
         return self.principal.all_objects or strategy['account_id'] in self.principal.accounts
 
-    def _review_view(self, row):
-        if row and row["content"].get("scheduled_by") and not self.app.performance_stage.can_deliver(row["snapshot"]):
+    def _review_view(self, strategy, row):
+        if not row:
+            return row
+        snapshot = row["snapshot"]
+        if "performance" in snapshot and not self._account_view(strategy):
+            row = dict(row, snapshot=dict(snapshot, performance=self._performance_view(strategy, snapshot["performance"])))
+        if row["content"].get("scheduled_by") and not self.app.performance_stage.can_deliver(row["snapshot"]):
             return dict(row, delivery_enabled=False)
         return row
 
@@ -719,13 +747,13 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
         from strathive.application.periods import changes, status
         with self.app.store.transaction() as tx:
             ownership.check_credentials(tx, self.principal)
-            self.principal.strategy(tx, strategy_id)
+            strategy = self.principal.strategy(tx, strategy_id)
             cache = {}
             if review_id is not None:
                 require(limit is None and before_id is None, "omit pagination for a single review")
                 def read(key):
                     found = tx.find("strategy_review", strategy_id=strategy_id, id=key)
-                    return self._review_view(status(self.app, tx, found[0], cache=cache)) if found else None
+                    return self._review_view(strategy, status(self.app, tx, found[0], cache=cache)) if found else None
                 row = read(review_id)
                 if compare_id is None:
                     return row
@@ -741,7 +769,7 @@ class Business(OwnerTools, MarketTools, AdvisoryTools, AdjustmentTools, ArchiveT
             items = []
             while True:
                 rows = tx.review_page(strategy_id, before_id, size + 1)
-                items.extend(self._review_view(status(self.app, tx, row, cache=cache))
+                items.extend(self._review_view(strategy, status(self.app, tx, row, cache=cache))
                              for row in rows[:size])
                 before_id = items[-1]["id"] if len(rows) > size else None
                 if limit is not None:

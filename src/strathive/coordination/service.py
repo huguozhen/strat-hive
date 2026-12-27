@@ -227,7 +227,8 @@ class Bridge:
         if tool in ownership.TOOLS:
             return self._owner_tool(payload, item)
         require(tool == "tools/list" or schedule or tool in access.Principal(agent, frozenset(access.ROLES[role])).tools,
-                "当前角色无此写入权限，请由管家或指令中台办理。", "forbidden")
+                "当前角色只可查询本策略，账户和跨策略查询请由本人联系管家。" if tool in access.READ_TOOLS
+                else "当前角色无此写入权限，请由管家或指令中台办理。", "forbidden")
         call = mcp_client(self.url, self.platform.token_file(agent))
         trusted = role == "advisor" and owner and session == f"agent:{agent}:feishu:group:{item.chat}"
         if schedule:

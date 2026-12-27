@@ -29,7 +29,7 @@ PURPOSES = {
     "paused": {"risk", "review"},
     "liquidating": {"risk", "review", "exit"},
 }
-READ = access.READ_TOOLS
+READ = access.READ_TOOLS & (access.GRANTS["strategy_read"] | access.GRANTS["market_read"] | {"market_watch_status"})
 
 
 def _time(value):
@@ -108,7 +108,7 @@ class Watch:
     def _read(self, action, token, name, args):
         require(isinstance(args, dict) and isinstance(name, str), "invalid query")
         if action == "read":
-            require(name in READ, "watch read not granted", "forbidden")
+            require(name in READ, "盯盘脚本只可查询本策略账本和公共行情。", "forbidden")
             path = "/api/v2/tools/" + name
         else:
             require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,119}", name), "invalid data product")

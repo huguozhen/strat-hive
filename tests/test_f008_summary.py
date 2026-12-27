@@ -94,7 +94,10 @@ def test_four_strategies_summary_and_exclusions(weekly, ledger, monkeypatch):
     for original, short in zip(full["included"], brief["included"]):
         assert all(short[k] == original[k] for k in ("strategy_id", "profit", "return_rate", "drawdown"))
         assert not {"assessment", "attribution"} & short.keys()
-    assert client(ledger, sid)("performance_compare", dict(**args, view="summary")) == brief
+    manager = client(ledger, sid)
+    assert code(lambda: manager("performance_compare", dict(**args, view="summary"))) == "forbidden"
+    own = manager("performance_compare", dict(args, strategy_ids=[sid], view="summary"))
+    assert [row["strategy_id"] for row in own["included"]] == [sid]
     run("issue_record", occurred_at=D2+"T11:00:00", source="broker", kind="other", reference="check",
         evidence="receipt", reason="late", request_id="issue")
     result = compare(view="summary")
