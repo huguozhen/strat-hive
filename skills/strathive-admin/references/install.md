@@ -152,7 +152,7 @@ strathive remote notify add desk --agent desk --url http://127.0.0.1:8644/webhoo
 strathive-bridge install --config "$D/config.json" --dry-run
 ```
 
-`feishu_shared` 表示飞书白名单里还有其他人。请用户决定：移除其他人，或者另建一个专用的 OpenClaw profile 和机器人。确认后安装并检查：
+`feishu_shared` 表示飞书发送人授权中还有其他人。请用户决定：移除其他人，或者另建一个专用的 OpenClaw profile 和机器人。确认后安装并检查：
 
 ```sh
 strathive-bridge install --config "$D/config.json"
@@ -329,4 +329,4 @@ Remote 的 delivered 只表示 Bridge 接收。核对 desk.db 中 main_card 的 
 
 1. 按经理选择 openclaw、codex 或 claude-cli，保留共享默认值。使用 codex 时通过 openclaw plugins list 检查插件，缺失时安装官方 @openclaw/codex 并启用 codex。按所选认证方式执行 openclaw models auth login --provider openai，或按插件配置核对 Codex 登录及 homeScope。使用 claude-cli 时检查服务 PATH 和上文 Anthropic 认证。不要把凭证发给管家。共享模型有其他使用者时先核对影响。
 2. Bridge 在运行时优先用管家的 strathive_host register。用 CLI 时需先停协调进程，以 strathive-bridge register --config 配置路径 --strategy 5 --mode managed --model 提供商/模型 --runtime codex --thinking high --display-name 自由探索经理 登记。登记前只核对配置，Gateway 加载后核对实际会话。用 verification_warning 排查 Skill 可见性、会话元数据和推理档位。models status --agent 可能不识别原生 Codex 的登录，勿据此重置认证。核对实际运行、迎新和群投递结果，失败时按该身份排查插件、登录及投递权限。操作完成后恢复协调进程。
-3. Bridge 先写策略身份和路由，待实际群会话可用后再更新飞书群白名单。Gateway 延迟加载新成员时，`step=gateway` 且无错误表示正在自动续办。若持续未就绪，核对配置锁、热加载设置及 Gateway 日志。无需清理后台任务或重新聘请。用 openclaw gateway call agents.list --json 和 strathive-bridge status --config 配置路径 核对。Bridge 会复用现有群并续办。通过原群确认能回复和查询本策略。换模型后检查原会话的模型覆盖及运行时绑定，必要时另开会话验证，保留原历史。
+3. Bridge 仅按绑定路由，常规入职不改飞书通道。安装时移除群 ID 清单，飞书通道及所选账号使用 groupPolicy=open，groupSenderAllowFrom 和私聊仍只允许本人。升级时核对群级 allowFrom 没有另授他人。其他人 @ 经理不会触发回复，免 @ 也不改变授权。策略群仍为本人和机器人专用，不向多人群披露资产。Gateway 延迟加载新成员时，`step=gateway` 且无错误表示正在自动续办。若持续未就绪，核对配置锁、热加载设置及 Gateway 日志。无需清理后台任务或重新聘请。用 openclaw gateway call agents.list --json 和 strathive-bridge status --config 配置路径 核对。Bridge 会复用现有群并续办。通过原群确认能回复和查询本策略。换模型后检查原会话的模型覆盖及运行时绑定，必要时另开会话验证，保留原历史。

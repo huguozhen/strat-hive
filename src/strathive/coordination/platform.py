@@ -123,6 +123,25 @@ def feishu_scopes(channel):
     return [channel] + ([account] if isinstance(account, dict) else [])
 
 
+def owner_groups(channel, owner):
+    """Route by binding, authorize by sender. Preserve unrelated bot accounts."""
+    scopes = feishu_scopes(channel)
+    for scope in scopes:
+        require(scope.get("groupSenderAllowFrom", channel.get("groupSenderAllowFrom")) == [owner]
+                and all(not group.get("allowFrom") or group["allowFrom"] == [owner]
+                        for group in (scope.get("groups") or {}).values()),
+                "verify Feishu group sender access", "feishu_shared")
+    for account in (channel.get("accounts") or {}).values():
+        if not any(account is scope for scope in scopes):
+            for key in ("groupPolicy", "groupAllowFrom"):
+                if key in channel:
+                    account.setdefault(key, channel[key])
+    for scope in scopes:
+        if scope is channel or "groupPolicy" in scope:
+            scope["groupPolicy"] = "open"
+        scope.pop("groupAllowFrom", None)
+
+
 def feishu_credentials(config_path):
     """Use the bot OpenClaw already has; never print or copy the values. Returns (app_id, secret, origin)."""
     if os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET"):
@@ -315,7 +334,7 @@ class Platform:
         channel = cfg.get("channels", {}).get("feishu")
         require(isinstance(channel, dict) and channel.get("enabled", True) is not False,
                 "connect Feishu to this OpenClaw profile first", "feishu_missing")
-        policy = dict(dmPolicy="allowlist", groupPolicy="allowlist", requireMention=True, configWrites=False)
+        policy = dict(dmPolicy="allowlist", requireMention=True, configWrites=False)
         scopes = feishu_scopes(channel)
         for scope in scopes:
             # A named account overrides the channel for every key it sets, so it must say the same.
@@ -326,7 +345,7 @@ class Platform:
                     scope[key] = [owner]
             scope.update({k: v for k, v in policy.items() if scope is channel or k in scope})
         feishu_replies.configure(scopes)
-        channel.setdefault("groupAllowFrom", [])
+        owner_groups(channel, owner)
         agents = cfg.setdefault("agents", {})
         entries = agents.setdefault("entries", {})
         require("main" in entries, "OpenClaw main agent missing; run openclaw onboard first", "openclaw_config")
@@ -470,9 +489,6 @@ class Platform:
             if match.get("channel") == "feishu" and match.get("peer") == peer:
                 require(b["agentId"] == agent, "group already bound")
                 ours.append(b)
-        for scope in feishu_scopes(channel):
-            if scope is channel or "groupAllowFrom" in scope:
-                add(scope.setdefault("groupAllowFrom", []), chat)
         # Without accountId the binding only matches an account literally named "default" (issue #41).
         binding = dict(agentId=agent, match=dict(channel="feishu", accountId=account, peer=peer))
         if ours != [binding]:
@@ -484,17 +500,16 @@ class Platform:
     @contextmanager
     def binding(self, agent, chat, *, sid, title, role="manager", mention=True, model=None, display_name=None,
                 selected=None, runtime=None, thinking=None):
-        """Publish the agent first. Admit the group only after Gateway accepts its session."""
+        """Ordinary hires change only the agent and route. Stage any mention overrides separately."""
         require(chat != self.cfg["desk"], "reserved group")
         original = self.config_path.read_text()
         cfg = json.loads(original)
         channel = cfg["channels"]["feishu"]
         scopes = feishu_scopes(channel)
         # The only per-group override StratHive accepts is its own mention switch.
-        require(all(scope.get("groupPolicy", "allowlist") == "allowlist"
-                    and scope.get("groupSenderAllowFrom", [self.feishu.owner]) == [self.feishu.owner]
-                    and (scope.get("groups") or {}).get(chat) in (None, FREE_TALK) for scope in scopes)
-                and channel.get("groupPolicy") == "allowlist", "verify group access")
+        require(all((scope.get("groups") or {}).get(chat) in (None, FREE_TALK) for scope in scopes),
+                "verify group access")
+        owner_groups(channel, self.feishu.owner)
         entries = cfg["agents"]["entries"]
         workspace = str(self.root / "workspaces" / agent)
         require(agent not in entries or entries[agent].get("workspace") == workspace, "agent collision")
@@ -556,8 +571,6 @@ class Platform:
         for scope in feishu_scopes(cfg["channels"]["feishu"]):
             if not owned:
                 continue
-            if chat in scope.get("groupAllowFrom", []):
-                scope["groupAllowFrom"].remove(chat)
             if (scope.get("groups") or {}).get(chat) == FREE_TALK:
                 scope["groups"].pop(chat)
                 if not scope["groups"]:

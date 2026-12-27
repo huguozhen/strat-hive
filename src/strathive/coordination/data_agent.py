@@ -19,6 +19,7 @@ from strathive.coordination.platform import (
     feishu_scopes,
     openclaw_command,
     ownership,
+    owner_groups,
 )
 from strathive.core.rules import require
 
@@ -130,16 +131,13 @@ def configure(host, cfg, chat):
     channel = cfg["channels"]["feishu"]
     require(chat != host.cfg["desk"] and chat.startswith("oc_"), "invalid data group")
     require(
-        channel.get("groupPolicy") == "allowlist"
-        and channel.get("allowFrom") == [host.feishu.owner]
-        and channel.get("groupSenderAllowFrom") == [host.feishu.owner],
+        channel.get("allowFrom") == [host.feishu.owner],
         "check Feishu owner",
     )
+    owner_groups(channel, host.feishu.owner)
     for scope in feishu_scopes(channel):
         require(
-            scope.get("groupPolicy", "allowlist") == "allowlist"
-            and scope.get("requireMention", True)
-            and scope.get("groupSenderAllowFrom", [host.feishu.owner]) == [host.feishu.owner]
+            scope.get("requireMention", True)
             and chat not in (scope.get("groups") or {}),
             "check group policy",
         )

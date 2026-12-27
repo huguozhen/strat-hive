@@ -211,7 +211,9 @@ def test_install_sets_ownership_and_named_account_bindings(ledger, tmp_path):
     assert cfg["agents"]["ownership"] == "explicit"
     desk = [b for b in cfg["bindings"] if b["agentId"] == "instruction"]
     assert [b["match"]["accountId"] for b in desk] == ["main"]
-    assert cfg["channels"]["feishu"]["accounts"]["main"]["groupAllowFrom"] == ["oc_desk"]
+    channel = cfg["channels"]["feishu"]
+    assert channel["groupPolicy"] == "open" and channel["groupSenderAllowFrom"] == ["owner"]
+    assert "groupAllowFrom" not in channel and "groupAllowFrom" not in channel["accounts"]["main"]
     assert {"agentId": "main", "match": {"channel": "telegram", "accountId": "*"}} in cfg["bindings"]
     # An old binding without accountId is replaced, not duplicated.
     cfg["bindings"] = [dict(b, match={k: v for k, v in b["match"].items() if k != "accountId"})
@@ -375,7 +377,7 @@ def test_manager_runtime_preflight_and_resume(host, ledger, monkeypatch, runtime
     result = register()
     assert result["step"] == "gateway" and not result["error"] and "自动续办" in result["hint"]
     assert not p.sessions
-    assert result["chat"] not in json.loads(p.config_path.read_text())["channels"]["feishu"]["groupAllowFrom"]
+    assert "groupAllowFrom" not in json.loads(p.config_path.read_text())["channels"]["feishu"]
     monkeypatch.setattr(p, "cli", cli)
     result = host.sync(sid)
     assert result["step"] == "ready" and result["display_name"] == "王经理"
@@ -696,7 +698,11 @@ def test_channel_reload_does_not_delay_new_agent_or_welcome(host, ledger, monkey
     result = host.register(sid, "managed", model="openai/demo", runtime="codex", thinking="high")
     assert result["step"] == "ready", (result["step"], result["error"])
     assert live["agents"]["entries"][result["agent"]]["model"] == "openai/demo"
-    assert result["chat"] in json.loads(p.config_path.read_text())["channels"]["feishu"]["groupAllowFrom"]
+    installed = json.loads(p.config_path.read_text())
+    assert "groupAllowFrom" not in installed["channels"]["feishu"]
+    assert live == installed
+    assert any(b["agentId"] == result["agent"] and b["match"]["peer"]["id"] == result["chat"]
+               for b in live["bindings"])
     follow_up(host, sid, 0)
     follow_up(host, sid, 0)
     assert len(p.turns) == len(p.feishu.groups) == 1
@@ -705,6 +711,7 @@ def test_channel_reload_does_not_delay_new_agent_or_welcome(host, ledger, monkey
 def test_concurrent_config_change_during_binding_is_preserved(host, ledger, monkeypatch):
     sid = ledger.create_strategy("网格")["id"]
     p = host.platform
+    assert host.register(sid, "managed")["step"] == "ready"
     session = p.session
 
     def edit(agent, chat):
@@ -715,7 +722,34 @@ def test_concurrent_config_change_during_binding_is_preserved(host, ledger, monk
 
     with monkeypatch.context() as patch:
         patch.setattr(p, "session", edit)
-        result = host.register(sid, "managed")
+        result = host.set_mention(sid, False)
     assert result["error"] == "config_conflict" and not p.turns
     assert host.sync(sid)["step"] == "ready" and len(p.feishu.groups) == 1
     assert json.loads(p.config_path.read_text())["agents"]["entries"]["main"]["name"] == "用户设置"
+
+
+def test_owner_only_groups_survive_upgrade_and_never_recreate_chat_lists(host, ledger):
+    p = host.platform
+    cfg = json.loads(p.config_path.read_text())
+    channel = cfg["channels"]["feishu"]
+    channel.update(groupPolicy="allowlist", groupAllowFrom=["oc_desk"], defaultAccount="main",
+                   accounts={"main": {"groupPolicy": "allowlist", "groupAllowFrom": ["oc_desk"]}, "other": {}})
+    p.config_path.write_text(json.dumps(cfg))
+    p.install()
+    before = json.loads(p.config_path.read_text())["channels"]["feishu"]
+    assert before["accounts"]["other"] == {"groupPolicy": "allowlist", "groupAllowFrom": ["oc_desk"]}
+    for scope in (before, before["accounts"]["main"]):
+        assert scope["groupPolicy"] == "open" and "groupAllowFrom" not in scope
+    _, _, sid = setup_strategy(ledger)
+    assert host.register(sid, "managed")["step"] == "ready"
+    assert host.sync(sid)["step"] == "ready"
+    host.register(sid, "external", transfer=True)
+    assert json.loads(p.config_path.read_text())["channels"]["feishu"] == before
+
+
+def test_open_groups_cannot_override_owner_only_sender(host):
+    p = host.platform
+    cfg = json.loads(p.config_path.read_text())
+    cfg["channels"]["feishu"]["groups"] = {"*": {"allowFrom": ["someone"]}}
+    with pytest.raises(LedgerError, match="sender"):
+        p.prepare(cfg)

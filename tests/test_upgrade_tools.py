@@ -225,7 +225,7 @@ def test_check_lists_free_talk_groups_and_rejects_desk(tmp_path):
                                  "sh-abc-2": {}}},
           "bindings": [{"agentId": "instruction", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_desk"}}},
                        {"agentId": "sh-abc-2", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_m"}}}],
-          "channels": {"feishu": {"allowFrom": ["ou"], "groupSenderAllowFrom": ["ou"], "requireMention": True,
+          "channels": {"feishu": {"groupPolicy": "open", "allowFrom": ["ou"], "groupSenderAllowFrom": ["ou"], "requireMention": True,
                                   "groups": {"oc_m": {"requireMention": False}}}}}
     ok, detail = check._agents(cfg, tmp_path, oc)
     assert ok and detail["free_talk"] == {"oc_m": "sh-abc-2"}
@@ -245,7 +245,7 @@ def test_named_feishu_account_routes_groups_and_is_checked(tmp_path):
     oc = {"agents": {"ownership": "explicit", "entries": {
               "main": {}, "instruction": {"workspace": str(tmp_path / "workspaces" / "instruction")}}},
           "bindings": [{"agentId": "instruction", "match": {"channel": "feishu", "peer": {"kind": "group", "id": "oc_desk"}}}],
-          "channels": {"feishu": {"allowFrom": ["ou"], "groupSenderAllowFrom": ["ou"], "requireMention": True,
+          "channels": {"feishu": {"groupPolicy": "open", "allowFrom": ["ou"], "groupSenderAllowFrom": ["ou"], "requireMention": True,
                                   "defaultAccount": "main", "accounts": {"main": {}}}}}
     ok, detail = check._agents(cfg, tmp_path, oc)
     assert not ok and detail["wrong_account"] == ["instruction"]
