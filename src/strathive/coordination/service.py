@@ -46,12 +46,16 @@ def mcp_client(url, token_file):
                 await client.initialize()
                 if tool == "tools/list":
                     tools = (await client.list_tools()).tools
-                    if not args:
-                        return [t.name for t in tools]
-                    match = {t.name: t.inputSchema for t in tools if args.get("name") == t.name}
-                    require(match, "当前入口没有这个工具，请核对工具名和负责写入的角色。", "not_found")
-                    return match
-                response = await client.call_tool(tool, args)
+                else:
+                    response = await client.call_tool(tool, args)
+        # Raise after the MCP task groups close, so they cannot wrap a business
+        # error in ExceptionGroup and turn a missing tool into a service outage.
+        if tool == "tools/list":
+            if not args:
+                return [t.name for t in tools]
+            match = {t.name: t.inputSchema for t in tools if args.get("name") == t.name}
+            require(match, "当前入口没有这个工具，请核对工具名和负责写入的角色。", "not_found")
+            return match
         if response.isError:
             error = json.loads(response.content[0].text)
             raise LedgerError(error["code"], error["message"])

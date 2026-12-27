@@ -81,6 +81,8 @@ def test_authenticated_bridge_over_real_mcp(service, host, tmp_path):
         assert call(**manager, tool="trade_record", args={})["error"] == "forbidden"
         tools = call(**manager, tool="tools/list", args={})["result"]
         assert "strategy_update" in tools and "strategy_fee_query" in tools and "strategy_cash_flow" not in tools
+        missing = call(**manager, tool="tools/list", args={"name": "trade_record"})
+        assert missing["error"] == "not_found" and "负责写入的角色" in missing["message"]
         assert call(**manager, tool="strategy_fee_query", args={"strategy_id": sid})["result"]["status"] == "bound"
         assert call(**manager, tool="strategy_cash_flow", args={})["error"] == "forbidden"
         assert "trade_record" not in call(**dm, op="call", tool="tools/list", args={})["result"]
